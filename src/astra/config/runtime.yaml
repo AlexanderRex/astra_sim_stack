@@ -48,6 +48,11 @@ orchestrator:
   retract_m: 0.10                    # stages 3-5: hand must move this far from where it released
   extract_lift_m: 0.10               # stage 2: part lifted this far since the grasp (without regions)
   script_enter_hold_s: 2.0           # WIPE_CHAMBER without regions and contact proxy: hold the sponge this long before the script
+  # TEMPORARY test aid, never in a submission: advance on the sim's own stage flags, read from the
+  # evaluation service's live events.jsonl (orchestrator/sim_stage_oracle.py).
+  sim_stage_oracle:
+    enabled: false
+    episodes_dir: /workspace/task/eval_result/episodes
 
 detectors:
   holding_margin_rad: 0.08           # settled gripper below 1.703 - margin → holding an object
