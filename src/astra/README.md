@@ -147,9 +147,11 @@ section is an error).
 LeRobot (for ACT) is not in the policy image yet: add it to `src/requirements.txt` (the task repo
 pins `lerobot==0.5.1` as an extra) before setting an ACT checkpoint.
 
-Tests run without the sim, Isaac or a GPU (needs numpy, PyYAML, OpenCV, torch and pytest):
+Tests run without the sim, Isaac or a GPU (needs numpy, PyYAML, OpenCV, torch and pytest; the
+GR00T client test also needs pyzmq and msgpack-numpy and is skipped without them):
 
 ```bash
+pip install numpy pyyaml opencv-python torch pytest pyzmq msgpack-numpy
 python3 -m pytest src/tests
 ```
 
@@ -178,8 +180,10 @@ scripts/run_headless.sh src/astra/config/groot_stage1.yml    # terminal 2: stage
 docker stop astra-groot-server                               # frees ~6 GB of GPU memory
 ```
 
-`CHECKPOINT_DIR` defaults to `checkpoints/checkpoint-30000`. The first start builds the image and
-clones Isaac-GR00T into `third_party/isaac_gr00t` (gitignored).
+`CHECKPOINT_DIR` defaults to `src/astra/checkpoints/checkpoint-30000` (gitignored). Unpack the
+checkpoint archive there, for example
+`tar --zstd -xf checkpoint-30000.tar.zst -C src/astra/checkpoints/`. The first start builds the
+image and clones Isaac-GR00T into `third_party/isaac_gr00t` (gitignored).
 
 What it needs:
 

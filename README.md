@@ -63,7 +63,7 @@ uv run scripts/convert_dataset.py <ORIGINAL_DS_PATH> <CONVERTED_DS_PATH> --worke
 
 Put the final dataset together from the cases already converted, adding the step-by-step labels (which part of the task each moment belongs to).
 ```bash
-uv run scripts/convert_dataset.py <ORIGINAL_DS_PATH <CONVERTED_DS_PATH> --merge-only
+uv run scripts/convert_dataset.py <ORIGINAL_DS_PATH> <CONVERTED_DS_PATH> --merge-only
 ```
 
 Check the result:
