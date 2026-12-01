@@ -1,0 +1,101 @@
+diff --git a/robofinals_tasks/chamber_service_task.py b/robofinals_tasks/chamber_service_task.py
+--- a/robofinals_tasks/chamber_service_task.py
++++ b/robofinals_tasks/chamber_service_task.py
+@@ -1,4 +1,6 @@
+ """Sequential teleoperation task for chamber service and part replacement."""
++
++import os
+ 
+ import numpy as np
+ import torch
+@@ -232,6 +234,8 @@
+             env_cfg.scene.Table291 = None
+         # Benchmark timeout, measured in simulation seconds.
+         env_cfg.episode_length_s = 15.0 * 60.0
++        if os.environ.get("ASTRA_STANDALONE_TEST") == "1":
++            env_cfg.episode_length_s = 170.0
+         # env_cfg.viewer.eye = (2.6, -3.0, 2.1)
+         # env_cfg.viewer.lookat = (0.0, 0.0, 0.55)
+         return env_cfg
+@@ -262,6 +266,8 @@
+         result = super().setup_env_config(orchestrator)
+         # Use the same randomized reset distribution for collection and eval.
+         self.resample_robot_placement_on_reset = True
++        if os.environ.get("ASTRA_STANDALONE_TEST") == "1":
++            self.resample_objects_placement_on_reset = False
+         return result
+ 
+     def sample_robot_base_reset_pose(self, env, env_ids, orchestrator):
+@@ -282,6 +288,9 @@
+         # box overlaps a fixture and widens the range until one fits, which puts the
+         # robot far outside the deviation for this anchor.
+         robot_pos = anchor_pos.copy()
++        if os.environ.get("ASTRA_STANDALONE_TEST") == "1":
++            robot_pos[:2] = (.57, -1.25)
++            anchor_ori = np.array([0., 0., np.pi / 2], dtype=np.float32)
+         robot_pos[:2] += self.rng.uniform(
+             low=(-self.ROBOT_RESET_POS_DEV_X, -self.ROBOT_RESET_POS_DEV_Y),
+             high=(self.ROBOT_RESET_POS_DEV_X, self.ROBOT_RESET_POS_DEV_Y),
+@@ -306,6 +315,31 @@
+         else:
+             mask[torch.as_tensor(env_ids, device=env.device, dtype=torch.long)] = True
+         self._clear_scoring_state(mask)
++        if os.environ.get("ASTRA_STANDALONE_TEST") == "1":
++            lid = env.scene.articulations[self.chamber.name]
++            joint = lid.data.joint_names.index(self.chamber.lid_joint_names[0])
++            ids = torch.nonzero(mask).flatten()
++            opening = OU._asset_data_to_torch(lid.data.joint_pos_limits)[ids, joint, 0:1]
++            lid.write_joint_state_to_sim(opening, torch.zeros_like(opening), joint_ids=[joint], env_ids=ids)
++            rest = torch.as_tensor(
++                (-0.5223577618598938, -0.2490694671869278, 0.9893957376480103),
++                device=env.device, dtype=torch.float32,
++            )
++            self._old_part_ref[ids] = env.scene.env_origins[ids] + rest
++            self._ref_valid[ids] = True
++            self._spawn_packed_old_part(env, ids)
++            self._point_flags[ids, 2] = True
++
++    def _spawn_packed_old_part(self, env, ids):
++        packed = torch.as_tensor(
++            (0.689423680305481, -0.4145779013633728, 0.7652474641799927,
++             5.1646885879108595e-08, -1.0427835661630525e-07, -0.2635838985443115, 0.964636504650116),
++            device=env.device, dtype=torch.float32,
++        ).repeat(len(ids), 1)
++        packed[:, :3] += env.scene.env_origins[ids]
++        old_part = env.scene.rigid_objects["Chamber002"]
++        old_part.write_root_pose_to_sim(packed, env_ids=ids)
++        old_part.write_root_velocity_to_sim(torch.zeros_like(packed[:, :6]), env_ids=ids)
+ 
+     def _ensure_state_buffers(self, env):
+         if (
+@@ -353,6 +387,9 @@
+         self._prev_valid[env_mask] = False
+ 
+     def _reset_episode_state(self, env):
++        if os.environ.get("ASTRA_STANDALONE_TEST") == "1":
++            # The scene reset already prepared the fixture and scorer references.
++            return
+         reset_ids = env.episode_length_buf <= 1
+         if not torch.any(reset_ids):
+             return
+@@ -476,6 +513,8 @@
+         old_pos = self._asset_pos_w(env, "Chamber002")
+         new_pos = self._asset_pos_w(env, "Chamber002_01")
+         sponge_pos = self._asset_pos_w(env, "spongebody")
++        if os.environ.get("ASTRA_STANDALONE_TEST") == "1":
++            self._standalone_sponge_position = sponge_pos.detach().clone()
+ 
+         # Speeds by finite differences; unknown (treated as moving) on the first sample.
+         inf = torch.full((env.num_envs,), float("inf"), dtype=torch.float32, device=env.device)
+@@ -624,6 +663,11 @@
+                 "episode_sim_time_s": round(steps * float(self._step_dt), 3),
+                 "end_reason": end_reason,
+             }
++            if os.environ.get("ASTRA_STANDALONE_TEST") == "1" and env is not None:
++                sponge = self._standalone_sponge_position[env_id] - env.scene.env_origins[env_id]
++                x, y, z = [float(value) for value in sponge]
++                metrics["sponge_position_at_end_m"] = [x, y, z]
++                metrics["sponge_on_table"] = .1 <= x <= .52 and -.58 <= y <= .30 and .75 <= z <= .80
+             callback = getattr(self, "_episode_finished_callback", None)
+             if callback is not None:
+                 callback(env_id, metrics)
