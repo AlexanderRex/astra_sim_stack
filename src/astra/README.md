@@ -14,10 +14,10 @@ The offline training pipeline is not here yet.
 The standalone RGB workbench localizer runs through `src/camera_localization.yml`.
 See [camera localization](../../docs/camera-localization.md) for the sensor contract and runtime check.
 
-**Status: GR00T runs against the sim on stage 1; ACT not loaded yet.** Every layer is implemented
-and covered by unit tests and fake-env episodes (`src/tests`). The fine-tuned GR00T N1.7 checkpoint
-(`checkpoint-30000`) loads offline and drives the robot through the full stack in the simulator (see
-[GR00T](#gr00t)). The ACT wrapper is written against LeRobot 0.5.1 but no ACT checkpoint has been
+**Status: GR00T completes stages 1 and 2 in the sim; ACT not loaded yet.** Every layer is
+implemented and covered by unit tests and fake-env episodes (`src/tests`). The fine-tuned GR00T N1.7
+checkpoint (`checkpoint-30000`) loads offline and drives the robot through the full stack in the
+simulator, scoring up to 3 of 13 points (see [GR00T](#gr00t)). The ACT wrapper is written against LeRobot 0.5.1 but no ACT checkpoint has been
 loaded. There is no stage classifier yet, so the orchestrator cannot confirm a stage and move on.
 
 ## Data flow (one 50 Hz control tick)
@@ -215,6 +215,20 @@ the lid clearly; the 90 s limit ended the run mid-lift, before `1b_lid_stable_op
 The gripper command stayed open throughout, so the hands push the lid up from below. See the open
 questions.
 
+**Latest sim results (2026-11-29 UTC, `checkpoint-30000`, `groot_stage1.yml`, 90 s).** Three runs
+on the current code, scores recorded by the evaluation service:
+
+| Run | Score | Scored points (sim time) |
+|---|---|---|
+| `20261129T042727Z_e95078624b` | 1 / 13 | `1a_lid_lifted_1cm` |
+| `20261129T043206Z_49ec9d794a` | 3 / 13 | `1a`, `1b_lid_stable_open`, `2_part_lifted_1cm` |
+| `20261129T043631Z_a04812b985` | 3 / 13 | `1a` 3.8 s, `1b` 15.2 s (stage 1), `2_part_lifted_1cm` 21.0 s (stage 2) |
+
+GR00T completed stage 2 without being asked. The orchestrator stayed on stage 1 for the whole run
+(`final_stage: LIFT_LID` in `astra_episode.json`), so GR00T got the stage-1 prompt throughout. The
+orchestrator also retried stage 1 three times after the sim had already scored it; each retry
+flushes the queued chunk.
+
 ## Before first run
 
 - [ ] Fill `schema.yaml: joint_names` (dump `robot.joint_names` once from `start_sim.sh --shell`),
@@ -254,10 +268,13 @@ orchestrator keeps going without flushing.
   grippers open, while the facts above describe a hinged lid opened by its handle. Check the demo
   videos: gripped or pushed, swung on the hinge or lifted. Also check that the gripper channel
   decodes correctly from the model action.
-- **GR00T is slow on stage 1.** The demos open the lid in about 25 s; the first full run took
-  about 86 s, mostly hovering at the lid edge. Run several longer episodes (raise
-  `episode_limit_s` and the stage-1 budget in `groot_stage1.yml`) before judging; GR00T's output
-  differs from run to run.
+- **GR00T's stage-1 time varies widely.** The demos open the lid in about 25 s. The first full run
+  took about 86 s, mostly hovering at the lid edge; the latest 3-point run finished stage 1 in
+  15 s. Run several longer episodes (raise `episode_limit_s` and the stage-1 budget in
+  `groot_stage1.yml`) before judging.
+- **Stage-1 retries after the sim scored it.** In the latest 3-point run the orchestrator retried
+  stage 1 three times after `1b_lid_stable_open`. Find which failure predicate fired (without a
+  stage classifier or FK, the lid estimate is weak) before relying on retries.
 
 - **Base-frame calibration.** Region centres, the hinge axis and the wipe waypoints are fixed in
   the base frame, but the demos drive the base (in the three episodes we checked it ends 1.6 to 1.9 m
