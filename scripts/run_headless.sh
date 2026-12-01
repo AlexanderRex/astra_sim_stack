@@ -8,7 +8,7 @@ compose=(docker compose --env-file "${repo_root}/docker/versions.env" -f "${repo
 # compiles shaders.
 ready_timeout=900
 # The service's own records of the run (score, events, camera videos); what the policy prints is
-# not authoritative.
+# not authoritative. After the run they are filed under oracle/ or non_oracle/.
 records="${repo_root}/third_party/task_repo/eval_result/episodes"
 
 usage() {
@@ -95,3 +95,14 @@ if [[ "${launcher}" =~ ^[0-9]+$ ]] && ((launcher > 1)); then
 fi
 timeout 60 docker wait "${server}" >/dev/null || true
 find "${records}" -name score.json -newermt "@${started}" -exec echo "Score: {}" \; -exec cat {} \; -exec echo \;
+# Keep the policy's own summary of each episode (eval_result/test_<n>/astra_episode.json, rewritten
+# by every run) next to the service's record of it (episode_<n>), for scripts/summarize_episodes.py.
+for summary in "${records}"/../test_*/astra_episode.json; do
+    [[ -f "${summary}" && "$(stat -c %Y "${summary}")" -ge "${started}" ]] || continue
+    n="$(basename "$(dirname "${summary}")")"; n="${n#test_}"
+    for episode in "${records}"/*/env_0000/"$(printf 'episode_%06d' "${n}")"; do
+        [[ -d "${episode}" && "$(stat -c %Y "${episode}")" -ge "${started}" ]] && cp "${summary}" "${episode}/"
+    done
+done
+# File the finished run under episodes/oracle/ or episodes/non_oracle/ (scripts/sort_episodes.py).
+python3 "${repo_root}/scripts/sort_episodes.py" "${records}" || true

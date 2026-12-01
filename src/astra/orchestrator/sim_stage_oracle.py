@@ -12,7 +12,10 @@ The policy container mounts the task repo at ``/workspace/task``, so the default
 Episode matching: at ``reset()`` the oracle forgets its file. On each poll until it has one, it takes
 the most recently modified ``events.jsonl`` that starts with ``episode_started`` and was modified
 within ``fresh_s`` seconds. The service starts recording an episode when it hands out its first
-observation, so the live episode's file is the newest one. It then reads only the new lines.
+observation, so the live episode's file is the newest one. It then reads only the new lines, and
+leaves ``astra_oracle.json`` in that episode's directory so ``scripts/sort_episodes.py`` files the
+run under ``episodes/oracle/``. Only runs directly under ``episodes/`` are live, so runs already
+sorted into subfolders are never matched.
 """
 
 from __future__ import annotations
@@ -25,6 +28,8 @@ from pathlib import Path
 log = logging.getLogger(__name__)
 
 DEFAULT_EPISODES_DIR = "/workspace/task/eval_result/episodes"
+# Written into the episode directory once the oracle reads it; scripts/sort_episodes.py uses it.
+MARKER = "astra_oracle.json"
 
 
 class SimStageOracle:
@@ -55,6 +60,17 @@ class SimStageOracle:
         self.completed = set()
         self.points = []
         self._offset = 0
+
+    @staticmethod
+    def _mark(episode_dir: Path) -> None:
+        """Leave a marker so scripts/sort_episodes.py files this run under episodes/oracle/."""
+        try:
+            (episode_dir / MARKER).write_text(
+                json.dumps({"sim_stage_oracle": True, "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}) + "\n",
+                encoding="utf-8",
+            )
+        except OSError as error:
+            log.warning("sim stage oracle: cannot write %s in %s: %s", MARKER, episode_dir, error)
 
     def _find(self) -> Path | None:
         now = time.time()
@@ -87,6 +103,7 @@ class SimStageOracle:
                     self._warned = True
                 return self.completed
             log.warning("sim stage oracle (TEST ONLY, not for submission): reading %s", self.path)
+            self._mark(self.path.parent)
         try:
             with self.path.open("rb") as f:
                 f.seek(self._offset)
