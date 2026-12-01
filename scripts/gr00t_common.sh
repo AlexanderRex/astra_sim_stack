@@ -1,6 +1,10 @@
+# shellcheck shell=bash
 # Shared setup for the scripts that run Isaac-GR00T in its own image (groot_load_test.sh,
 # start_groot_server.sh). Source it; it defines gr00t_prepare and the gr00t_run_args array.
 # Needs repo_root set and docker/versions.env sourced.
+# repo_root and the versions.env values come from the sourcing script, which also uses
+# gr00t_run_args.
+# shellcheck disable=SC2154,SC2153,SC2034
 
 gr00t_src="${repo_root}/third_party/isaac_gr00t"
 gr00t_image="${GR00T_IMAGE}:${ISAAC_GR00T_COMMIT:0:7}"
