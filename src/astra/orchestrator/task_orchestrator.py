@@ -104,8 +104,12 @@ class TaskOrchestrator:
         control_hz: float = CONTROL_HZ,
         wipe_script: bool = True,
         wipe_target_count: int = 6,
+        oracle: Any = None,
     ) -> None:
         self.cfg = cfg
+        # TEMPORARY test aid (SimStageOracle): advance on the simulator's own stage flags. Not for
+        # submissions, which only see observations.
+        self.oracle = oracle
         self.specs = specs
         self.detectors = detectors
         self.classifier = classifier
@@ -147,6 +151,8 @@ class TaskOrchestrator:
         """Episode start: stage = LIFT_LID, counters cleared, detectors and classifier reset."""
         self.detectors.reset()
         self.classifier.reset()
+        if self.oracle is not None:
+            self.oracle.reset()
         self.stage = Stage.LIFT_LID
         self.phase = Phase.APPROACH
         self.stage_start_tick = 0
@@ -218,6 +224,15 @@ class TaskOrchestrator:
             self.in_script = False
             self.script_done = True
             return self._emit(OrchestratorEvent.EXIT_SCRIPT, ev, "scripted wipe finished")
+
+        if self.oracle is not None:
+            # TEST ONLY: the sim's stage flag replaces the completion predicate; the detector-based
+            # failure and stall retries are off (they misfire without calibration), budget retries stay.
+            if int(self.stage) in self.oracle.poll():
+                return self._emit(self._advance(keep_queue=not spec.ends_with_release), ev, "sim stage flag (oracle)")
+            if self.retries[int(self.stage)] < self.max_retries and self._budget_left_s(tick) < 0:
+                return self._emit(self._retry("stage budget exceeded"), ev, "stage budget exceeded")
+            return self._output(OrchestratorEvent.NONE, ev)
 
         # failures → retry (also leaves the script)
         reason = spec.failure(ev, pred, self.context) if spec.failure is not None else None
