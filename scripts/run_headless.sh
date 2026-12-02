@@ -94,7 +94,9 @@ if [[ "${launcher}" =~ ^[0-9]+$ ]] && ((launcher > 1)); then
     docker exec "${server}" pkill -INT -P "${launcher}" || true
 fi
 timeout 60 docker wait "${server}" >/dev/null || true
-find "${records}" -name score.json -newermt "@${started}" -exec echo "Score: {}" \; -exec cat {} \; -exec echo \;
+# Only live runs (directly under episodes/): runs already filed under oracle/ or non_oracle/ are older.
+find "${records}" -mindepth 4 -maxdepth 4 -path "${records}/[0-9]*/env_*/episode_*/score.json" \
+    -newermt "@${started}" -exec echo "Score: {}" \; -exec cat {} \; -exec echo \;
 # Keep the policy's own summary of each episode (eval_result/test_<n>/astra_episode.json, rewritten
 # by every run) next to the service's record of it (episode_<n>), for scripts/summarize_episodes.py.
 for summary in "${records}"/../test_*/astra_episode.json; do
