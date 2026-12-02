@@ -1,9 +1,10 @@
 import cv2
 import numpy as np
+import pytest
 from robofinals.distributed.chamber_schema import JOINT_DEFAULT_POS
 
 from astra.perception.galbot import GalbotCalibration
-from stage1_rgb_push import closed_lid_anchor, planar_rotation, raised_lid_angle
+from stage1_rgb_push import LidPushPolicy, closed_lid_anchor, planar_rotation, raised_lid_angle
 
 
 def test_closed_roof_pose_with_the_table_outside_the_frame():
@@ -72,3 +73,42 @@ def test_upright_lid_remains_visible_through_its_sides_when_the_top_is_cut_off()
     np.testing.assert_allclose(np.rad2deg(angle), 90., atol=2.5)
     low, _ = render(37.5)
     assert raised_lid_angle(low, camera, center, heading, clipped=True) is None
+
+
+@pytest.mark.parametrize(("samples", "stable", "ticks"), [
+    ([90.] * 9, True, 400),
+    ([87.5] * 9, True, 400),
+    ([90., 90., 87.5, 85., 82.5], False, 200),
+    ([90.] + [None] * 10, False, 500),
+    ([90.] * 6 + [87.5] * 3, True, 400),
+    ([87.5] * 8 + [82.5, 87.5], True, 450),
+])
+def test_stationary_opening_check_requires_a_sustained_angle(monkeypatch, samples, stable, ticks):
+    class Motion:
+        action = np.ones((1, 19))
+        elapsed = 0
+
+        def head(self):
+            return None, None
+
+        def hold(self, frames):
+            self.elapsed += frames
+            return True
+
+    estimates = iter(samples)
+
+    def observe(_rgb, _camera, *, prior):
+        angle = next(estimates)
+        if angle is not None:
+            return np.array([.86, -.08, 1.]), .04, np.deg2rad(angle)
+        return None
+
+    policy = LidPushPolicy.__new__(LidPushPolicy)
+    monkeypatch.setattr(policy, "observed_open_lid", observe)
+    monkeypatch.setattr("stage1_rgb_push.closed_lid_anchor", lambda *_: None)
+    motion = Motion()
+    verified, _ = policy.observe_opening(motion)
+
+    assert verified == stable
+    assert motion.elapsed == ticks
+    np.testing.assert_array_equal(motion.action[0, 16:], 0.)

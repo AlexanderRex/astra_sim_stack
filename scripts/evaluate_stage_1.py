@@ -29,7 +29,7 @@ def main():
         settings["save_path"] = str(args.output / str(trial))
         policy.reset_model()
         print(f"Trial {trial + 1}/{args.trials}", flush=True)
-        policy.eval(env, env.observation, settings, None)
+        camera_verified = policy.eval(env, env.observation, settings, None)
         if not policy.episode_finished:
             last = np.asarray(env.observation["policy"]["actions"]).copy()
             last[:, 16:] = 0.
@@ -45,7 +45,8 @@ def main():
         final_deg = math.degrees(score["lid_opening_at_end_rad"])
         passed = lid["1a_lid_lifted_1cm"] and lid["1b_lid_stable_open"] and final_deg >= 36.
         passes += int(passed)
-        print(f"Stable opening scored={lid['1b_lid_stable_open']}  Final angle={final_deg:.1f} deg", flush=True)
+        print(f"Camera verified={camera_verified}  Stable opening scored={lid['1b_lid_stable_open']}"
+              f"  Final angle={final_deg:.1f} deg", flush=True)
     print(f"Passed {passes}/{args.trials}", flush=True)
     return 0 if passes == args.trials else 1
 
