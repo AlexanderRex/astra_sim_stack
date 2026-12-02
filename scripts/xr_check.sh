@@ -5,13 +5,13 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 compose=(docker compose --env-file "${repo_root}/docker/versions.env" -f "${repo_root}/docker/docker-compose.yml")
 state="${XDG_CACHE_HOME:-${HOME}/.cache}/astra/xr"
-client_url="https://nvidia.github.io/IsaacTeleop/client/release-1.3.x"
+client_url="https://nvidia.github.io/IsaacCapture/client/release-1.3.x"
 
 usage() {
     cat <<EOF
 Usage: scripts/xr_check.sh
 
-Opens Kit with Isaac Lab's Franka cube-stacking demo driven by motion controllers
+Runs Isaac Lab's Franka cube-stacking demo (headless) driven by motion controllers
 and starts the CloudXR runtime, so a Quest 3 can connect and stream the scene in
 stereo. Ctrl+C stops it. See README, "VR check".
 
@@ -51,10 +51,10 @@ echo accepted > "${state}/home/.cloudxr/run/eula_accepted"
 host_ip="$(ip route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src") print $(i + 1)}')"
 echo "On the headset: open ${client_url}, Server IP ${host_ip:-<IP of this machine>}."
 
-xhost +local: >/dev/null
-# HOME is a host directory, so CloudXR's state (EULA marker, logs) persists between runs.
+# Headless: Isaac Lab starts the XR session itself; with the Kit window it waits for a click on
+# Start XR. HOME is a host directory, so CloudXR's state (EULA marker, logs) persists between runs.
 exec "${compose[@]}" run --rm --no-deps \
     -v "${state}/isaaclab.python.kit:/workspace/isaaclab/apps/isaaclab.python.kit:ro" \
     -v "${state}/home:/tmp/xrhome" -e HOME=/tmp/xrhome \
     sim bash -c 'cd /workspace/isaaclab && exec python -u scripts/environments/teleoperation/teleop_se3_agent.py \
-        --task Isaac-Stack-Cube-Franka-IK-Abs-v0 --visualizer kit --xr'
+        --task Isaac-Stack-Cube-Franka-IK-Abs-v0 --headless --xr'
