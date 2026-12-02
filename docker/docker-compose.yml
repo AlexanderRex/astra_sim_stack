@@ -76,6 +76,54 @@ services:
       - ../src:/workspace/src:ro
       - ipc:/tmp/ipc
 
+  # RL post-training (scripts/start_train.sh): the sim image plus RLinf and GR00T N1.7. It steps the
+  # task's environment in-process and never serves the gRPC port, so it can run beside a sim service.
+  train:
+    profiles: ["train"]
+    image: ${TRAIN_IMAGE:?run through scripts/start_train.sh}
+    network_mode: host
+    # Ray workers share tensors through /dev/shm.
+    ipc: host
+    user: "1000:1000"
+    cpuset: ${SIM_CPUSET:-}
+    working_dir: /workspace/src
+    environment:
+      ACCEPT_EULA: "Y"
+      PRIVACY_CONSENT: "Y"
+      PYTHONPATH: /workspace/src:/workspace/task:/workspace/task/vendor/isaaclab_arena
+      # GR00T and its backbone load offline from the mounted checkpoint and hub cache.
+      HF_HUB_CACHE: /hf
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      GROOT_PATCH_MISTRAL: "1"
+      NO_ALBUMENTATIONS_UPDATE: "1"
+      ASTRA_CHECKPOINTS: /workspace/checkpoints
+      ASTRA_DATA: /workspace/data
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    volumes:
+      - ${TRAIN_TASK_REPO:?run through scripts/start_train.sh}:/workspace/task
+      - ./eval_server.json:/workspace/eval_server.json:ro
+      - ../src:/workspace/src
+      - ${TRAIN_CHECKPOINTS:?run through scripts/start_train.sh}:/workspace/checkpoints:ro
+      - ${TRAIN_HF_CACHE:?run through scripts/start_train.sh}:/hf:ro
+      - ${TRAIN_DATA:?run through scripts/start_train.sh}:/workspace/data
+      # The sim service's Kit caches, so the shaders it compiled are reused.
+      - isaac-cache-kit:/isaac-sim/kit/cache
+      - isaac-data-kit:/isaac-sim/kit/data
+      - isaac-logs-kit:/isaac-sim/kit/logs
+      - isaac-cache-ov:/root/.cache/ov
+      - isaac-cache-gl:/root/.cache/nvidia/GLCache
+      - isaac-cache-compute:/root/.nv/ComputeCache
+      - isaac-logs:/root/.nvidia-omniverse/logs
+      - isaac-data:/root/.local/share/ov/data
+      - isaac-cache-hub:/var/cache/hub
+
 volumes:
   ipc:
   isaac-cache-kit:
