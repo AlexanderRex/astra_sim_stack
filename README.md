@@ -99,6 +99,16 @@ connection. Classes implement the interface in `third_party/task_repo/policy/bas
 The service owns the env: task, scene, number of envs and seed are set in
 [`docker/eval_server.json`](docker/eval_server.json), and a policy cannot change or reset them.
 
+## Tests
+
+The tests import the policy code, which needs torch, so they run in the policy image
+(`scripts/build_policy.sh` first):
+
+```bash
+docker compose --env-file docker/versions.env -f docker/docker-compose.yml run --rm \
+    --entrypoint python policy -m pytest -p no:cacheprovider /workspace/tests
+```
+
 ## CPU pinning
 
 The env server keeps 9 to 16 cores busy with spinning worker threads, and that slows its own

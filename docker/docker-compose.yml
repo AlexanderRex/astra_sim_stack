@@ -74,6 +74,7 @@ services:
       # Same task repo revision as the server; eval results land in its eval_result/.
       - ../third_party/task_repo:/workspace/task
       - ../src:/workspace/src:ro
+      - ../tests:/workspace/tests:ro
       - ipc:/tmp/ipc
 
 volumes:
