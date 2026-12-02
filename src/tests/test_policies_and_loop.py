@@ -371,3 +371,12 @@ def test_groot_stage1_config_overrides_known_sections():
     cfg = load_runtime_config(SRC / "astra" / "config" / "runtime.yaml", usr["astra_runtime_overrides"])
     assert cfg["groot"]["server"] and set(cfg["router"]["stage_to_source"]) == {"groot"}
     assert cfg["episode_limit_s"] < cfg["orchestrator"]["stage_budget_s"][0]
+
+
+def test_groot_submission_config_loads_the_baked_checkpoint_in_process():
+    from astra.policy import load_runtime_config
+
+    usr = yaml.safe_load((SRC / "astra" / "config" / "groot_submission.yml").read_text())
+    cfg = load_runtime_config(SRC / "astra" / "config" / "runtime.yaml", usr["astra_runtime_overrides"])
+    assert cfg["checkpoints"]["groot"] == "/opt/groot/checkpoint" and cfg["groot"]["server"] is None
+    assert set(cfg["router"]["stage_to_source"]) == {"groot"} and "test_num" not in usr

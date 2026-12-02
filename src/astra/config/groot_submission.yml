@@ -1,0 +1,12 @@
+# Default command of the GR00T policy image (docker/groot.Dockerfile): GR00T on every stage, loaded in
+# the policy process from the checkpoint baked into the image. No test_num: episodes run until the
+# evaluator stops the container. Episode limit and stage budgets as in runtime.yaml.
+policy_name: astra.policy:AstraPolicy
+astra_schema: /workspace/src/astra/config/schema.yaml
+astra_runtime: /workspace/src/astra/config/runtime.yaml
+astra_runtime_overrides:
+  checkpoints:
+    groot: /opt/groot/checkpoint
+  router:
+    default_source: groot
+    stage_to_source: [groot, groot, groot, groot, groot, groot]
