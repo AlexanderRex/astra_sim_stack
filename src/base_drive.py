@@ -1,4 +1,4 @@
-"""Development point-to-point base control; no simulator imports or extra dependencies."""
+"""Development point-to-point base control from the standard policy observation."""
 
 from __future__ import annotations
 
@@ -8,6 +8,9 @@ import time
 from typing import Callable
 
 import numpy as np
+from astra.perception.galbot import GalbotCalibration, array, transform
+from robofinals.distributed.chamber_schema import JOINT_DEFAULT_POS
+from scipy.spatial.transform import Rotation
 
 
 def wrap_angle(value: float) -> float:
@@ -215,27 +218,67 @@ class DriveToPoint:
         return self.command.copy()
 
 
-def telemetry(observation: dict) -> tuple[BaseState, np.ndarray]:
-    """Read the opt-in (1,28) packet: root pose/velocity/time, then two base-frame EEF poses."""
-    try:
-        value = observation["policy"]["base_drive_state"]
-    except (KeyError, TypeError) as exc:
-        raise ValueError("Missing base_drive_state; use scripts/run_base_drive.sh to enable dev telemetry") from exc
-    if hasattr(value, "detach"):
-        value = value.detach().cpu().numpy()
-    packet = np.asarray(value, dtype=np.float64)
-    if packet.shape != (1, 28) or not np.isfinite(packet).all():
-        raise ValueError("base_drive_state must be a finite (1,28) packet")
-    row = packet[0]
-    q = row[3:7]
-    if abs(np.linalg.norm(q) - 1) > 1e-3:
-        raise ValueError("Invalid root quaternion in dev telemetry")
-    x, y, z, w = q
-    yaw = math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
-    hold = row[14:28].reshape(2, 7).copy()
-    if not np.allclose(np.linalg.norm(hold[:, 3:7], axis=1), 1, atol=1e-3):
-        raise ValueError("Invalid EEF quaternion in dev telemetry")
-    return BaseState(row[0], row[1], yaw, row[7], row[8], row[12], row[13]), hold
+class Odometry:
+    """Base pose, velocity and arm state from the standard observation; no simulator state.
+
+    The base pose is the world hand pose minus the arm FK. Velocity and time come from consecutive
+    observations, so read every new observation once (identical objects return the cached result).
+    """
+
+    # The simulator reports link7 turned 180 deg about X: its frame offset (1, 0, 0, 0) is read as xyzw.
+    LINK7_FROM_EEF = Rotation.from_quat([1., 0., 0., 0.])
+
+    def __init__(self, dt: float = 0.02):
+        self.calibration = GalbotCalibration()
+        self.dt = dt
+        self.arm_ids = [self.calibration.joints[f"{arm}_arm_joint{i}"][0]
+                        for arm in ("left", "right") for i in range(1, 8)]
+        self.joints = None
+        self._observation = None
+        self._result = None
+        self._steps = -1
+
+    def read(self, observation: dict) -> tuple[BaseState, np.ndarray]:
+        """Return the base state and both link7 poses in the base frame, shape (2, 7), xyz + xyzw."""
+        if observation is self._observation:
+            return self._result[0], self._result[1].copy()
+        try:
+            policy = observation["policy"]
+            joints, eef_pos, eef_quat = (np.asarray(array(policy[key]), dtype=np.float64)
+                                         for key in ("joint_pos", "eef_pos", "eef_quat"))
+        except (KeyError, TypeError) as exc:
+            raise ValueError("Observation lacks joint_pos, eef_pos or eef_quat") from exc
+        if (joints.shape != (1, 77) or eef_pos.shape != (1, 2, 3) or eef_quat.shape != (1, 2, 4)
+                or not all(np.isfinite(v).all() for v in (joints, eef_pos, eef_quat))):
+            raise ValueError("Expected one robot's finite joint and hand observations")
+        if not np.allclose(np.linalg.norm(eef_quat[0], axis=1), 1, atol=1e-3):
+            raise ValueError("Invalid hand quaternion in the observation")
+        absolute = joints[0] + JOINT_DEFAULT_POS  # the observation is relative to the default pose
+        hold = self.calibration.arm_poses(absolute)
+        bases = [transform(pos, (Rotation.from_quat(quat) * self.LINK7_FROM_EEF).as_quat())
+                 @ np.linalg.inv(transform(hand[:3], hand[3:]))
+                 for pos, quat, hand in zip(eef_pos[0], eef_quat[0], hold)]
+        x, y = np.mean([base[:2, 3] for base in bases], axis=0)
+        yaw = math.atan2(sum(base[1, 0] for base in bases), sum(base[0, 0] for base in bases))
+        velocity = (0., 0., 0.)
+        if self._result is not None:
+            previous = self._result[0]
+            velocity = ((x - previous.x) / self.dt, (y - previous.y) / self.dt,
+                        wrap_angle(yaw - previous.yaw) / self.dt)
+        self._steps += 1
+        self.joints, self._observation = absolute, observation
+        self._result = BaseState(x, y, yaw, *velocity, self._steps * self.dt), hold
+        return self._result[0], hold.copy()
+
+    def arm_joints(self) -> np.ndarray:
+        """Left then right arm joints 1-7 of the last read observation, radians."""
+        return self.joints[self.arm_ids]
+
+    def hand_poses(self, arm_joints) -> np.ndarray:
+        """Link7 poses in the base frame for the given 14 arm joints (other joints as last read)."""
+        joints = self.joints.copy()
+        joints[self.arm_ids] = arm_joints
+        return self.calibration.arm_poses(joints)
 
 
 def resolve_goals(items: list[dict], frame: str, initial: BaseState) -> list[Goal]:
@@ -257,10 +300,12 @@ def hold_action(hold: np.ndarray, grippers: tuple[float, float], velocity) -> np
     return np.concatenate((hold.reshape(14), grippers, velocity)).astype(np.float32)[None, :]
 
 
-def run_episode(step: Callable, observation: dict, settings: dict, clock=time.monotonic) -> dict:
-    """Run the same feedback loop against a real IPC client or a test plant. No hidden env access."""
+def run_episode(step: Callable, observation: dict, settings: dict, clock=time.monotonic,
+                odometry: Odometry | None = None) -> dict:
+    """Run the same feedback loop against the evaluation service or a test plant."""
     cfg = DriveConfig(**settings.get("controller", {}))
-    initial, hold = telemetry(observation)  # Fail before sending anything if the contract is absent.
+    odometry = odometry or Odometry()
+    initial, hold = odometry.read(observation)  # Fail before sending anything if the contract is absent.
     goals = resolve_goals(settings.get("waypoints", []), settings.get("waypoint_frame", "world"), initial)
     controller = DriveToPoint(goals, cfg)
     grippers = tuple(settings.get("gripper_commands", [1.0, 1.0]))
@@ -288,7 +333,7 @@ def run_episode(step: Callable, observation: dict, settings: dict, clock=time.mo
 
     while True:
         try:
-            state, _ = telemetry(observation)
+            state, _ = odometry.read(observation)
             if previous_state is not None and state.seconds <= previous_state.seconds:
                 raise ValueError("Nonadvancing simulation time")
         except ValueError as exc:
