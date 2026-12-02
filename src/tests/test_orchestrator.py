@@ -88,8 +88,8 @@ def make(cfg=CFG, wipe_script=True):
     return orch, World(orch)
 
 
-def test_full_episode_reaches_done():
-    orch, w = make()
+def drive_to_wipe(orch, w):
+    """Stages 1-3: lid, extract (keep queue), pack."""
     # 1 LIFT_LID: grasp the handle, swing to 0.6, release, retract, lid stays open
     w.step(5)
     w.grasp()
@@ -109,6 +109,11 @@ def test_full_episode_reaches_done():
     w.release()
     w.step(30, move=(0, 0, 0.12))
     assert orch.stage == Stage.WIPE_CHAMBER, w.events()
+
+
+def test_full_episode_reaches_done():
+    orch, w = make()
+    drive_to_wipe(orch, w)
     # 4 WIPE_CHAMBER: grasp sponge, contact → script, 6 wipes, script done, put back, retract
     w.step(3)
     w.grasp()
@@ -137,6 +142,18 @@ def test_full_episode_reaches_done():
     out = w.step(40, move=(0.12, 0, 0))
     assert orch.stage == Stage.DONE and out.stage == Stage.DONE, w.events()
     assert orch.retries == [0] * 6
+
+
+def test_wipe_without_script_or_contact_proxy_waits_for_the_sponge_return():
+    orch, w = make(wipe_script=False)
+    drive_to_wipe(orch, w)
+    w.base = dataclasses.replace(w.base, contact_available=False)  # no FK: nothing counts contacts
+    w.step(3)
+    w.grasp()
+    w.step(50)
+    w.release()
+    w.step(30, move=(0, 0, 0.12))
+    assert orch.stage == Stage.PLACE_REPLACEMENT, w.events()
 
 
 def test_lift_lid_waits_for_release_and_clearance():

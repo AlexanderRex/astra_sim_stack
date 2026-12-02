@@ -45,6 +45,7 @@ Context keys used by the predicates (``ctx``, owned by the orchestrator, reset p
     released_after_wipes     WIPE_CHAMBER: a release happened once wipe_count reached the target
     script_contacts          WIPE_CHAMBER: press-dwell-lift cycles the scripted wipe completed
     wipe_target_count        detectors.wipe_target_count
+    wipe_script              the router has a scripted wipe for WIPE_CHAMBER
     enter_prob               classifier threshold
 
 Failure predicates return a short reason string when the stage attempt has failed (the orchestrator
@@ -296,11 +297,17 @@ def stage_complete_wipe(ev: EventState, pred: StagePrediction, ctx: dict[str, An
     the replacement part. The sim flag does not test this, so the orchestrator has to.
     Without a contact proxy (no FK) the scripted wipe's completed presses count instead.
     """
-    target = int(ctx.get("wipe_target_count", 6))
-    count = ev.wipe_count if ev.contact_available else max(ev.wipe_count, int(ctx.get("script_contacts", 0)))
-    if count < target or not ctx.get("released_after_wipes"):
+    if not wipes_counted(ev, ctx) or not ctx.get("released_after_wipes"):
         return False
     return _released_and_clear(ev, ctx, "table")
+
+
+def wipes_counted(ev: EventState, ctx: dict[str, Any]) -> bool:
+    """Enough qualified wipe contacts; also True when nothing can count them (no script, no contact proxy)."""
+    if not ev.contact_available and not ctx.get("wipe_script"):
+        return True  # a learned policy wiping unobserved: only the sponge's return can be checked
+    count = ev.wipe_count if ev.contact_available else max(ev.wipe_count, int(ctx.get("script_contacts", 0)))
+    return count >= int(ctx.get("wipe_target_count", 6))
 
 
 def stage_failed_wipe(ev: EventState, pred: StagePrediction, ctx: dict[str, Any]) -> str | None:

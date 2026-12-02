@@ -42,7 +42,7 @@ import numpy as np
 
 from astra.orchestrator.event_detectors import EventDetectors
 from astra.orchestrator.stage_classifier import StageClassifier
-from astra.orchestrator.stage_specs import StageSpec, lid_open_estimate
+from astra.orchestrator.stage_specs import StageSpec, lid_open_estimate, wipes_counted
 from astra.types import (
     CONTROL_HZ,
     CanonicalObs,
@@ -291,6 +291,7 @@ class TaskOrchestrator:
             "regions": bool(self.detectors.regions),
             "enter_prob": self.enter_prob,
             "wipe_target_count": self.wipe_target_count,
+            "wipe_script": self.wipe_script,
             "carry_arm": carry_arm,
             "carry_start_z": None,
             "lift_m": 0.0,
@@ -453,10 +454,8 @@ class TaskOrchestrator:
                 ctx["release_pos"] = pos[arm].copy() if obs.eef_base_valid else None
                 ctx["release_region"] = ev.arm_regions[arm]
                 ctx["ticks_since_release"] = 0
-                if self.stage == Stage.WIPE_CHAMBER:
-                    count = ev.wipe_count if ev.contact_available else max(ev.wipe_count, ctx.get("script_contacts", 0))
-                    if count >= self.wipe_target_count:
-                        ctx["released_after_wipes"] = True
+                if self.stage == Stage.WIPE_CHAMBER and wipes_counted(ev, ctx):
+                    ctx["released_after_wipes"] = True
             elif ctx.get("released_after_grasp"):
                 ctx["ticks_since_release"] = int(ctx["ticks_since_release"]) + 1
             if ctx.get("release_pos") is not None and obs.eef_base_valid:
