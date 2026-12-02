@@ -167,9 +167,9 @@ def test_eval_holds_with_fk_and_no_models(tmp_path, rng):
     frames = FrameRecorder()
     assert pol.eval(env, env.first_obs(), usr, frames) is False
     acts = np.stack(env.actions)
-    assert acts.shape == (60, 19)
+    assert acts.shape == (60, 20)
     assert np.all(acts[:, 14:16] == 1.0)  # grippers open
-    np.testing.assert_allclose(acts[:, 16:19], 0.0)  # base still
+    np.testing.assert_allclose(acts[:, 16:20], 0.0)  # base still
     np.testing.assert_allclose(acts[1:, 0:7], np.repeat(acts[:1, 0:7], 59, 0), atol=1e-5)  # arm held
     assert len(frames) == pytest.approx(60 * 30 / 50, abs=2)
     summary = json.loads((tmp_path / "out" / "astra_episode.json").read_text())

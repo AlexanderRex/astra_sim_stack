@@ -40,8 +40,8 @@ def canon(pos=((0.5, 0.2, 1.0), (0.5, -0.2, 1.0)), grip=(0.0, 0.0), valid=True, 
 # ---------------------------------------------------------------- codec
 def test_codec_roundtrip_both_formats(schema, rng):
     codec = ActionCodec(schema)
+    schema.sim_action_format = "auto"
     for dims, dim in (([19, 20], 19), ([20], 20)):
-        codec.sim_format = "auto"
         assert codec.select_format(dims) == dim
         codec.reset()
         a = model_action(rv=rng.normal(size=3), grip=(1, 0), base=(0.3, -0.1, 0.5))
@@ -57,7 +57,7 @@ def test_codec_roundtrip_both_formats(schema, rng):
 
 def test_codec_quaternions_stay_in_one_hemisphere(schema):
     codec = ActionCodec(schema)
-    codec.select_format([19])
+    codec.select_format([20])
     prev = None
     for ang in np.linspace(0, 2 * np.pi, 40):  # full turn: matrix_to_quat alone would flip sign
         q = codec.decode(model_action(rv=(0, 0, ang if ang < np.pi else ang - 2 * np.pi)), (False, False))[3:7]
@@ -76,6 +76,10 @@ def test_codec_format_errors(schema):
         ActionCodec(schema).select_format([20])
     with pytest.raises(ValueError):
         codec.encode(np.zeros(18))
+
+
+def test_shipped_schema_sends_wheels_so_the_base_is_smoothed_once(schema):
+    assert ActionCodec(schema).select_format([19, 20]) == 20
 
 
 # ---------------------------------------------------------------- safety
