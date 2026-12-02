@@ -8,7 +8,7 @@ checkpoint carries its own statistics (LeRobot pre/postprocessor for ACT, Gr00tN
 GR00T). Normalising here too would normalise twice or with the wrong stats.
 
 Inputs:  ``CanonicalObs`` (+ stage / prompt from the orchestrator where needed).
-Outputs: ``ActView``, ``Gr00tView``, classifier tensors.
+Outputs: ``ActView``, ``Gr00tView``, classifier tensors, vision classifier frame tensors.
 """
 
 from __future__ import annotations
@@ -17,7 +17,15 @@ import numpy as np
 
 from astra.schema import Schema
 from astra.types import (
+    BASE_VEL_FROM_WHEELS,
     CAMERA_NAMES,
+    SIM_ACTION_DIM,
+    SIM_ACTION_DIM_LEGACY,
+    SIM_BASE_VEL,
+    SIM_LEFT_GRIPPER,
+    SIM_RIGHT_GRIPPER,
+    SIM_WHEELS_LEGACY,
+    STATE_DIM,
     STATE_GRIPPER,
     STATE_LEFT_ARM_Q,
     STATE_LEFT_EEF_WORLD,
@@ -26,6 +34,7 @@ from astra.types import (
     ActView,
     CanonicalObs,
     Gr00tView,
+    VISION_PROPRIO_DIM,
     Stage,
 )
 
@@ -193,4 +202,67 @@ class ClassifierViewBuilder:
                 [hwc_uint8_to_chw_float(resize_image(o.images[name], hw)) for o in window], axis=0
             )
         out["state"] = np.stack([np.asarray(o.state, dtype=np.float32) for o in window], axis=0)
+        return out
+
+
+# Per-camera input size of the vision event classifier: multiples of the ViT patch size (14). The head
+# camera (480×640) keeps roughly its aspect ratio (22 × 14 = 308 ≈ 224 × 4/3).
+VISION_IMAGE_HW: dict[str, tuple[int, int]] = {
+    "head": (224, 308),
+    "left_wrist": (224, 224),
+    "right_wrist": (224, 224),
+}
+
+
+def vision_proprio(state: np.ndarray, last_action: np.ndarray) -> np.ndarray:
+    """(39,) proprio input of the vision classifier: state 34 | gripper commands 2 | base velocity 3.
+
+    Args:
+        state: (34,) state vector.
+        last_action: the sim action applied on the previous tick, (19,) or the legacy (20,) form
+            whose wheel values are projected to ``[vx, vy, wz]``. Any other size counts as no action
+            (zeros), as on the first tick.
+
+    Returns:
+        float32 (39,). Gripper commands are 1 for close (sim value < 0), 0 for open, as in the model
+        action layout. Training must build the row of step t from the action of step t - 1.
+    """
+    a = np.asarray(last_action, dtype=np.float64).reshape(-1)
+    grip = np.zeros(2)
+    base = np.zeros(3)
+    if a.size in (SIM_ACTION_DIM, SIM_ACTION_DIM_LEGACY):
+        grip = (a[[SIM_LEFT_GRIPPER, SIM_RIGHT_GRIPPER]] < 0).astype(np.float64)
+        base = BASE_VEL_FROM_WHEELS @ a[SIM_WHEELS_LEGACY] if a.size == SIM_ACTION_DIM_LEGACY else a[SIM_BASE_VEL]
+    s = np.asarray(state, dtype=np.float32).reshape(-1)
+    if s.size != STATE_DIM:
+        raise ValueError(f"state has {s.size} values, expected {STATE_DIM}")
+    out = np.concatenate([s, grip, base]).astype(np.float32)
+    assert out.size == VISION_PROPRIO_DIM
+    return out
+
+
+class VisionFrameBuilder:
+    """Newest CanonicalObs → one frame of vision event classifier input.
+
+    Unlike ``ClassifierViewBuilder`` this builds a single frame: the classifier encodes each frame
+    once and keeps the encoded tokens of the last frames itself. No ImageNet normalisation here; the
+    checkpoint's frame encoder applies it (same rule as the other views).
+
+    Attributes:
+        image_hw: per-camera (H, W), ``VISION_IMAGE_HW``.
+        interpolation: OpenCV resize mode; the training data loader must use the same.
+    """
+
+    def __init__(self, interpolation: str = "area") -> None:
+        self.image_hw = dict(VISION_IMAGE_HW)
+        self.interpolation = interpolation
+
+    def build(self, obs: CanonicalObs) -> dict[str, np.ndarray]:
+        """``{"images.<camera>": (3, H, W) float32 in [0, 1], "proprio": (39,) float32, "tick": ()}``."""
+        out: dict[str, np.ndarray] = {
+            f"images.{name}": hwc_uint8_to_chw_float(resize_image(obs.images[name], hw, self.interpolation))
+            for name, hw in self.image_hw.items()
+        }
+        out["proprio"] = vision_proprio(obs.state, obs.last_action)
+        out["tick"] = np.asarray(obs.tick, dtype=np.int64)
         return out

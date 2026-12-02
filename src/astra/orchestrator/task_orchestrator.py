@@ -34,6 +34,7 @@ Outputs: OrchestratorOutput (stage, phase, prompt, event, budget left, retries).
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 from collections.abc import Callable
 from typing import Any
@@ -43,6 +44,7 @@ import numpy as np
 from astra.orchestrator.event_detectors import EventDetectors
 from astra.orchestrator.stage_classifier import StageClassifier
 from astra.orchestrator.stage_specs import StageSpec, lid_open_estimate
+from astra.orchestrator.vision_event_classifier import VisionEventClassifier
 from astra.types import (
     CONTROL_HZ,
     CanonicalObs,
@@ -53,6 +55,7 @@ from astra.types import (
     SimAction,
     Stage,
     StagePrediction,
+    VisionEvents,
 )
 
 log = logging.getLogger(__name__)
@@ -67,7 +70,9 @@ class TaskOrchestrator:
         cfg: ``runtime.yaml: orchestrator`` section.
         specs: six StageSpec in Stage order.
         detectors: rule-based event detectors.
-        classifier: learned stage classifier.
+        classifier: learned stage classifier (``StageClassifier`` or ``VisionEventClassifier``).
+        last_vision_events: object-level output of the vision event classifier on the last tick;
+            None with the older stage classifier or without a checkpoint.
         enabled: False → always Stage.LIFT_LID with no events (single-policy mode).
         control_hz: tick rate.
         debounce_ticks: agreement length before an advance.
@@ -100,7 +105,7 @@ class TaskOrchestrator:
         cfg: dict[str, Any],
         specs: list[StageSpec],
         detectors: EventDetectors,
-        classifier: StageClassifier,
+        classifier: StageClassifier | VisionEventClassifier,
         control_hz: float = CONTROL_HZ,
         wipe_script: bool = True,
         wipe_target_count: int = 6,
@@ -134,6 +139,7 @@ class TaskOrchestrator:
         self.context: dict[str, Any] = {}
         self.last_events: EventState | None = None
         self.last_prediction: StagePrediction | None = None
+        self.last_vision_events: VisionEvents | None = None
         self.last_reason: str = ""
         self.transitions: list[tuple[int, str, str, str]] = []
         self._tick: int = 0
@@ -141,7 +147,7 @@ class TaskOrchestrator:
     @property
     def vision(self) -> bool:
         """True when the classifier produces real predictions."""
-        return bool(self.classifier.enabled and self.classifier.model is not None)
+        return bool(self.classifier.ready)
 
     def reset(self) -> None:
         """Episode start: stage = LIFT_LID, counters cleared, detectors and classifier reset."""
@@ -163,6 +169,7 @@ class TaskOrchestrator:
         self.context = {}
         self.last_events = None
         self.last_prediction = None
+        self.last_vision_events = None
         self.last_reason = ""
         self.transitions = []
         self._tick = 0
@@ -179,8 +186,9 @@ class TaskOrchestrator:
         Args:
             obs: canonical observation of this tick.
             last_action: sim action sent on the previous tick.
-            classifier_inputs: output of ``ObservationAdapter.classifier_input()``, or the method
-                itself (then the window is built only on classifier inference ticks).
+            classifier_inputs: the adapter input named by ``classifier.input_kind``
+                (``classifier_input()`` for "window", ``vision_frame_input()`` for "frame"), or that
+                method itself (then the input is built only on classifier inference ticks).
 
         Returns:
             OrchestratorOutput for this tick.
@@ -189,7 +197,9 @@ class TaskOrchestrator:
         self._tick = tick
         ev = self.detectors.update(obs, last_action)
         pred = self.classifier.predict(tick, classifier_inputs) if self.enabled else self._no_prediction()
+        pred = self._stage_view(pred)
         self.last_events, self.last_prediction = ev, pred
+        self.last_vision_events = getattr(self.classifier, "last_events", None)
 
         if not self.enabled:
             return OrchestratorOutput(
@@ -258,6 +268,12 @@ class TaskOrchestrator:
                 self.context["script_contacts"] = int(contacts)
 
     # ------------------------------------------------------------------ internals
+    def _stage_view(self, pred: StagePrediction) -> StagePrediction:
+        """With per-stage outcome checks, ``scene_ok`` is the check of the current stage's goal."""
+        if pred.outcome_ok is None or not 0 <= int(self.stage) < len(pred.outcome_ok):
+            return pred
+        return dataclasses.replace(pred, scene_ok=float(pred.outcome_ok[int(self.stage)]))
+
     def _no_prediction(self) -> StagePrediction:
         from astra.orchestrator.stage_classifier import uninformative_prediction
 

@@ -63,7 +63,7 @@ from robofinals.distributed.chamber_schema import JOINT_DEFAULT_POS
 from astra.adapter.history import HistoryBuffer
 from astra.adapter.kinematics import ForwardKinematics
 from astra.adapter.rotations import matrix_to_rot6d, quat_to_matrix
-from astra.adapter.views import ActViewBuilder, ClassifierViewBuilder, Gr00tViewBuilder
+from astra.adapter.views import ActViewBuilder, ClassifierViewBuilder, Gr00tViewBuilder, VisionFrameBuilder
 from astra.schema import Schema
 from astra.types import (
     CAMERA_NAMES,
@@ -92,7 +92,7 @@ class ObservationAdapter:
         cfg: ``runtime.yaml: adapter`` section.
         fk: forward kinematics for base-frame EEF poses.
         history: ring buffer of recent CanonicalObs.
-        act_views / groot_views / classifier_views: view builders.
+        act_views / groot_views / classifier_views / vision_views: view builders.
         tick: control ticks since reset.
         last_valid: last observation that passed validation (fallback on invalid ticks).
         invalid_streak: consecutive invalid ticks.
@@ -110,6 +110,7 @@ class ObservationAdapter:
         self.act_views.interpolation = str(cfg.get("act_resize_interpolation", "area"))
         self.groot_views = Gr00tViewBuilder(schema)
         self.classifier_views = ClassifierViewBuilder()
+        self.vision_views = VisionFrameBuilder()
         self.tick: int = 0
         self.last_valid: CanonicalObs | None = None
         self.invalid_streak: int = 0
@@ -369,6 +370,15 @@ class ObservationAdapter:
             return {}
         cv = self.classifier_views
         return cv.build(self.history.window(cv.seconds, cv.rate_hz))
+
+    def vision_frame_input(self) -> dict[str, Any]:
+        """Vision event classifier input: the newest frame only (delegates to ``VisionFrameBuilder``).
+
+        Returns an empty dict while the history is empty.
+        """
+        if len(self.history) == 0:
+            return {}
+        return self.vision_views.build(self.history.latest())
 
 
 # ---------------------------------------------------------------------- helpers

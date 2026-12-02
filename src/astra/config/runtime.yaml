@@ -5,6 +5,8 @@ checkpoints:
   act: null                          # path to LeRobot ACT pretrained_model/ directory
   groot: null                        # path to fine-tuned GR00T N1.7 checkpoint directory
   stage_classifier: null             # path to stage classifier weights
+  vision_classifier: null            # vision event classifier directory (meta.json, frame_encoder.pt,
+                                     # temporal_heads.pt); replaces stage_classifier when set
 device: cuda:0                       # relative checkpoint / calibration paths resolve against this file's directory
 episode_limit_s: 900.0               # stop the control loop after this much sim time
 video_cameras: [head]                # cameras in the eval video (same height required)
@@ -48,6 +50,11 @@ orchestrator:
   retract_m: 0.10                    # stages 3-5: hand must move this far from where it released
   extract_lift_m: 0.10               # stage 2: part lifted this far since the grasp (without regions)
   script_enter_hold_s: 2.0           # WIPE_CHAMBER without regions and contact proxy: hold the sponge this long before the script
+
+vision_classifier:                   # decision layer; window and rate come from the checkpoint's meta.json
+  check_low: 0.2                     # calibrated outcome probability at or below this → failure
+  check_high: 0.8                    # at or above this → success; in between → unknown (never advances)
+  check_debounce: 3                  # agreeing inference results (5 Hz) before a check changes
 
 detectors:
   holding_margin_rad: 0.08           # settled gripper below 1.703 - margin → holding an object
