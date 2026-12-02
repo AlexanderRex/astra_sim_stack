@@ -31,8 +31,8 @@ runner:
   max_epochs: 200
   max_steps: -1
   only_eval: False
-  val_check_interval: 10
-  save_interval: 20
+  val_check_interval: -1         # no in-loop eval: its env is a second sim (3.3 GB GPU); evaluate afterwards
+  save_interval: 25              # ~23.5 GB per checkpoint (resumable state incl. fp32 optimizer + weights)
   seq_length: 4096
   max_prompt_length: 30
   resume_dir: null
@@ -139,10 +139,14 @@ rollout:
 actor:
   group_name: "ActorGroup"
   training_backend: "fsdp"
-  micro_batch_size: 4
+  micro_batch_size: 2            # 4 runs out of GPU memory in backward next to the sim
   global_batch_size: 32
   seed: 1234
   enable_offload: True
+  offload_weights: False         # astra.rl.actor: offload only the optimizer state (host memory)
+  freeze:                        # astra.rl.actor: train less of the action head (GPU memory)
+    vl_self_attention: true
+    dit_blocks_below: 16         # of 32
   model:
     model_type: "gr00t_n1d7"
     model_path: /workspace/checkpoints/checkpoint-30000-rlinf  # scripts/prepare_rl_checkpoint.py
@@ -150,7 +154,7 @@ actor:
     precision: "bf16"
     trust_remote_code: True
     is_lora: False
-    action_dim: null             # from the checkpoint
+    action_dim: 23               # the checkpoint's action width; the PPO loss reshapes log-probs by it
     num_action_chunks: 20        # control steps per inference, as the eval executor (execute_steps.groot)
     denoising_steps: 4
     obs_converter_type: "astra"
@@ -174,6 +178,7 @@ actor:
       padding_value: 0           # no text padding: every stage prompt has the same length, and eval runs unpadded
     num_steps: 4
   optim:
+    master_weights_fp32: True    # astra.rl.optim.MasterAdamW: bf16 AdamW rounds most updates away
     lr: 5.0e-6
     value_lr: 1.0e-4
     adam_beta1: 0.9

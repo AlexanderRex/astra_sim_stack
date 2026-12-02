@@ -30,5 +30,7 @@ exec "${repo_root}/scripts/start_train.sh" bash -c '
     export RLINF_EXT_MODULE=astra.rl.rlinf_env
     # Ray starts inside the container; keep its files on the container disk.
     export RAY_TMPDIR=/tmp/ray
+    # Not PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True: RLinf sends the weights to the rollout
+    # worker as CUDA IPC handles, which then need pidfd_getfd, not permitted in the container.
     exec python -m astra.rl.train --config-name "$0" "$@"
 ' "${config}" "$@"
