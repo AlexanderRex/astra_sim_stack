@@ -1,0 +1,30 @@
+# Python packages the RL training image adds to the sim image (docker/train.Dockerfile).
+# Installed under the task repo's runtime-constraints.txt, so torch 2.11 and numpy 2.3.1 stay as the
+# eval sim has them. Packages the sim image already has (ray, hydra-core, scipy, pandas, einops,
+# pyzmq, msgpack, opencv, tensorboard, wandb) are not listed.
+
+# RLinf 0f9ea98 core dependencies (its pyproject.toml); RLinf itself goes in with --no-deps.
+accelerate
+datasets==3.6.0
+torchdata
+sortedcontainers
+nvitop
+
+# Isaac Lab's rlinf extra (source/isaaclab_contrib/setup.py at 28a37ce) with RLinf's N1.7 pins.
+# lerobot and mujoco from RLinf's gr00t_n1d7.txt serve its LIBERO envs only and are left out.
+av==15.0.0
+numpydantic>=1.7.0
+albumentations==1.4.18
+decord2
+dm-tree
+diffusers==0.35.1
+timm>=1.0.14
+peft==0.17.1
+
+# Isaac-GR00T 1a1837f (its pyproject.toml); the package itself goes in with --no-deps.
+# flash-attn is left out: no wheel exists for torch 2.11 + CUDA 13.0, and GR00T falls back to SDPA.
+transformers==4.57.3
+tokenizers>=0.22,<0.23
+tyro==0.9.17
+lmdb==1.7.5
+msgpack-numpy==0.4.8
