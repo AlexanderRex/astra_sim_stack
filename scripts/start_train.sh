@@ -16,7 +16,8 @@ read-only at /workspace/checkpoints, the Hugging Face hub cache read-only at /hf
 
   scripts/start_train.sh python -m astra.rl.env_check --num-envs 2
 
-Build the image first with scripts/build_train.sh. SIM_CPUSET pins the container as for the sim.
+Build the image first with scripts/build_train.sh. SIM_CPUSET pins the container as for the sim;
+DATA_DIR replaces data/ (e.g. another checkout's, where the downloads are).
 Paths may be symlinks (git worktrees); their targets are mounted.
 EOF
 }
@@ -35,8 +36,9 @@ docker image inspect "${TRAIN_IMAGE}" >/dev/null 2>&1 || {
 TRAIN_TASK_REPO="$(realpath "${repo_root}/third_party/task_repo")"
 TRAIN_CHECKPOINTS="$(realpath "${repo_root}/src/astra/checkpoints")"
 TRAIN_HF_CACHE="$(realpath "${HF_CACHE:-${TRAIN_CHECKPOINTS}/hf_home/hub}")"
-mkdir -p "${repo_root}/data"
-TRAIN_DATA="$(realpath "${repo_root}/data")"
+TRAIN_DATA="${DATA_DIR:-${repo_root}/data}"
+mkdir -p "${TRAIN_DATA}"
+TRAIN_DATA="$(realpath "${TRAIN_DATA}")"
 export TRAIN_IMAGE TRAIN_TASK_REPO TRAIN_CHECKPOINTS TRAIN_HF_CACHE TRAIN_DATA
 
 (($# > 0)) || set -- bash

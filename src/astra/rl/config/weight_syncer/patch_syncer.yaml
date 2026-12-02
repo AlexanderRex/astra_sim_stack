@@ -1,0 +1,11 @@
+# Copied from RLinf 0f9ea98 examples/embodiment/config/weight_syncer/patch_syncer.yaml (Apache-2.0).
+type: patch
+patch:
+  snapshot_device: cpu
+  delta_encoding: True
+  compression: none
+
+  init_sync:
+    enabled: True
+    prefixes: null
+    bucket_size: 134217728
