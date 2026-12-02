@@ -9,19 +9,24 @@ client_url="https://nvidia.github.io/IsaacCapture/client/release-1.3.x"
 
 usage() {
     cat <<EOF
-Usage: scripts/xr_check.sh
+Usage: scripts/xr_check.sh [--galbot]
 
 Runs Isaac Lab's Franka cube-stacking demo (headless) driven by motion controllers
 and starts the CloudXR runtime, so a Quest 3 can connect and stream the scene in
-stereo. Ctrl+C stops it. See README, "VR check".
+stereo. With --galbot, runs scripts/galbot_xr_teleop.py instead: Galbot in the
+task scene. Ctrl+C stops it. See README, "VR check".
 
 Running it accepts the NVIDIA CloudXR EULA:
 https://github.com/NVIDIA/IsaacTeleop/blob/main/deps/cloudxr/CLOUDXR_LICENSE
 EOF
 }
 
+run='cd /workspace/isaaclab && exec python -u scripts/environments/teleoperation/teleop_se3_agent.py \
+    --task Isaac-Stack-Cube-Franka-IK-Abs-v0 --headless --xr'
+# shellcheck disable=SC2016  # $PYTHON_BIN expands inside the container
 case "${1:-}" in
     "") ;;
+    --galbot) run='source scripts/runtime_common.sh && exec "$PYTHON_BIN" -u /workspace/astra/galbot_xr_teleop.py' ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
 esac
@@ -56,5 +61,5 @@ echo "On the headset: open ${client_url}, Server IP ${host_ip:-<IP of this machi
 exec "${compose[@]}" run --rm --no-deps \
     -v "${state}/isaaclab.python.kit:/workspace/isaaclab/apps/isaaclab.python.kit:ro" \
     -v "${state}/home:/tmp/xrhome" -e HOME=/tmp/xrhome \
-    sim bash -c 'cd /workspace/isaaclab && exec python -u scripts/environments/teleoperation/teleop_se3_agent.py \
-        --task Isaac-Stack-Cube-Franka-IK-Abs-v0 --headless --xr'
+    -v "${repo_root}/scripts/galbot_xr_teleop.py:/workspace/astra/galbot_xr_teleop.py:ro" \
+    sim bash -c "${run}"

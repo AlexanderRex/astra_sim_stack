@@ -160,6 +160,32 @@ names an RTX 5090 (or RTX PRO 6000) and a Threadripper 7960X for 45 FPS with 120
 so expect a lower frame rate on a laptop. Details:
 [`docs/source/how-to/cloudxr_teleoperation.rst`](third_party/IsaacLab/docs/source/how-to/cloudxr_teleoperation.rst).
 
+### Galbot in VR
+
+```bash
+./scripts/xr_check.sh --galbot
+```
+
+runs [`scripts/galbot_xr_teleop.py`](scripts/galbot_xr_teleop.py) in the sim container: the task
+scene with Galbot, built as the evaluation service builds it from
+[`docker/eval_server.json`](docker/eval_server.json), headless and without the robot's cameras.
+Connect the headset as in the steps above; the view is attached to the robot's base and moves with it.
+Run it from the main checkout after `scripts/build_sim.sh`: it needs the task repo submodule with
+its local patch, which a fresh `git worktree` does not have.
+
+| Control | Effect |
+|---|---|
+| **Play** in the client's panel | starts the simulation; from then on each hand follows its controller |
+| Moving or turning a controller | moves or turns that hand by the same amount, in the robot's base frame |
+| Trigger | closes that hand's gripper while held |
+| Left stick | drives the base forward, back and sideways |
+| Right stick, left/right | turns the base |
+| **Pause**, then **Play** | clutch: move your hands to a comfortable position while paused; on Play the hands keep their place and follow from the new controller positions |
+| **Reset** | restarts the episode |
+
+The simulation runs slower than real time (without cameras about 0.6 to 0.7 times on an RTX 4090
+laptop, before the headset's rendering). Nothing is recorded yet.
+
 ## Known issues
 
 - **First build is long.** It pulls Isaac Sim (tens of GB) and builds three images. Later runs reuse
