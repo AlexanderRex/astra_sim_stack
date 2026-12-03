@@ -12,11 +12,16 @@ from astra.perception.chamber_localization import DISK_Z, open_chamber_anchor
 from astra.perception.circle_localization import fit_circle
 from astra.perception.disk_localization import find_disk, find_front_yaw
 from astra.perception.galbot import JOINT_DEFAULT_POS, GalbotCalibration, array, read_sensors
+from astra.perception.localization import _table
 
 HELD_DISK_CENTER = np.array([-.2614, .0449, .0147])
 VISUAL_GRASP_LIMIT_RAD = 1.69
 GRIPPER_TIP = np.array([-.285, 0., 0.])
 HANDLE_APPROACH_TIP = np.array([.055, .032, .070])
+# From Table291 and Chamber001_01 in Scene/scene04_1.usd. The tabletop
+# plane and fixture offset are expressed in the base and front-facing frames.
+TABLE_HEIGHT = .718
+TABLE_TO_CHAMBER = np.array([-.258, .522, 0.])
 
 # Positions relative to the disk center in the chamber-facing frame.
 # Each row specifies the position, xyzw tool orientation, gripper, and ticks.
@@ -51,6 +56,18 @@ def find_lifted_disk(rgb, camera, wrist):
         if found is not None:
             return found
     return None
+
+
+def chamber_from_table(rgb, camera):
+    """Predict the chamber search area from a visible tabletop."""
+    table = _table(rgb, camera, TABLE_HEIGHT)
+    if table is None or table.score < .36:
+        return None
+    heading = (table.yaw_rad + np.pi) % np.pi - np.pi / 2
+    if abs(heading) > .55:
+        return None
+    center = np.asarray(table.base_xyz_m[:2]) + Rotation.from_euler("z", heading).apply(TABLE_TO_CHAMBER)[:2]
+    return np.r_[center, DISK_Z], heading
 
 
 class ExtractPartPolicy(BasePolicy):
@@ -100,6 +117,16 @@ class ExtractPartPolicy(BasePolicy):
                     and np.linalg.norm(measured_rim[0][:2] - prior[0][:2]) > .19):
                 measured_rim = None
             rim = prior if measured_rim is None else measured_rim
+            if prior is None:
+                # At the initial standoff, the front rim can project
+                # into the expected range of the rear rim. Check the first
+                # search area against the tabletop before using the rim alone.
+                table_anchor = chamber_from_table(rgb, camera)
+                if table_anchor is not None and (
+                    rim is None or np.linalg.norm(rim[0][:2] - table_anchor[0][:2]) > .19
+                ):
+                    rim = table_anchor
+                    measured_rim = None
             if rim is None:
                 return None
             if center is None or np.linalg.norm(center[:2] - rim[0][:2]) > .12:
