@@ -212,11 +212,20 @@ class FrameEncoder(nn.Module):
 # ------------------------------------------------------------------ temporal heads (L5-L6)
 def window_mask(valid: torch.Tensor) -> torch.Tensor:
     """(B, 1, T, T) attention mask: causal, valid keys only, and every step always sees itself (a
-    padded step otherwise has no key at all and its softmax would be NaN)."""
-    t = valid.shape[1]
-    causal = torch.ones(t, t, dtype=torch.bool, device=valid.device).tril()
-    eye = torch.eye(t, dtype=torch.bool, device=valid.device)
+    padded step otherwise has no key at all and its softmax would be NaN).
+
+    The step indices come from ``valid`` itself (``ones_like``), not from a device argument: a traced
+    device argument is a constant, and the exported module would then only run on the device of the trace."""
+    step = torch.ones_like(valid[0], dtype=torch.long).cumsum(0)
+    causal = step[:, None] >= step[None, :]
+    eye = step[:, None] == step[None, :]
     return ((causal[None] & valid[:, None, :]) | eye[None])[:, None]
+
+
+def repeat_rows(x: torch.Tensor, n: int) -> torch.Tensor:
+    """Each row of x repeated n times in place, (B, ...) → (B·n, ...): ``repeat_interleave(n, dim=0)``
+    without the index tensor that tracing would record on the device of the trace."""
+    return x[:, None].expand(x.shape[0], n, *x.shape[1:]).reshape(x.shape[0] * n, *x.shape[1:])
 
 
 class RotaryTime(nn.Module):
@@ -273,8 +282,8 @@ class TemporalHeads(nn.Module):
         for blk in self.scene:
             h = blk(h, mask, (cos, sin))
         o = object_tokens.permute(0, 2, 1, 3).reshape(b * n, t, d)
-        orope = (cos.repeat_interleave(n, dim=0), sin.repeat_interleave(n, dim=0))
-        omask = mask.repeat_interleave(n, dim=0)
+        orope = (repeat_rows(cos, n), repeat_rows(sin, n))
+        omask = repeat_rows(mask, n)
         for blk in self.objects:
             o = blk(o, omask, orope)
         o = o.reshape(b, n, t, d).permute(0, 2, 1, 3)

@@ -195,3 +195,28 @@ def test_export_loads_in_runtime_wrapper_and_matches_eager(cfg, nets, tmp_path):
     np.testing.assert_allclose(pred.stage_probs, want, atol=1e-5)
     assert pred.lid_open == pytest.approx(float(eager["lid_angle"][0]), abs=1e-5)
     np.testing.assert_allclose(clf.last_events.object_xyz, eager["object_xyz"][0].numpy(), atol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("trace_dev,run_dev", [("cpu", "cuda"), ("cuda", "cpu"), ("cuda", "cuda")])
+def test_export_runs_on_any_device(cfg, tmp_path, trace_dev, run_dev):
+    """A trace records device arguments and index tensors as constants: the modules must avoid them, or a
+    checkpoint only runs on the device it was exported on (the runtime loads it on runtime.yaml's device)."""
+    torch.manual_seed(0)
+    enc, tmp = FrameEncoder(cfg, load_backbone("tiny", None)).eval(), TemporalHeads(cfg).eval()
+    f, o, a, v = frames(cfg)
+    v[:, :2] = False
+    images = {cam: torch.rand(1, 3, *hw) for cam, hw in VISION_IMAGE_HW.items()}
+    proprio = torch.randn(1, VISION_PROPRIO_DIM)
+    with torch.no_grad():
+        want_t, want_e = tmp(f, o, a, v), enc(images, proprio)
+    out = export_checkpoint(enc.to(trace_dev), tmp.to(trace_dev), tmp_path / "ckpt")
+    t_mod = torch.jit.load(str(out / "temporal_heads.pt"), map_location=run_dev)
+    e_mod = torch.jit.load(str(out / "frame_encoder.pt"), map_location=run_dev)
+    with torch.no_grad():
+        got_t = t_mod(f.to(run_dev), o.to(run_dev), a.to(run_dev), v.to(run_dev))
+        got_e = e_mod({k: x.to(run_dev) for k, x in images.items()}, proprio.to(run_dev))
+    for k in OUTPUT_SHAPES:
+        torch.testing.assert_close(got_t[k].cpu(), want_t[k], atol=1e-5, rtol=1e-4)
+    for k in want_e:
+        torch.testing.assert_close(got_e[k].cpu(), want_e[k], atol=1e-5, rtol=1e-4)
