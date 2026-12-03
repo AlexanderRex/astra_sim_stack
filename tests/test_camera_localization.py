@@ -1,12 +1,13 @@
 from dataclasses import replace
 import unittest
+from unittest.mock import patch
 
 import cv2
 import numpy as np
 from robofinals.distributed.chamber_schema import JOINT_DEFAULT_POS
 
 from astra.perception.galbot import GalbotCalibration, OBSERVATION_KEYS, read_sensors
-from astra.perception.localization import Detection, WorkbenchLocalizer, _chamber
+from astra.perception.localization import Detection, WorkbenchLocalizer, _chamber, _sponge
 from astra.perception.view_search import ViewSearch
 
 
@@ -78,6 +79,41 @@ class CameraLocalizationTest(unittest.TestCase):
         paint([[x, y, z] for x in (1.75, 2.45) for y in (-.361, .361) for z in (.72, 1.134)], (191, 191, 191))
         chamber = WorkbenchLocalizer(self.calibration).locate({"head": rgb}, self.joints)["chamber"]
         np.testing.assert_allclose(chamber.base_xyz_m[:2], [2.10, 2.2], atol=.08)
+
+    def test_visible_chamber_recovers_quarter_turned_table_fit(self):
+        camera = self.calibration.cameras(self.joints)["head"]
+        rgb = np.full((camera.height, camera.width, 3), (62, 88, 120), dtype=np.uint8)
+        yaw = -.66
+        axes = np.array([[np.cos(yaw), np.sin(yaw)], [-np.sin(yaw), np.cos(yaw)]])
+        table_center = np.array([1.84, -.05])
+        chamber_center = table_center + np.array([-.522, -.258]) @ axes
+
+        def paint(center, length, width, heights, color):
+            xy = center + np.array([[x, y] for x in (-length / 2, length / 2)
+                                     for y in (-width / 2, width / 2)]) @ axes
+            pixels = camera.project(np.c_[np.tile(xy, (len(heights), 1)), np.repeat(heights, 4)])
+            cv2.fillConvexPoly(rgb, cv2.convexHull(np.rint(pixels).astype(np.int32)), color)
+
+        paint(table_center, 1.8, 1.2, [.72], (241, 241, 241))
+        paint(chamber_center, .70, .722, [.72, 1.134], (53, 59, 66))
+        paint(chamber_center, .70, .722, [1.134], (191, 191, 191))
+        bad_fit = Detection("table", (2.38, -.065, .72), yaw + np.pi / 2, np.pi, .48, "head", [])
+        with patch("astra.perception.localization._table", return_value=bad_fit):
+            hits = WorkbenchLocalizer(self.calibration).locate({"head": rgb}, self.joints)
+        np.testing.assert_allclose(hits["chamber"].base_xyz_m[:2], chamber_center, atol=.06)
+        np.testing.assert_allclose(hits["table"].base_xyz_m[:2], table_center, atol=.06)
+
+    def test_distant_sponge_uses_its_outline_on_the_table_plane(self):
+        camera = self.calibration.cameras(self.joints)["head"]
+        rgb = np.full((camera.height, camera.width, 3), 220, dtype=np.uint8)
+        outline = np.array([[245, 198], [252, 196], [257, 197], [256, 200], [249, 201], [245, 200]])
+        cv2.fillConvexPoly(rgb, outline, (95, 187, 178))
+        expected = camera.pixels_on_plane([[251., 198.5]], .731)[0]
+        table = Detection("table", (*expected[:2], .72), 0., np.pi, .6, "head", [])
+
+        hit = _sponge(rgb, camera, table)
+        self.assertIsNotNone(hit)
+        np.testing.assert_allclose(hit.base_xyz_m, expected, atol=.025)
 
     def test_view_search_uses_visible_table_to_translate(self):
         search = ViewSearch(.65, 10)
