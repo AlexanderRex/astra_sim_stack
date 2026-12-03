@@ -3,7 +3,7 @@
 import cv2
 import numpy as np
 
-from .localization import _line_support, _mask_at, _roof_material_support
+from .localization import _inside_image, _line_support, _mask_at, _roof_material_support
 
 
 def closed_lid_anchor(rgb, camera, *, require_panel=True):
@@ -16,7 +16,9 @@ def closed_lid_anchor(rgb, camera, *, require_panel=True):
     edge_distance = cv2.distanceTransform((cv2.Canny(gray, 20, 62) == 0).astype(np.uint8),
                                           cv2.DIST_L2, 3)
     neutral = np.ptp(rgb, axis=2) < 27
-    material = neutral & (gray > 140) & (gray < 240)
+    # Scene lighting can render the same lid dark or clipped white.
+    material = neutral & (gray >= 35)
+    midtone = material & (gray > 140) & (gray < 240)
     panel = neutral & (gray > 10) & (gray < 130)
     width, height = np.meshgrid(np.linspace(-.239, .239, 7), np.linspace(.845, 1.040, 6))
     best = None
@@ -47,7 +49,13 @@ def closed_lid_anchor(rgb, camera, *, require_panel=True):
             panel_score = float(_mask_at(panel, camera.project(np.c_[sample, height.ravel()]), camera).mean())
             if require_panel and panel_score < .49:
                 continue
-            score = _line_support(edge_distance, uv) - .15 * abs(length - .70) + .18 * panel_score
+            roof_edges = _line_support(edge_distance, uv)
+            if _roof_material_support(midtone, uv) < .78:
+                # A cropped near-white tabletop can look like the lid. Require
+                # the whole outline when relying on the wider exposure range.
+                if not _inside_image(uv, camera, border=2).all() or roof_edges < .48:
+                    continue
+            score = roof_edges - .15 * abs(length - .70) + .18 * panel_score
             if best is None or score > best[0]:
                 yaw = float(np.arctan2(forward[1], forward[0]))
                 best = score, front + .339 * forward, yaw
