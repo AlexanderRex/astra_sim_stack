@@ -62,9 +62,9 @@ def _rect(center, axes, length, width):
     return center + (corners * [length / 2, width / 2]) @ axes
 
 
-def _table_masks(rgb):
+def _table_masks(rgb, *, white_min=217):
     red, green, blue = rgb.astype(np.int16).transpose(2, 0, 1)
-    bright = (np.minimum(np.minimum(red, green), blue) > 217) & (np.abs(blue - red) < 21)
+    bright = (np.minimum(np.minimum(red, green), blue) > white_min) & (np.abs(blue - red) < 21)
     blue_floor = (blue - red > 16) & (blue - green > 6) & (red < 175)
     return bright, blue_floor
 
@@ -114,6 +114,17 @@ def _edge_support(corners, camera, height, bright, floor):
 
 def _table(rgb, camera, height):
     bright, floor = _table_masks(rgb)
+    table = _fit_table(rgb, camera, height, bright, floor)
+    if table is not None:
+        return table
+    # A shadowed tabletop may have no edge pixels above the usual white
+    # threshold. Keep the usual fit when present to avoid picking up metal
+    # reflections and the forearms as tabletop.
+    bright, _ = _table_masks(rgb, white_min=192)
+    return _fit_table(rgb, camera, height, bright, floor)
+
+
+def _fit_table(rgb, camera, height, bright, floor):
     edges = _table_edges(rgb, camera, height, bright, floor)
     best = None
     grid = np.stack(np.meshgrid(np.linspace(-.78, .78, 11), np.linspace(-.49, .49, 9)), axis=-1).reshape(-1, 2)
@@ -257,7 +268,12 @@ def _chamber(rgb, camera, table):
     chroma = np.ptp(pixels, axis=2)
     value = np.mean(pixels, axis=2)
     neutral = (chroma < 27) & (value < 233)
-    roof_material = (chroma < 26) & (value >= 140) & (value < 237)
+    # The head camera sees the lid from dark to clipped white under the room lights.
+    # Keep the narrower material test on wrist views, where table and arm reflections
+    # can fit the roof outline without showing the chamber.
+    roof_material = (chroma < 26) & (value >= 35)
+    if camera.name != "head":
+        roof_material &= (value >= 140) & (value < 237)
     # A dark panel may have the same luminance as the surroundings. Use two
     # material hypotheses and require the image edges to support the projection.
     mask = np.stack([neutral & (value >= 24), neutral & (value >= 130)], axis=-1).astype(np.uint8)
@@ -281,11 +297,14 @@ def _chamber(rgb, camera, table):
             return
         if _roof_material_support(roof_material, roof_poly) < .80:
             return
+        roof_edges = _line_support(edge_distance, roof_poly)
+        if roof_edges < .48:
+            return
         hull = _silhouette(camera, center, frame, plane, CHAMBER_SIZE)
         score = _silhouette_score(mask, edge_distance, hull)
         if score < .36:
             return
-        score = .77 * score + .23 * _line_support(edge_distance, roof_poly)
+        score = .60 * score + .40 * roof_edges
         if score > best[0]:
             best = score, center, yaw, hull
 

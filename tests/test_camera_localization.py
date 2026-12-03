@@ -1,3 +1,4 @@
+from dataclasses import replace
 import unittest
 
 import cv2
@@ -5,7 +6,7 @@ import numpy as np
 from robofinals.distributed.chamber_schema import JOINT_DEFAULT_POS
 
 from astra.perception.galbot import GalbotCalibration, OBSERVATION_KEYS, read_sensors
-from astra.perception.localization import Detection, WorkbenchLocalizer
+from astra.perception.localization import Detection, WorkbenchLocalizer, _chamber
 from astra.perception.view_search import ViewSearch
 
 
@@ -47,17 +48,22 @@ class CameraLocalizationTest(unittest.TestCase):
             pixels = np.rint(camera.project(points)).astype(np.int32)
             cv2.fillConvexPoly(rgb, cv2.convexHull(pixels), color)
 
-        for color in ((191, 191, 191), (53, 59, 66)):
-            with self.subTest(chamber_rgb=color):
-                paint([[.82, -.6, .72], [2.62, -.6, .72], [2.62, .6, .72], [.82, .6, .72]], (241, 241, 241))
-                paint([[x, y, z] for x in (1.75, 2.45) for y in (-.361, .361) for z in (.72, 1.134)], color)
-                paint([[x, y, 1.134] for x in (1.75, 2.45) for y in (-.361, .361)], (191, 191, 191))
+        for table, panel, roof in ((241, (191, 191, 191), 191), (241, (53, 59, 66), 191),
+                                   (203, (53, 59, 66), 58), (203, (53, 59, 66), 252)):
+            with self.subTest(table=table, panel=panel, roof=roof):
+                paint([[.82, -.6, .72], [2.62, -.6, .72], [2.62, .6, .72], [.82, .6, .72]], (table,) * 3)
+                paint([[x, y, z] for x in (1.75, 2.45) for y in (-.361, .361) for z in (.72, 1.134)], panel)
+                paint([[x, y, 1.134] for x in (1.75, 2.45) for y in (-.361, .361)], (roof,) * 3)
                 paint([[x, y, .731] for x in (1.05, 1.14) for y in (.25, .295)], (95, 187, 178))
                 objects = localizer.locate({"head": rgb}, self.joints)
                 self.assertTrue({"table", "chamber", "sponge"}.issubset(objects))
                 np.testing.assert_allclose(objects["table"].base_xyz_m, [1.72, 0., .72], atol=.06)
                 np.testing.assert_allclose(objects["chamber"].base_xyz_m, [2.10, 0., .95174], atol=.08)
                 np.testing.assert_allclose(objects["sponge"].base_xyz_m, [1.095, .2725, .731], atol=.025)
+                if roof in (58, 252):
+                    # Hold the projection fixed to test the wrist's tighter exposure gate.
+                    wrist = replace(camera, name="right_wrist")
+                    self.assertIsNone(_chamber(rgb, wrist, objects["table"]))
 
     def test_enclosure_cut_by_the_frame_is_not_shifted_into_it(self):
         camera = self.calibration.cameras(self.joints)["head"]
