@@ -253,15 +253,19 @@ class LidPushPolicy(BasePolicy):
             old_part = find_disk(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), camera, near=center[:2])
             if old_part is not None:
                 views.append((old_part, heading))
-        views = [view for view in views if view is not None and abs(view[1]) <= .52
-                 and .48 <= view[0][0] <= 1.25 and abs(view[0][1]) <= .48]
         # Try full contours at all associated locations before accepting a
         # cropped or partial match from a single candidate.
-        for fit in ({}, {"clipped": True}, {"partial": True}):
-            for view in views:
-                angle = raised_lid_angle(rgb, camera, *view, **fit)
-                if angle is not None and angle >= np.deg2rad(30.):
-                    return *view, angle
+        fits = [(view, fit) for fit in ({}, {"clipped": True}, {"partial": True}) for view in views]
+        # The measured table supplies a candidate hinge when the dark cavity
+        # hides the rim and disk. Require the lid outline and its metal interior.
+        fits.extend(((table, {"partial": True}), (table, {"clipped": True})))
+        for view, fit in fits:
+            if (view is None or abs(view[1]) > .52 or not .48 <= view[0][0] <= 1.25
+                    or abs(view[0][1]) > .48):
+                continue
+            angle = raised_lid_angle(rgb, camera, *view, **fit)
+            if angle is not None and angle >= np.deg2rad(30.):
+                return *view, angle
         return None
 
     @staticmethod

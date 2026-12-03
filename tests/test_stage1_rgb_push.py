@@ -7,14 +7,15 @@ from astra.perception.galbot import GalbotCalibration
 from stage1_rgb_push import LidPushPolicy, closed_lid_anchor, planar_rotation, raised_lid_angle
 
 
-def test_closed_roof_pose_with_the_table_outside_the_frame():
+@pytest.mark.parametrize("roof_value", [58, 201, 252])
+def test_closed_roof_pose_with_the_table_outside_the_frame(roof_value):
     camera = GalbotCalibration().cameras(JOINT_DEFAULT_POS)["head"]
     yaw = -.16
     center = np.array([.93, -.09])
     outline = center + np.array([[-.339, -.35], [-.339, .35], [.361, .35], [.361, -.35]]) @ planar_rotation(yaw).T
     uv = np.rint(camera.project(np.c_[outline, np.full(4, 1.127)])).astype(np.int32)
     rgb = np.full((camera.height, camera.width, 3), [59, 81, 115], dtype=np.uint8)
-    cv2.fillConvexPoly(rgb, uv, (201, 201, 201), cv2.LINE_AA)
+    cv2.fillConvexPoly(rgb, uv, (roof_value,) * 3, cv2.LINE_AA)
 
     assert closed_lid_anchor(rgb, camera) is None
 
@@ -28,7 +29,7 @@ def test_closed_roof_pose_with_the_table_outside_the_frame():
     np.testing.assert_allclose(result[1], yaw, atol=.025)
 
 
-def test_raised_lid_fit_rejects_a_partially_open_lid():
+def test_raised_lid_fit_and_table_fallback(monkeypatch):
     camera = GalbotCalibration().cameras(JOINT_DEFAULT_POS)["head"]
     center = np.array([.91, -.06])
     heading = -.07
@@ -48,6 +49,15 @@ def test_raised_lid_fit_rejects_a_partially_open_lid():
     assert angle is not None
     np.testing.assert_allclose(np.rad2deg(angle), 77.5, atol=2.5)
     assert raised_lid_angle(render(40.), camera, center, heading) is None
+
+    monkeypatch.setattr("stage1_rgb_push.open_chamber_anchor", lambda *_, **__: None)
+    monkeypatch.setattr("stage1_rgb_push.find_disk", lambda *_, **__: None)
+    monkeypatch.setattr("stage1_rgb_push.table_chamber_estimate", lambda _: (center, heading))
+
+    observed = LidPushPolicy.observed_open_lid(render(77.5), camera)
+    assert observed is not None
+    np.testing.assert_allclose(np.rad2deg(observed[2]), 77.5, atol=2.5)
+    assert LidPushPolicy.observed_open_lid(render(0.), camera) is None
 
 
 def test_upright_lid_remains_visible_through_its_sides_when_the_top_is_cut_off():
