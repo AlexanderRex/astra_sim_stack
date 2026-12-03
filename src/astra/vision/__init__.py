@@ -8,4 +8,7 @@ Modules:
     model     FrameEncoder (per frame) and TemporalHeads (over the cached window), VisionModelConfig
     losses    one masked loss per head, on the labels of scripts/build_vision_labels.py
     export    trace both modules and write the runtime checkpoint directory
+    dataset   frame cache (5 Hz frames + label rows per episode), train / val split, training windows
+    train     training loop, checkpoints, temperature calibration and export (scripts/train_vision_classifier.py)
+    evaluate  runtime-faithful evaluation and metrics per head (scripts/eval_vision_classifier.py)
 """

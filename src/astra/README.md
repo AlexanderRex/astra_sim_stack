@@ -52,7 +52,8 @@ harness loads. `eval()` runs the loop above, and its docstring has the full per-
 | `config/groot_stage1.yml` | Harness config for the GR00T stage-1 sim test (GR00T server, GR00T on every stage, 90 s limit) |
 | `checkpoints/` | Local checkpoints and the Hugging Face cache (`hf_home/hub`); not tracked in git |
 | `adapter/` | `ObservationAdapter`, `ForwardKinematics`, `HistoryBuffer`, view builders, rotation conversions |
-| `orchestrator/` | `TaskOrchestrator`, `EventDetectors`, `StageClassifier`, `STAGE_SPECS`, `STAGE_PROMPTS` |
+| `orchestrator/` | `TaskOrchestrator`, `EventDetectors`, `StageClassifier`, `VisionEventClassifier`, `STAGE_SPECS`, `STAGE_PROMPTS` |
+| `vision/` | Vision event classifier training side: network, losses, frame cache, training, evaluation, export |
 | `policies/` | `PolicyRouter`, `PolicyBackend`, `ActPolicy`, `Gr00tPolicyBackend`, `ScriptedWipe` |
 | `policies/groot_client.py` | Client for Isaac-GR00T's inference server (ZeroMQ + msgpack) |
 | `postprocess/` | `ChunkExecutor`, `SafetyFilter`, `ActionCodec` |
@@ -164,6 +165,33 @@ Render the diagrams (the output is gitignored):
 python3 src/astra/diagrams/make_policy_diagram_pdf.py [OUTPUT_DIR]      # system diagram, needs matplotlib
 python3 src/astra/diagrams/make_event_vision_model_pdf.py [OUTPUT.pdf]  # event vision model proposal, needs reportlab
 ```
+
+## Vision event classifier
+
+From the recorded demos to the checkpoint that `runtime.yaml: checkpoints.vision_classifier` loads.
+Needs torch, OpenCV, numpy (PyAV is used for decoding when installed) and the DINOv2 weights in
+`checkpoints/dinov2/dinov2_vitb14_pretrain.pth`.
+
+```bash
+# 1. labels from the HDF5 states (no simulator)
+uv run scripts/build_vision_labels.py INPUT_DIR LABELS --workers 8
+# 2. frame cache: the 5 Hz frames of the LeRobot dataset, resized as at runtime, with their label rows.
+#    Rerun as more data arrives: cached episodes are skipped.
+python3 scripts/prepare_vision_dataset.py --dataset DATASET --labels LABELS --out CACHE --workers 8
+# 3. train, calibrate the temperatures on the validation cases, export RUN/export/
+python3 scripts/train_vision_classifier.py --cache CACHE --run runs/vision/v1
+# 4. evaluate the exported checkpoint through VisionEventClassifier (the runtime's code path)
+python3 scripts/eval_vision_classifier.py --cache CACHE --checkpoint runs/vision/v1/export
+```
+
+`DATASET` is the output of `convert_dataset.py`. Its work directory (`DATASET.work`, or `--work-dir`)
+supplies the frame → HDF5 step map of each episode. The validation cases come from a hash of each case
+name, so a case keeps its split as data arrives (`--val-batches` holds out whole batches). Training
+writes `log.jsonl`, `best.pt` / `last.pt` (resume with `--resume`), `val_best.json` and
+`calibration.json` into the run directory. The evaluation report lists, per outcome check, the share
+of label-false frames that the debounced decision calls success. That is the error that makes the
+orchestrator advance too early. On the RTX 5090 laptop GPU, ViT-B/14 trains at about 13 windows of
+16 frames per second at batch 8 (2.3 GB).
 
 ## GR00T
 
