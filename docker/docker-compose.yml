@@ -107,13 +107,16 @@ services:
             - driver: nvidia
               count: all
               capabilities: [gpu]
+    # The four paths below come from scripts/start_train.sh. Compose interpolates every service's
+    # variables on any command, so they cannot be required (that broke the sim and policy services);
+    # unset, they name a path that does not exist, and Docker refuses to create it.
     volumes:
-      - ${TRAIN_TASK_REPO:?run through scripts/start_train.sh}:/workspace/task
+      - {type: bind, source: "${TRAIN_TASK_REPO:-/run-through-scripts/start_train.sh}", target: /workspace/task, bind: {create_host_path: false}}
       - ./eval_server.json:/workspace/eval_server.json:ro
       - ../src:/workspace/src
-      - ${TRAIN_CHECKPOINTS:?run through scripts/start_train.sh}:/workspace/checkpoints:ro
-      - ${TRAIN_HF_CACHE:?run through scripts/start_train.sh}:/hf:ro
-      - ${TRAIN_DATA:?run through scripts/start_train.sh}:/workspace/data
+      - {type: bind, source: "${TRAIN_CHECKPOINTS:-/run-through-scripts/start_train.sh}", target: /workspace/checkpoints, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: "${TRAIN_HF_CACHE:-/run-through-scripts/start_train.sh}", target: /hf, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: "${TRAIN_DATA:-/run-through-scripts/start_train.sh}", target: /workspace/data, bind: {create_host_path: false}}
       # The sim service's Kit caches, so the shaders it compiled are reused.
       - isaac-cache-kit:/isaac-sim/kit/cache
       - isaac-data-kit:/isaac-sim/kit/data
