@@ -144,6 +144,8 @@ actor:
   seed: 1234
   enable_offload: True
   offload_weights: False         # astra.rl.actor: offload only the optimizer state (host memory)
+  recompute_old_logprobs: True   # astra.rl.actor: old log-probs from the actor itself (rollout's are off by bf16 batch noise)
+  logprob_fp32: True             # astra.rl.actor: Gaussian log-density of the denoising step in fp32
   freeze:                        # astra.rl.actor: train less of the action head (GPU memory)
     vl_self_attention: true
     dit_blocks_below: 16         # of 32

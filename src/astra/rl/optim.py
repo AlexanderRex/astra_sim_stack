@@ -26,6 +26,25 @@ class MasterAdamW(torch.optim.Optimizer):
                  eps: float = 1e-8, weight_decay: float = 1e-2):
         super().__init__(params, {"lr": lr, "betas": tuple(betas), "eps": eps, "weight_decay": weight_decay})
 
+    def load_state_dict(self, state_dict) -> None:
+        # torch.optim.Optimizer.load_state_dict casts every floating-point state tensor to the
+        # parameter's dtype and device (bf16 on the GPU here), which would round the fp32 masters
+        # and stage a copy on the GPU. Keep the state as it was saved: fp32 on the CPU. torch
+        # calls the cast through the base class by name, so swap it for the duration of the load.
+        base = torch.optim.Optimizer
+        orig = base.__dict__["_process_value_according_to_param_policy"]
+
+        def keep_fp32_cpu(param, value, param_id, param_groups, key=None):
+            if key in ("step", "master", "exp_avg", "exp_avg_sq"):
+                return value.to("cpu", torch.float32)
+            return orig.__func__(param, value, param_id, param_groups, key)
+
+        base._process_value_according_to_param_policy = staticmethod(keep_fp32_cpu)
+        try:
+            super().load_state_dict(state_dict)
+        finally:
+            base._process_value_according_to_param_policy = orig
+
     def _init_state(self, p: torch.Tensor) -> dict:
         st = self.state[p]
         if not st:
@@ -34,6 +53,11 @@ class MasterAdamW(torch.optim.Optimizer):
             st["master"] = master
             st["exp_avg"] = torch.zeros_like(master)
             st["exp_avg_sq"] = torch.zeros_like(master)
+        elif st["master"].dtype != torch.float32 or st["master"].device.type != "cpu":
+            # Loading a checkpoint through FSDP's optimizer state dict casts the state to the
+            # parameter's dtype and device; bring it back to fp32 on the CPU.
+            for k in ("step", "master", "exp_avg", "exp_avg_sq"):
+                st[k] = st[k].detach().to("cpu", torch.float32)
         return st
 
     @torch.no_grad()
