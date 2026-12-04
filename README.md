@@ -108,6 +108,16 @@ connection. Classes implement the interface in `third_party/task_repo/policy/bas
 The service owns the env: task, scene, number of envs and seed are set in
 [`docker/eval_server.json`](docker/eval_server.json), and a policy cannot change or reset them.
 
+## Tests
+
+The tests import the policy code, which needs torch, so they run in the policy image
+(`scripts/build_policy.sh` first):
+
+```bash
+docker compose --env-file docker/versions.env -f docker/docker-compose.yml run --rm \
+    --entrypoint python policy -m pytest -p no:cacheprovider /workspace/tests
+```
+
 ## CPU pinning
 
 The env server keeps 9 to 16 cores busy with spinning worker threads, and that slows its own
@@ -139,6 +149,29 @@ These numbers come from one laptop, so measure your machine with `bench_sim.sh` 
   `isaaclab`, and the policy matches it. Both write into the mounted
   `third_party/task_repo`; with another host uid, they cannot write recordings or results there.
 - **The task repo is patched locally.** `build_sim.sh` applies
-  [`docker/patches/task-repo-17159e5-import-fixes.patch`](docker/patches/task-repo-17159e5-import-fixes.patch) to the
+  [`docker/patches/task-repo-9759226-import-fixes.patch`](docker/patches/task-repo-9759226-import-fixes.patch) to the
   submodule's working tree to fix import errors, so `git status` there shows it modified.
 - **`xhost +local:`** lets every local user's process open windows on your X display.
+
+## Development base controller
+
+`src/base_drive.py` drives the base through waypoints (`src/base_drive.yml` holds the start
+position; units are metres and radians):
+
+```bash
+scripts/run_headless.sh src/base_drive.yml
+```
+
+It uses only the standard observation. `Odometry` takes the base pose from the world hand poses
+(`eef_pos`, `eef_quat`) minus the arm forward kinematics in `src/astra/perception`, and velocity
+and time from consecutive observations (0.02 s per step). Each waypoint needs a stationary
+dwell; timeouts, lack of progress, stale observations and the end of the episode are failures.
+The report goes to `eval_result/test_*/base_drive.json` in the task submodule.
+
+Offline checks: `python -m pytest tests/test_base_drive.py -q`.
+
+The 5 mm and 0.5° defaults and `tests/base_drive_validation.json` (three retreat, return and turn
+episodes from `src/base_drive_precision_clearance.yml`) come from an earlier run that read the
+base pose from the simulator; the accuracy of the observation-based pose is not measured yet.
+In the lid push runs of #13, a three-waypoint route of about 3 m from the standard start to the
+west side of the enclosure ended within 9 mm and 1.5° of each waypoint by this pose.
