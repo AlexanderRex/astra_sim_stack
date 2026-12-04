@@ -13,7 +13,7 @@ import torch.nn.functional as F
 
 DEFAULT_WEIGHTS: dict[str, float] = {
     "stage": 1.0, "phase": 0.5, "progress": 0.5, "outcome": 1.0, "lid_angle": 1.0, "lid_shut": 0.5,
-    "object_state": 1.0, "xyz": 1.0, "visible": 0.2, "grasped": 1.0, "contact": 0.5,
+    "object_state": 1.0, "xyz": 1.0, "visible": 0.2, "grasped": 1.0, "contact": 0.5, "wipe_step": 1.0,
 }
 
 
@@ -68,6 +68,8 @@ def vision_losses(
         terms["grasped"] = ce(out["grasped_logits"], labels["grasped"], v[..., None].expand(labels["grasped"].shape))
     if "contact" in labels:
         terms["contact"] = bce(out["contact_logits"], labels["contact"], v)
+    if "wipe_step" in labels:
+        terms["wipe_step"] = ce(out["wipe_step_logits"], labels["wipe_step"], v)
 
     if not terms:
         raise ValueError("vision_losses: no known label keys")

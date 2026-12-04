@@ -360,6 +360,7 @@ class AstraPolicy(BasePolicy):
             "stage_reached_s": stage_times,
             "retries": dict(zip([s.name for s in Stage][:6], orch_.retries)),
             "wipe_count": orch_.detectors.wipe_count,
+            "wipe_steps": orch_.wipe_tracker.summary() if orch_.wipe_tracking else None,
             "clamped_ticks": clamps,
             "hold_ticks": holds,
             "invalid_obs_ticks": adapter.invalid_total,

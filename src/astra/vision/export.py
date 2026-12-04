@@ -16,7 +16,14 @@ import torch
 
 from astra.adapter.views import VISION_IMAGE_HW
 from astra.orchestrator.vision_event_classifier import FORMAT, OUTPUT_SHAPES, check_meta
-from astra.types import CONTACT_NAMES, OBJECT_STATE_CLASSES, OUTCOME_CHECKS, VISION_OBJECTS, VISION_PROPRIO_DIM
+from astra.types import (
+    CONTACT_NAMES,
+    OBJECT_STATE_CLASSES,
+    OUTCOME_CHECKS,
+    VISION_OBJECTS,
+    VISION_PROPRIO_DIM,
+    WIPE_STEPS,
+)
 
 from .model import N_OBJ, FrameEncoder, TemporalHeads
 
@@ -35,6 +42,7 @@ def build_meta(encoder: FrameEncoder, temperatures: dict[str, float] | None = No
         "outcome_checks": list(OUTCOME_CHECKS),
         "object_state_classes": {k: list(v) for k, v in OBJECT_STATE_CLASSES.items()},
         "contacts": list(CONTACT_NAMES),
+        "wipe_steps": list(WIPE_STEPS),
         "temperatures": dict(temperatures or {}),
         "model": cfg.to_dict(),
         **(extra or {}),

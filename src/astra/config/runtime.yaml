@@ -50,6 +50,11 @@ orchestrator:
   retract_m: 0.10                    # stages 3-5: hand must move this far from where it released
   extract_lift_m: 0.10               # stage 2: part lifted this far since the grasp (without regions)
   script_enter_hold_s: 2.0           # WIPE_CHAMBER without regions and contact proxy: hold the sponge this long before the script
+  # WIPE_CHAMBER sub-steps (vision event classifier): sponge pickup + walls x-, x+, y-, y+ + floor, any order
+  wipe_step_prob: 0.7                # sub-step probability that counts as touching that face
+  wipe_face_dwell_s: 1.0             # continuous touching per face (sim: 0.5 s; shorter dwells let wrong-face guesses through)
+  wipe_pickup_prob: 0.8              # sponge "in_hand" probability for the pickup ...
+  wipe_pickup_frames: 3              # ... on this many classifier results in a row (5 Hz)
 
 vision_classifier:                   # decision layer; window and rate come from the checkpoint's meta.json
   check_low: 0.2                     # calibrated outcome probability at or below this → failure

@@ -59,6 +59,8 @@ def make_labels(n: int, rng: np.random.Generator) -> dict[str, np.ndarray]:
         "object_state": np.stack([step // 80 % 4] * 3, 1).astype(np.int8),
         "grasped": np.stack([step // 60 % 9, step // 45 % 9], 1).astype(np.int8),
         "contact": np.stack([step % 7 == 0, step % 11 == 0, step % 13 == 0], 1),
+        "wipe_step": np.where(step * 7 // n == 3, 1 + step // 9 % 6, 0).astype(np.int8),
+        "wipe_done": np.stack([step > n * (3.2 + 0.1 * k) / 7 for k in range(6)], 1),
         "object_xyz": rng.standard_normal((n, 8, 3)).astype(np.float32), "xyz_mask": np.ones((n, 8), bool),
         "proprio": prop, "task_flags": np.zeros((n, 6), bool),
     }
@@ -297,9 +299,38 @@ def test_train_export_and_evaluate(cache_dir, tmp_path):
     clf = VisionEventClassifier(str(run / "export"), device="cpu", control_hz=FPS)
     clf.load()
     b = evaluate.evaluate_runtime(clf, seqs)
-    for k in ("stage", "outcome", "lid_angle", "object_xyz", "grasped", "contact"):
+    for k in ("stage", "outcome", "lid_angle", "object_xyz", "grasped", "contact", "wipe_step"):
         np.testing.assert_allclose(a.probs[k], b.probs[k], atol=1e-4, err_msg=k)
     np.testing.assert_array_equal(a.checks, b.checks)
+    assert "wipe_step_logits" in calib["temperatures"]
+    assert rt["metrics"]["wipe_tracker"]["sequences"] == 2 and "wipe_step_acc" in rt["summary"]
+
+
+def test_refresh_labels_rewrites_rows_only(source, cache_dir, tmp_path):
+    import shutil
+
+    from astra.vision.dataset import refresh_labels
+
+    labels, cache = tmp_path / "labels", tmp_path / "cache"
+    shutil.copytree(source / "labels", labels)
+    shutil.copytree(cache_dir, cache)
+    for f in labels.glob("*/*.npz"):                      # a new label version: wipe_step changed
+        with np.load(f) as z:
+            lab = {k: z[k] for k in z.files}
+        lab["wipe_step"] = np.full_like(lab["wipe_step"], 6)
+        np.savez(f, **lab)
+    before = {s.name: s.store.get("head", [0])[0].copy() for s in FrameCache(cache).load()}
+    r = refresh_labels(cache, labels, progress=lambda _: None)
+    assert r["sequences"] == 6
+    for s in FrameCache(cache).load():
+        assert (s.labels["wipe_step"] == 6).all() and s.proprio[:, 0].tolist() == s.steps.tolist()
+        np.testing.assert_array_equal(s.store.get("head", [0])[0], before[s.name])
+    # a cache whose vocabularies are older than the runtime's says how to fix it
+    meta = json.loads((cache / "meta.json").read_text())
+    del meta["wipe_steps"]
+    (cache / "meta.json").write_text(json.dumps(meta))
+    with pytest.raises(ValueError, match="refresh-labels"):
+        FrameCache(cache)
 
 
 def test_forward_batch_matches_streaming(cache_dir):

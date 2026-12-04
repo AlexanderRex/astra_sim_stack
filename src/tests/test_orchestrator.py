@@ -218,3 +218,73 @@ def test_stage_prompts_match_the_training_labels():
     specs = build_stage_specs(CFG)
     assert [s.stage for s in specs] == list(Stage)[:6]
     assert [s.prompt for s in specs] == list(cd.STAGE_TASKS)
+
+
+class FakeVision:
+    """Vision event classifier stand-in: the test sets the current wipe sub-step and sponge-in-hand."""
+
+    input_kind = "frame"
+    has_wipe_steps = True
+    rate_hz = 5.0
+    ready = True
+
+    def __init__(self):
+        self.step, self.in_hand = "none", 0.0
+        self.last_events = None
+
+    def reset(self):
+        self.last_events = None
+
+    def load(self):
+        pass
+
+    def predict(self, tick, inputs):
+        from astra.types import WIPE_STEPS, CheckResult, VisionEvents
+
+        if tick % 10 == 0 or self.last_events is None:
+            p = np.full(7, 0.01, np.float32)
+            p[WIPE_STEPS.index(self.step)] = 0.94
+            sponge = np.array([1 - self.in_hand, self.in_hand, 0, 0], np.float32)
+            self.last_events = VisionEvents(
+                object_state_probs={"old_part": np.full(4, 0.25), "replacement_part": np.full(4, 0.25),
+                                    "sponge": sponge},
+                object_xyz=np.zeros((8, 3)), object_visible=np.ones(8), grasped_probs=np.zeros((2, 9)),
+                contact_probs=np.zeros(3), checks=(CheckResult.UNKNOWN,) * 6, tick=tick, wipe_step_probs=p)
+        return StagePrediction(stage_probs=np.full(7, 1 / 7), phase_probs=np.full(5, 0.2),
+                               progress=min(1.0, tick / 5000), scene_ok=0.5)
+
+
+def test_wipe_completes_only_when_every_face_is_done():
+    det = ScriptedDetectors()
+    vision = FakeVision()
+    orch = TaskOrchestrator(CFG, build_stage_specs(CFG), det, vision, 50.0, wipe_script=False, wipe_target_count=6)
+    orch.reset()
+    w = World(orch)
+    orch.stage = Stage.WIPE_CHAMBER
+    assert orch.wipe_tracking
+    w.base = EventState(active_arm=1, wipe_count=99)        # the contact count no longer decides
+    w.step(2)
+    w.grasp()
+    vision.in_hand = 0.95
+    w.step(40)
+    for face in ("floor", "wall_x_neg", "wall_x_pos", "wall_y_neg"):    # wall_y_pos missing
+        vision.step = face
+        w.step(60)                                          # > the 1.0 s face dwell
+    vision.step = "none"
+    w.release()
+    vision.in_hand = 0.0
+    w.step(40, move=(0, 0, 0.12))
+    assert orch.stage == Stage.WIPE_CHAMBER and orch.wipe_tracker.remaining == ["wall_y_pos"]
+    # a retry keeps what the task has already credited
+    orch._retry("test")
+    assert orch.wipe_tracker.remaining == ["wall_y_pos"]
+    w.grasp()
+    vision.in_hand, vision.step = 0.95, "wall_y_pos"
+    w.step(60)
+    vision.step = "none"
+    w.step(5)
+    w.release()
+    vision.in_hand = 0.0
+    w.step(40, move=(0, 0, 0.12))
+    assert orch.stage == Stage.PLACE_REPLACEMENT, w.events()
+    assert orch.wipe_tracker.all_done

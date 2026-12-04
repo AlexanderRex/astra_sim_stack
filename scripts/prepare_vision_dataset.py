@@ -1,6 +1,7 @@
 """Build the frame cache of the vision event classifier: 5 Hz camera frames + label rows per episode.
 
     python3 scripts/prepare_vision_dataset.py --dataset DATASET --labels LABELS --out CACHE [--workers 8]
+    python3 scripts/prepare_vision_dataset.py --refresh-labels --labels LABELS --out CACHE
 
 DATASET   the LeRobot v2.1 dataset of convert_dataset.py (meta/info.json, meta/conversion.json, videos/)
 LABELS    the output of build_vision_labels.py (<batch>/<case>.npz + .json, meta.json)
@@ -15,6 +16,9 @@ can be rerun as more data arrives. Results per episode: CACHE/prepare_report.jso
 
 Size: about 0.5 MB per frame raw, 60-100 KB as JPEG (default, quality 95), i.e. ~30-60 MB per minute of
 demonstration per offset. --offsets 0 5 caches a second 5 Hz phase of every episode (2× the frames).
+
+--refresh-labels rewrites only the label rows of the cached sequences (after a new label version), without
+decoding any video.
 """
 from __future__ import annotations
 
@@ -24,12 +28,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from astra.vision.dataset import PrepareOptions, prepare_cache  # noqa: E402
+from astra.vision.dataset import PrepareOptions, prepare_cache, refresh_labels  # noqa: E402
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--dataset", type=Path, required=True)
+    ap.add_argument("--dataset", type=Path, help="required unless --refresh-labels")
     ap.add_argument("--labels", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--work-dir", type=Path, default=None, help="converter work directory [DATASET.work]")
@@ -40,7 +44,14 @@ def main() -> None:
     ap.add_argument("--episodes", type=int, nargs="*", default=None, help="only these episode indices")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--overwrite", action="store_true", help="rebuild sequences already in the cache")
+    ap.add_argument("--refresh-labels", action="store_true", help="only rewrite the label rows of the cache")
     a = ap.parse_args()
+    if a.refresh_labels:
+        r = refresh_labels(a.out, a.labels)
+        print(f"label rows of {r['sequences']} sequences rewritten (label version {r['label_version']})")
+        return
+    if a.dataset is None:
+        ap.error("--dataset is required (unless --refresh-labels)")
     opts = PrepareOptions(rate_hz=a.rate_hz, offsets=tuple(a.offsets), image_format=a.image_format,
                           jpeg_quality=a.jpeg_quality, overwrite=a.overwrite)
     s = prepare_cache(a.dataset, a.labels, a.out, opts, work_dir=a.work_dir, workers=a.workers, episodes=a.episodes)

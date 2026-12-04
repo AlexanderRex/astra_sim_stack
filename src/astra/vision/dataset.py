@@ -55,6 +55,7 @@ from astra.types import (
     OUTCOME_CHECKS,
     VISION_OBJECTS,
     VISION_PROPRIO_DIM,
+    WIPE_STEPS,
     Phase,
     Stage,
 )
@@ -63,9 +64,11 @@ log = logging.getLogger(__name__)
 
 CACHE_FORMAT = "astra-vision-cache/1"
 CAMERAS: tuple[str, ...] = tuple(VISION_IMAGE_HW)
-# Label keys of build_vision_labels.py that the losses use (visible / visible_mask once the labels have them).
+# Label keys of build_vision_labels.py kept in the cache: the ones the losses use (visible / visible_mask once
+# the labels have them) and wipe_done, which only the evaluation uses (the WipeTracker reference).
 LABEL_KEYS: tuple[str, ...] = ("stage", "phase", "progress", "outcome_ok", "lid_angle", "lid_shut", "object_state",
-                               "grasped", "contact", "object_xyz", "xyz_mask", "visible", "visible_mask")
+                               "grasped", "contact", "wipe_step", "wipe_done", "object_xyz", "xyz_mask", "visible",
+                               "visible_mask")
 # LeRobot video key of each camera when meta/modality.json lacks it (convert_dataset.py CAMERAS).
 DEFAULT_VIDEO_KEYS: dict[str, str] = {
     "head": "observation.images.first_person_camera_rgb",
@@ -84,6 +87,7 @@ def runtime_vocab() -> dict[str, Any]:
         "object_state_classes": {k: list(v) for k, v in OBJECT_STATE_CLASSES.items()},
         "outcome_checks": list(OUTCOME_CHECKS),
         "contacts": list(CONTACT_NAMES),
+        "wipe_steps": list(WIPE_STEPS),
         "phases": [p.name for p in Phase],
         "stages": [s.name for s in Stage],
     }
@@ -234,7 +238,11 @@ class FrameCache:
         meta = json.loads(path.read_text(encoding="utf-8"))
         if meta.get("format") != CACHE_FORMAT:
             raise ValueError(f"frame cache {self.root}: format {meta.get('format')!r}, expected {CACHE_FORMAT!r}")
-        check_vocab(meta, f"frame cache {self.root}")
+        try:
+            check_vocab(meta, f"frame cache {self.root}")
+        except ValueError as exc:
+            raise ValueError(f"{exc} (labels changed: rebuild the label rows with "
+                             "scripts/prepare_vision_dataset.py --refresh-labels)") from exc
         hw = {k: list(v) for k, v in VISION_IMAGE_HW.items()}
         if meta.get("image_hw") != hw:
             raise ValueError(f"frame cache {self.root}: image_hw {meta.get('image_hw')}, the runtime uses {hw}")
@@ -480,6 +488,15 @@ def frame_steps(job: dict[str, Any]) -> tuple[np.ndarray, str]:
     return steps, source
 
 
+def label_rows(lab: dict[str, np.ndarray], rows: np.ndarray, xyz_frame: str) -> dict[str, np.ndarray]:
+    """The cached label arrays of the HDF5 steps ``rows``. Env-frame object positions are masked: they are
+    not in the frame the head camera moves with."""
+    arrays = {k: lab[k][rows] for k in (*LABEL_KEYS, "proprio") if k in lab}
+    if xyz_frame != "base" and "xyz_mask" in arrays:
+        arrays["xyz_mask"] = np.zeros_like(arrays["xyz_mask"])
+    return arrays
+
+
 def prepare_episode(job: dict[str, Any], out_root: str, opts_d: dict[str, Any]) -> dict[str, Any]:
     """Decode one episode and write its sequences (one per offset). Runs in a worker process."""
     opts = PrepareOptions(**opts_d)
@@ -527,10 +544,8 @@ def prepare_episode(job: dict[str, Any], out_root: str, opts_d: dict[str, Any]) 
             for cam in CAMERAS:
                 write_images(tmp, cam, [frames[cam][i] for i in idx], opts.image_format)
             rows = steps[idx]
-            arrays = {k: lab[k][rows] for k in (*LABEL_KEYS, "proprio") if k in lab}
-            if job["xyz_frame"] != "base" and "xyz_mask" in arrays:   # env-frame positions: not the head's frame
-                arrays["xyz_mask"] = np.zeros_like(arrays["xyz_mask"])
-            np.savez(tmp / "labels.npz", step=rows.astype(np.int64), frame=idx.astype(np.int64), **arrays)
+            np.savez(tmp / "labels.npz", step=rows.astype(np.int64), frame=idx.astype(np.int64),
+                     **label_rows(lab, rows, job["xyz_frame"]))
             entry = {"name": name, "batch": job["batch"], "case": job["case"], "episode": job["episode"],
                      "offset": int(o), "frames": int(idx.size), "first_step": int(rows[0]),
                      "last_step": int(rows[-1]), "gaps": int(np.sum(np.diff(rows) != opts.stride)),
@@ -617,3 +632,36 @@ def prepare_cache(dataset: str | Path, labels: str | Path, out: str | Path, opts
     }
     (out / "prepare_report.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
     return summary
+
+
+def refresh_labels(out: str | Path, labels: str | Path, progress: Callable[[str], None] = print) -> dict[str, Any]:
+    """Rewrite the label rows of every cached sequence from ``labels`` (same HDF5 steps), frames untouched.
+
+    For a new label version (build_vision_labels.py --upgrade or a rebuild): no video is decoded."""
+    out, labels = Path(out), Path(labels)
+    label_meta = json.loads((labels / "meta.json").read_text(encoding="utf-8"))
+    check_vocab(label_meta, f"labels {labels}")
+    meta_path = out / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if meta.get("format") != CACHE_FORMAT:
+        raise ValueError(f"frame cache {out}: format {meta.get('format')!r}, expected {CACHE_FORMAT!r}")
+    done = 0
+    for e in meta.get("sequences", []):
+        d = out / "seq" / e["name"]
+        with np.load(labels / e["batch"] / f"{e['case']}.npz") as z:
+            lab = {k: z[k] for k in z.files}
+        with np.load(d / "labels.npz") as z:
+            rows, frames = z["step"].astype(np.int64), z["frame"].astype(np.int64)
+        if rows.size and rows[-1] >= len(lab["stage"]):
+            raise ValueError(f"{e['name']}: cached steps reach {rows[-1]}, the labels have {len(lab['stage'])} rows")
+        tmp = d / ".labels.tmp.npz"
+        np.savez(tmp, step=rows, frame=frames, **label_rows(lab, rows, e.get("xyz_frame", "base")))
+        tmp.replace(d / "labels.npz")
+        done += 1
+        if done % 50 == 0:
+            progress(f"[{done}/{len(meta['sequences'])}] label rows rewritten")
+    meta.update(updated=time.strftime("%Y-%m-%dT%H:%M:%S"), label_version=label_meta.get("label_version"),
+                **runtime_vocab())
+    meta.setdefault("source", {})["labels"] = str(labels.resolve())
+    meta_path.write_text(json.dumps(meta, indent=1), encoding="utf-8")
+    return {"sequences": done, "label_version": meta["label_version"]}

@@ -10,7 +10,8 @@ Sim conditions (``robofinals_tasks/chamber_service_task.py``), each AND the prev
     1 LIFT_LID           chamber.is_lid_open(th=0.4): normalized lid angle >= 0.4 (≈ 36°)
     2 EXTRACT_COMPONENT  old part (Chamber002) not in chamber (th 0.4)
     3 PACK_COMPONENT     old part in empty box Box291, no contact (th 0.15)
-    4 WIPE_CHAMBER       ≥ 5 separate sponge-chamber contacts of ≥ 0.5 s, counted only after stage 3
+    4 WIPE_CHAMBER       sponge lifted (4a), then each of the 5 chamber faces (walls x-, x+, y-, y+, floor)
+                         touched ≥ 0.5 s in one go (4b), any order, counted only after stage 3
     5 PLACE_REPLACEMENT  new part (Chamber002_01) in chamber, no contact (th 0.4)
     6 CLOSE_LID          chamber.is_lid_closed(th=0.005): normalized lid angle <= 0.005 (≈ 0.45°)
 
@@ -42,7 +43,9 @@ Context keys used by the predicates (``ctx``, owned by the orchestrator, reset p
     grasp_regions            regions of the grasps in this stage, in order
     lid_pushed_closed        CLOSE_LID: contact proxy fired with the lid estimate near closed
     lid_last_estimate        last lid estimate (carried across stages; the no-vision fallback)
-    released_after_wipes     WIPE_CHAMBER: a release happened once wipe_count reached the target
+    released_after_wipes     WIPE_CHAMBER: a release happened once the wipe was complete (tracker or count)
+    wipe_tracking            WIPE_CHAMBER: the WipeTracker decides (vision classifier with the sub-step head)
+    wipe_all_done            WIPE_CHAMBER: the tracker has all six sub-steps done
     script_contacts          WIPE_CHAMBER: press-dwell-lift cycles the scripted wipe completed
     wipe_target_count        detectors.wipe_target_count
     enter_prob               classifier threshold
@@ -288,14 +291,20 @@ def stage_failed_pack_part(ev: EventState, pred: StagePrediction, ctx: dict[str,
 
 
 def stage_complete_wipe(ev: EventState, pred: StagePrediction, ctx: dict[str, Any]) -> bool:
-    """WIPE_CHAMBER done: ≥ wipe_target_count qualified contacts and the sponge put back on the table.
+    """WIPE_CHAMBER done: every wipe sub-step done and the sponge put back on the table.
 
-    Evidence: ``ev.wipe_count >= wipe_target_count`` (margin over the sim's 5), then a release with
-    region == "table". The task rules require the sponge back on the tabletop (any position); left
-    in the chamber or dropped on the floor does not count, and in the chamber it would also block
-    the replacement part. The sim flag does not test this, so the orchestrator has to.
-    Without a contact proxy (no FK) the scripted wipe's completed presses count instead.
+    Evidence, with the vision event classifier: the ``WipeTracker`` has the sponge pickup and all five
+    faces done (``ctx["wipe_all_done"]``). Without it (no classifier, or the older stage classifier) a
+    count stands in: ``ev.wipe_count >= wipe_target_count`` qualified contacts (it cannot tell the faces
+    apart; without a contact proxy the scripted wipe's completed presses count). Then a release with
+    region == "table": the task rules require the sponge back on the tabletop (any position); left in
+    the chamber or dropped on the floor does not count, and in the chamber it would also block the
+    replacement part. The sim flag does not test this, so the orchestrator has to.
     """
+    if ctx.get("wipe_tracking"):
+        if not ctx.get("wipe_all_done") or not ctx.get("released_after_wipes"):
+            return False
+        return _released_and_clear(ev, ctx, "table")
     target = int(ctx.get("wipe_target_count", 6))
     count = ev.wipe_count if ev.contact_available else max(ev.wipe_count, int(ctx.get("script_contacts", 0)))
     if count < target or not ctx.get("released_after_wipes"):
@@ -436,7 +445,7 @@ STAGE_SPECS: list[StageSpec] = [
     StageSpec(
         Stage.WIPE_CHAMBER,
         STAGE_PROMPTS[3],
-        ">= 5 separate sponge-chamber contacts >= 0.5 s after stage 3",
+        "sponge lifted, then 5 faces (4 walls + floor) each touched >= 0.5 s, after stage 3",
         70.0,
         8.0,
         True,

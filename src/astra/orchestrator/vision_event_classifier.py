@@ -29,11 +29,14 @@ A directory with three files:
 
 ``meta.json``::
 
-    {"format": "astra-vision-events/1", "window": 16, "rate_hz": 5.0, "d_model": 256,
+    {"format": "astra-vision-events/2", "window": 16, "rate_hz": 5.0, "d_model": 256,
      "image_hw": {"head": [224, 308], "left_wrist": [224, 224], "right_wrist": [224, 224]},
      "proprio_dim": 39, "objects": [...VISION_OBJECTS], "outcome_checks": [...OUTCOME_CHECKS],
      "object_state_classes": {...OBJECT_STATE_CLASSES}, "contacts": [...CONTACT_NAMES],
+     "wipe_steps": [...WIPE_STEPS],
      "temperatures": {"stage_logits": 1.0, ...}}          # temperatures optional, default 1.0
+
+Format 2 added the wipe sub-step head; format-1 checkpoints are rejected.
 
 ``frame_encoder.pt`` (TorchScript): ``forward(images: Dict[str, Tensor], proprio: Tensor)
 -> Dict[str, Tensor]`` with ``images[camera]`` (1, 3, H, W) float32 in [0, 1] (the module applies
@@ -48,7 +51,7 @@ Frames are oldest first; missing frames at the start of an episode are zero-padd
     stage_logits (1, 7) · phase_logits (1, 5) · progress (1,) in [0, 1] · outcome_logits (1, 6)
     lid_angle (1,) in [0, 1] · lid_log_var (1,) · lid_shut_logit (1,)
     object_state_logits (1, 3, 4) · object_xyz (1, 8, 3) base frame · visible_logits (1, 8)
-    grasped_logits (1, 2, 9) · contact_logits (1, 3)
+    grasped_logits (1, 2, 9) · contact_logits (1, 3) · wipe_step_logits (1, 7)
 """
 
 from __future__ import annotations
@@ -63,7 +66,11 @@ from typing import Any
 import numpy as np
 
 from astra.adapter.views import VISION_IMAGE_HW
-from astra.orchestrator.stage_classifier import N_PHASES, N_STAGE_CLASSES, uninformative_prediction
+from astra.orchestrator.stage_classifier import (
+    N_PHASES,
+    N_STAGE_CLASSES,
+    uninformative_prediction,
+)
 from astra.types import (
     CONTACT_NAMES,
     CONTROL_HZ,
@@ -71,6 +78,7 @@ from astra.types import (
     OUTCOME_CHECKS,
     VISION_OBJECTS,
     VISION_PROPRIO_DIM,
+    WIPE_STEPS,
     CheckResult,
     StagePrediction,
     VisionEvents,
@@ -78,7 +86,7 @@ from astra.types import (
 
 log = logging.getLogger(__name__)
 
-FORMAT = "astra-vision-events/1"
+FORMAT = "astra-vision-events/2"
 N_OBJECTS = len(VISION_OBJECTS)
 N_STATE_OBJECTS = len(OBJECT_STATE_CLASSES)
 N_STATE_CLASSES = 4
@@ -96,10 +104,11 @@ OUTPUT_SHAPES: dict[str, tuple[int, ...]] = {
     "visible_logits": (N_OBJECTS,),
     "grasped_logits": (2, N_OBJECTS + 1),
     "contact_logits": (len(CONTACT_NAMES),),
+    "wipe_step_logits": (len(WIPE_STEPS),),
 }
 # Heads whose logits are temperature-scaled before the softmax / sigmoid.
 CALIBRATED = ("stage_logits", "phase_logits", "outcome_logits", "lid_shut_logit", "object_state_logits",
-              "visible_logits", "grasped_logits", "contact_logits")
+              "visible_logits", "grasped_logits", "contact_logits", "wipe_step_logits")
 
 
 def _sigmoid(x: np.ndarray) -> np.ndarray:
@@ -188,6 +197,7 @@ def decode_outputs(
         "object_visible": _sigmoid(logits("visible_logits")).reshape(N_OBJECTS),
         "grasped_probs": _softmax(logits("grasped_logits").reshape(2, N_OBJECTS + 1)),
         "contact_probs": _sigmoid(logits("contact_logits")).reshape(len(CONTACT_NAMES)),
+        "wipe_step_probs": _softmax(logits("wipe_step_logits").reshape(len(WIPE_STEPS))),
         "outcome_ok": outcome_ok,
     }
     return pred, fields
@@ -202,6 +212,7 @@ def check_meta(meta: dict[str, Any]) -> None:
         "outcome_checks": list(OUTCOME_CHECKS),
         "object_state_classes": {k: list(v) for k, v in OBJECT_STATE_CLASSES.items()},
         "contacts": list(CONTACT_NAMES),
+        "wipe_steps": list(WIPE_STEPS),
         "image_hw": {k: list(v) for k, v in VISION_IMAGE_HW.items()},
         "proprio_dim": VISION_PROPRIO_DIM,
     }
@@ -280,6 +291,7 @@ class VisionEventClassifier:
     """
 
     input_kind = "frame"
+    has_wipe_steps = True          # VisionEvents.wipe_step_probs is set (the orchestrator's WipeTracker uses it)
 
     def __init__(
         self, checkpoint: str | None, cfg: dict[str, Any] | None = None, device: str = "cuda:0",

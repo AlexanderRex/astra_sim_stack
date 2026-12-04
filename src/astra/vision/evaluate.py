@@ -29,6 +29,10 @@ Both give probabilities (after the temperatures) and the debounced three-way che
     object_xyz           mean distance (m) per object, where the labels have positions
     grasped              accuracy per hand, on frames where the hand holds something, false grasps
     contact              precision / recall / F1 / AUROC per contact
+    wipe_step            accuracy, macro F1, per-class recall on the WIPE_CHAMBER frames of the labels
+    wipe_tracker         the orchestrator's WipeTracker replayed on those frames: per sub-step, completions
+                         before the label's (early: the orchestrator would believe a face is wiped that the
+                         task has not credited), missed ones, and the delay after the label
 """
 
 from __future__ import annotations
@@ -52,11 +56,13 @@ from astra.orchestrator.vision_event_classifier import (
     _softmax,
     three_way,
 )
+from astra.orchestrator.wipe_tracker import SPONGE_IN_HAND, SUBSTEPS, WipeTracker
 from astra.types import (
     CONTACT_NAMES,
     OBJECT_STATE_CLASSES,
     OUTCOME_CHECKS,
     VISION_OBJECTS,
+    WIPE_STEPS,
     CheckResult,
     Phase,
     Stage,
@@ -74,6 +80,7 @@ CALIBRATION_TARGETS: dict[str, tuple[str, str]] = {
     "stage_logits": ("stage", "ce"), "phase_logits": ("phase", "ce"), "outcome_logits": ("outcome_ok", "bce"),
     "lid_shut_logit": ("lid_shut", "bce"), "object_state_logits": ("object_state", "ce"),
     "visible_logits": ("visible", "bce"), "grasped_logits": ("grasped", "ce"), "contact_logits": ("contact", "bce"),
+    "wipe_step_logits": ("wipe_step", "ce"),
 }
 assert set(CALIBRATION_TARGETS) == set(CALIBRATED)
 
@@ -98,6 +105,7 @@ def outputs_to_probs(out: dict[str, np.ndarray], temperatures: dict[str, float] 
         "visible": _sigmoid(z("visible_logits")),
         "grasped": _softmax(z("grasped_logits")),
         "contact": _sigmoid(z("contact_logits")),
+        "wipe_step": _softmax(z("wipe_step_logits")),
     }
 
 
@@ -181,7 +189,7 @@ def stream_runtime(clf: VisionEventClassifier, seq: CachedSequence) -> tuple[dic
     clf.reset()
     rows: dict[str, list[Any]] = {k: [] for k in ("stage", "phase", "progress", "outcome", "lid_angle", "lid_sigma",
                                                    "lid_shut", "object_state", "object_xyz", "visible", "grasped",
-                                                   "contact")}
+                                                   "contact", "wipe_step")}
     checks = np.zeros((len(seq), len(OUTCOME_CHECKS)), dtype=np.int8)
     for k in range(len(seq)):
         frame: dict[str, Any] = {f"images.{cam}": hwc_uint8_to_chw_float(seq.store.get(cam, [k])[0]) for cam in CAMERAS}
@@ -203,6 +211,7 @@ def stream_runtime(clf: VisionEventClassifier, seq: CachedSequence) -> tuple[dic
         rows["visible"].append(ev.object_visible)
         rows["grasped"].append(ev.grasped_probs)
         rows["contact"].append(ev.contact_probs)
+        rows["wipe_step"].append(ev.wipe_step_probs)
         checks[k] = [CHECK_CODE[c] for c in ev.checks]
     return {k: np.asarray(v, dtype=np.float32) for k, v in rows.items()}, checks
 
@@ -417,6 +426,51 @@ def _latency(y: np.ndarray, d: np.ndarray, bounds: list[tuple[int, int]], rate_h
             "max_s": float(np.max(lat)) if lat else None}
 
 
+def wipe_tracker_metrics(res: EvalResult, rate_hz: float, tracker_cfg: dict[str, Any] | None = None,
+                         tail_s: float = 2.0) -> dict[str, Any]:
+    """Replay the WipeTracker over the WIPE_CHAMBER frames of each sequence (label stage, as the
+    orchestrator would be in that stage) and compare its completions with the labels' ``wipe_done``.
+
+    The replay runs ``tail_s`` past the end of the label stage: the label stage ends as soon as the task
+    credits the last face, while the orchestrator stays in WIPE_CHAMBER until the tracker's dwell is met."""
+    stage, done = res.labels["stage"], res.labels["wipe_done"].astype(bool)
+    pw = res.probs["wipe_step"]
+    in_hand = res.probs["object_state"][:, list(OBJECT_STATE_CLASSES).index("sponge"), SPONGE_IN_HAND]
+    per: dict[str, dict[str, list]] = {s: {"lat": [], "early": [], "missed": []} for s in (*SUBSTEPS, "all")}
+    seqs = 0
+    for a, b in res.bounds:
+        frames = np.flatnonzero(stage[a:b] == int(Stage.WIPE_CHAMBER)) + a
+        if frames.size == 0:
+            continue
+        seqs += 1
+        tr = WipeTracker(tracker_cfg, control_hz=rate_hz, rate_hz=rate_hz)       # one tick per frame
+        got: dict[str, int] = {}
+        end = min(b, int(frames[-1]) + 1 + round(tail_s * rate_hz))
+        for k in range(int(frames[0]), end):
+            for step in tr.update_probs(k, pw[k], float(in_hand[k])):
+                got[step] = k
+            if tr.all_done and "all" not in got:
+                got["all"] = k
+        want = {s: (int(np.argmax(done[a:b, i])) + a if done[a:b, i].any() else None) for i, s in enumerate(SUBSTEPS)}
+        want["all"] = int(np.argmax(done[a:b].all(1))) + a if done[a:b].all(1).any() else None
+        for s, w in want.items():
+            g = got.get(s)
+            if g is not None and (w is None or g < w):
+                per[s]["early"].append((w - g) / rate_hz if w is not None else None)
+            elif w is not None and g is None:
+                per[s]["missed"].append(1)
+            elif g is not None:
+                per[s]["lat"].append((g - w) / rate_hz)
+    out: dict[str, Any] = {"sequences": seqs}
+    for s, r in per.items():
+        lat = r["lat"]
+        out[s] = {"on_time": len(lat), "early": len(r["early"]), "missed": len(r["missed"]),
+                  "early_lead_max_s": max((x for x in r["early"] if x is not None), default=None),
+                  "delay_median_s": float(np.median(lat)) if lat else None,
+                  "delay_max_s": float(np.max(lat)) if lat else None}
+    return out
+
+
 def compute_metrics(res: EvalResult, rate_hz: float) -> dict[str, Any]:
     """Metrics of every head that has labels (see the module docstring)."""
     lab, pr = res.labels, res.probs
@@ -480,6 +534,13 @@ def compute_metrics(res: EvalResult, rate_hz: float) -> dict[str, Any]:
         m["grasped"] = g
     if "contact" in lab:
         m["contact"] = {name: _binary(pr["contact"][:, c], lab["contact"][:, c]) for c, name in enumerate(CONTACT_NAMES)}
+    if "wipe_step" in lab and "wipe_step" in pr and "stage" in lab:
+        w = lab["stage"] == int(Stage.WIPE_CHAMBER)
+        if w.any():
+            m["wipe_step"] = _multiclass(pr["wipe_step"][w], lab["wipe_step"][w], list(WIPE_STEPS))
+            m["wipe_step"]["acc_all_frames"] = _acc(lab["wipe_step"].astype(np.int64), pr["wipe_step"].argmax(-1))
+            if "wipe_done" in lab and "object_state" in pr:
+                m["wipe_tracker"] = wipe_tracker_metrics(res, rate_hz)
     return m
 
 
@@ -514,6 +575,13 @@ def summarize(m: dict[str, Any]) -> dict[str, float | None]:
         s["grasped_acc"] = _mean([r["acc"] for r in m["grasped"].values()])
     if "contact" in m:
         s["contact_f1"] = _mean([r["f1"] for r in m["contact"].values()])
+    if "wipe_step" in m:
+        s["wipe_step_acc"], s["wipe_step_f1"] = m["wipe_step"]["acc"], m["wipe_step"]["macro_f1"]
+    if "wipe_tracker" in m:
+        t = m["wipe_tracker"]
+        s["wipe_early"] = float(sum(t[k]["early"] for k in SUBSTEPS))
+        s["wipe_all_missed"] = float(t["all"]["missed"])
+        s["wipe_all_delay_s"] = t["all"]["delay_median_s"]
     return s
 
 
@@ -554,6 +622,17 @@ def format_report(m: dict[str, Any]) -> str:
     if "contact" in m:
         L.append("contact  " + "  ".join(f"{n} P {_f(r['precision'], 2)} R {_f(r['recall'], 2)} F1 {_f(r['f1'], 2)}"
                                          for n, r in m["contact"].items()))
+    if "wipe_step" in m:
+        r = m["wipe_step"]
+        L.append(f"wipe     acc {_f(r['acc'])}  macro-F1 {_f(r['macro_f1'])}  ECE {_f(r['ece'])} (WIPE_CHAMBER frames)")
+        L.append("         recall " + "  ".join(f"{c}={_f(v, 2)}" for c, v in r["recall"].items()))
+    if "wipe_tracker" in m:
+        t = m["wipe_tracker"]
+        L.append(f"wipe tracker ({t['sequences']} seq)  on-time  early  missed  delay(med s)  delay(max s)")
+        for k in (*SUBSTEPS, "all"):
+            r = t[k]
+            L.append(f"  {k:<16}{r['on_time']:>9}{r['early']:>7}{r['missed']:>8}{_f(r['delay_median_s'], 2):>14}"
+                     f"{_f(r['delay_max_s'], 2):>14}")
     return "\n".join(L)
 
 

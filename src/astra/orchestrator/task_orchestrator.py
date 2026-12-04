@@ -16,7 +16,10 @@ Decision logic per tick
    is exceeded → RETRY (up to ``max_retries_per_stage``; after that keep trying without the
    pre-grasp reset, since skipping gains nothing).
 5. WIPE_CHAMBER stage: emit ENTER_SCRIPT once the sponge is grasped and inside the chamber, EXIT_SCRIPT when
-   the scripted primitive reports done; start/stop the detectors' wipe counter.
+   the scripted primitive reports done; start/stop the detectors' wipe counter. With the vision event
+   classifier, the ``WipeTracker`` takes each new result and records which sub-steps are done (sponge
+   pickup, the four walls and the floor, in any order); the stage then needs all six instead of the
+   contact count. Done sub-steps survive retries (the task latches them too).
 6. LIFT_LID / CLOSE_LID: on entering the stage call ``detectors.enable_lid_tracking(initial)``
    (0.0 for LIFT_LID, the vision ``lid_open`` for CLOSE_LID); on leaving call
    ``disable_lid_tracking()``. Every tick update the lid context keys used by the predicates
@@ -45,6 +48,7 @@ from astra.orchestrator.event_detectors import EventDetectors
 from astra.orchestrator.stage_classifier import StageClassifier
 from astra.orchestrator.stage_specs import StageSpec, lid_open_estimate
 from astra.orchestrator.vision_event_classifier import VisionEventClassifier
+from astra.orchestrator.wipe_tracker import WipeTracker
 from astra.types import (
     CONTROL_HZ,
     CanonicalObs,
@@ -80,7 +84,9 @@ class TaskOrchestrator:
         stall_ticks: ticks without progress before a retry.
         max_retries: retries per stage before falling back to plain re-attempts.
         wipe_script: True when the router has a scripted wipe for the WIPE_CHAMBER stage.
-        wipe_target_count: qualified contacts needed in WIPE_CHAMBER (``detectors.wipe_target_count``).
+        wipe_target_count: qualified contacts needed in WIPE_CHAMBER (``detectors.wipe_target_count``);
+            only used without the wipe tracker.
+        wipe_tracker: WIPE_CHAMBER sub-steps done so far (from the vision event classifier).
         script_enter_hold_ticks: without regions and contact proxy, hold the sponge this long in
             WIPE_CHAMBER before handing over to the script.
         stage: current stage.
@@ -123,6 +129,7 @@ class TaskOrchestrator:
         self.wipe_script = wipe_script
         self.wipe_target_count = int(wipe_target_count)
         self.script_enter_hold_ticks: int = int(round(float(cfg.get("script_enter_hold_s", 2.0)) * control_hz))
+        self.wipe_tracker = WipeTracker(cfg, control_hz, float(getattr(classifier, "rate_hz", 5.0)))
         self.stage: Stage = Stage.LIFT_LID
         self.phase: Phase = Phase.APPROACH
         self.stage_start_tick: int = 0
@@ -149,10 +156,16 @@ class TaskOrchestrator:
         """True when the classifier produces real predictions."""
         return bool(self.classifier.ready)
 
+    @property
+    def wipe_tracking(self) -> bool:
+        """True when the classifier reports the wipe sub-step, so WIPE_CHAMBER completes on the tracker."""
+        return self.vision and bool(getattr(self.classifier, "has_wipe_steps", False))
+
     def reset(self) -> None:
         """Episode start: stage = LIFT_LID, counters cleared, detectors and classifier reset."""
         self.detectors.reset()
         self.classifier.reset()
+        self.wipe_tracker = WipeTracker(self.cfg, self.control_hz, float(getattr(self.classifier, "rate_hz", 5.0)))
         self.stage = Stage.LIFT_LID
         self.phase = Phase.APPROACH
         self.stage_start_tick = 0
@@ -218,6 +231,10 @@ class TaskOrchestrator:
         if not self._entered:
             self._enter_stage(pred)
 
+        if self.stage == Stage.WIPE_CHAMBER and self.wipe_tracking:
+            for step in self.wipe_tracker.update(self.last_vision_events):
+                log.info("tick %d (%.1f s): wipe sub-step %s done, remaining %s", tick, tick / self.control_hz,
+                         step, self.wipe_tracker.remaining)
         self._update_stage_context(obs, ev, pred)
         self._update_phase(ev, pred)
         spec = self.specs[int(self.stage)]
@@ -307,6 +324,8 @@ class TaskOrchestrator:
             "regions": bool(self.detectors.regions),
             "enter_prob": self.enter_prob,
             "wipe_target_count": self.wipe_target_count,
+            "wipe_tracking": self.wipe_tracking,
+            "wipe_all_done": self.wipe_tracker.all_done,
             "carry_arm": carry_arm,
             "carry_start_z": None,
             "lift_m": 0.0,
@@ -443,6 +462,8 @@ class TaskOrchestrator:
         """Carry arm, lift, release pose / region / distance, wipe release; lid keys in lid stages."""
         ctx = self.context
         ctx["vision"] = self.vision
+        ctx["wipe_tracking"] = self.wipe_tracking
+        ctx["wipe_all_done"] = self.wipe_tracker.all_done
         pos = np.asarray(obs.eef_base_pos, dtype=np.float64)
         for i in (0, 1):
             if ev.grasp[i]:
@@ -470,8 +491,12 @@ class TaskOrchestrator:
                 ctx["release_region"] = ev.arm_regions[arm]
                 ctx["ticks_since_release"] = 0
                 if self.stage == Stage.WIPE_CHAMBER:
-                    count = ev.wipe_count if ev.contact_available else max(ev.wipe_count, ctx.get("script_contacts", 0))
-                    if count >= self.wipe_target_count:
+                    if self.wipe_tracking:
+                        wiped = self.wipe_tracker.all_done
+                    else:
+                        count = ev.wipe_count if ev.contact_available else max(ev.wipe_count, ctx.get("script_contacts", 0))
+                        wiped = count >= self.wipe_target_count
+                    if wiped:
                         ctx["released_after_wipes"] = True
             elif ctx.get("released_after_grasp"):
                 ctx["ticks_since_release"] = int(ctx["ticks_since_release"]) + 1

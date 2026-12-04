@@ -6,6 +6,7 @@
 
     uv run scripts/build_vision_labels.py INPUT_DIR OUT_DIR [--workers 4]
     uv run scripts/build_vision_labels.py --self-test
+    uv run scripts/build_vision_labels.py --upgrade OUT_DIR     # add the version-2 keys to version-1 labels
 
 INPUT_DIR  the folder with batch1/ batch2/ ... (as for the converter and compute_stage_flags.py)
 OUT_DIR    labels go to OUT_DIR/<batch>/<case>.npz (+ <case>.json), a summary to OUT_DIR/summary.json
@@ -29,6 +30,8 @@ Written per case (T = steps; heads of diagrams/make_event_vision_model_pdf.py):
     object_state    (T, 3)    int8   OBJECT_STATE_CLASSES index for old part, replacement, sponge
     grasped         (T, 2)    int8   per hand (left, right): 0 none, 1 + VISION_OBJECTS index
     contact         (T, 3)    bool   CONTACT_NAMES: sponge-chamber stand-in, hand on the lid handle x2
+    wipe_step       (T,)      int8   WIPE_STEPS: the WIPE_CHAMBER sub-step happening now, see wipe_labels()
+    wipe_done       (T, 6)    bool   WIPE_STEPS[1:] done so far (the task's latched points 4a and 4b)
     object_xyz      (T, 8, 3) f32    VISION_OBJECTS positions, base frame when the root pose is recorded
     xyz_mask        (T, 8)    bool   False where a position is unknown (lid handle, table)
     proprio         (T, 39)   f32    state 34 | gripper commands 2 | base velocity 3, of step t - 1's
@@ -38,6 +41,11 @@ Written per case (T = steps; heads of diagrams/make_event_vision_model_pdf.py):
 What the recordings cannot give (left for later): object visibility in the cameras (no projection
 here), the real sponge contact sensor (the face-distance stand-in of compute_stage_flags is used),
 finger-link contacts (the grasped object comes from which object moves during a holding interval).
+
+--upgrade adds what a newer label version introduced to existing label files, without the HDF5 files
+(version 1 → 2: wipe_step and wipe_done). The sponge position in the env frame comes back from the stored
+base-frame positions: the chamber, the empty box (fixed in the env) and the full box (fixed per episode)
+give the base pose of every step.
 """
 from __future__ import annotations
 
@@ -55,7 +63,7 @@ from pathlib import Path
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
-LABEL_VERSION = "1"
+LABEL_VERSION = "2"
 
 # Must match src/astra/types.py (the self-test compares them when the package is importable).
 VISION_OBJECTS = ("chamber", "lid_handle", "old_part", "empty_box", "full_box", "sponge", "replacement_part", "table")
@@ -67,6 +75,8 @@ OBJECT_STATE_CLASSES = {
 OUTCOME_CHECKS = ("lid_open", "part_out", "part_in_box", "chamber_wiped", "replacement_seated", "lid_shut")
 CONTACT_NAMES = ("sponge_chamber", "left_hand_lid_handle", "right_hand_lid_handle")
 PHASES = ("APPROACH", "GRASP", "TRANSPORT", "PLACE", "RETRACT")
+WIPE_STEPS = ("none", "sponge_pickup", "wall_x_neg", "wall_x_pos", "wall_y_neg", "wall_y_pos", "floor")
+WIPE_STAGE = 3             # Stage.WIPE_CHAMBER
 OBJ = {name: i for i, name in enumerate(VISION_OBJECTS)}
 ROBOT_ROOT_KEY = "states/articulation/robot/root_pose"
 
@@ -215,6 +225,53 @@ def grasp_labels(closed: np.ndarray, grip_q: np.ndarray, movers: dict[str, np.nd
     return out
 
 
+def wipe_labels(rel: np.ndarray, ref_z: float, packed: np.ndarray, stage: np.ndarray, dt: float = csf.DT,
+                contact_dist: float = csf.WIPE_CONTACT_DIST) -> tuple[np.ndarray, np.ndarray]:
+    """WIPE_CHAMBER sub-steps, with the task's wipe rules (compute_stage_flags.task_points, stage 4).
+
+    rel (T, 3) sponge minus the old part's rest position, env frame; packed (T,) the task's stage-3 flag;
+    stage (T,) the label stage. Returns:
+        wipe_step (T,) int8, WIPE_STEPS index: "sponge_pickup" in the WIPE_CHAMBER stage until the sponge
+            is lifted (point 4a); a face while the sponge touches it (the contact stand-in: centre inside
+            the cavity, within contact_dist of that face; counted once 4a is on, as the task counts it);
+            else "none".
+        wipe_done (T, 6) bool, WIPE_STEPS[1:]: point 4a and each face's point 4b (touched ≥ 0.5 s in one go),
+            latched. The faces equal points[:, 5:10] of task_points.
+    """
+    rel = np.asarray(rel, dtype=np.float32)
+    T = len(rel)
+    f32 = np.float32
+    sponge_z = rel[:, 2] + f32(ref_z)
+    touch = np.full(T, -1, dtype=np.int8)
+    done = np.zeros((T, 6), dtype=bool)
+    face_time = np.zeros(5, dtype=f32)
+    sponge_min, lifted = f32(np.inf), False
+    latched = np.zeros(5, dtype=bool)
+    for t in range(T):
+        sponge_min = min(sponge_min, sponge_z[t])
+        lifted |= bool(packed[t]) and bool(sponge_z[t] >= sponge_min + f32(csf.SPONGE_LIFT_HEIGHT_M))
+        r = rel[t]
+        height = r[2] + f32(csf.CHAMBER_FLOOR_BELOW_PART_M)
+        d = np.array([r[0] + csf.CHAMBER_INNER_HALF_X, csf.CHAMBER_INNER_HALF_X - r[0],
+                      r[1] + csf.CHAMBER_INNER_HALF_Y, csf.CHAMBER_INNER_HALF_Y - r[1], height], dtype=f32)
+        face = int(np.argmin(d))
+        in_cavity = d[face] >= -csf.WIPE_FACE_OUTSIDE_TOLERANCE_M and height <= csf.CHAMBER_INNER_HEIGHT_M
+        touching = (bool(packed[t]) and lifted and d[face] <= contact_dist and in_cavity
+                    and d[face] <= csf.WIPE_FACE_MAX_DISTANCE_M)
+        mask = np.zeros(5, dtype=bool)
+        mask[face] = touching
+        face_time = np.where(mask, face_time + f32(dt), f32(0.0)).astype(f32)
+        latched |= mask & (face_time >= csf.SPONGE_CHAMBER_CONTACT_DURATION_S)
+        if touching:
+            touch[t] = face
+        done[t, 0], done[t, 1:] = lifted, latched
+    step = np.zeros(T, dtype=np.int8)
+    step[(np.asarray(stage) == WIPE_STAGE) & ~done[:, 0]] = WIPE_STEPS.index("sponge_pickup")
+    on = touch >= 0
+    step[on] = 2 + touch[on]
+    return step, done
+
+
 def label_arrays(s: dict, conv, fps: float = csf.FPS, lid_span: float = csf.LID_SPAN,
                  contact_dist: float = csf.WIPE_CONTACT_DIST) -> dict:
     """All labels of one recording. ``s``: lid (T,), old/new/sponge (T, 7), actions (T, 20),
@@ -284,6 +341,8 @@ def label_arrays(s: dict, conv, fps: float = csf.FPS, lid_span: float = csf.LID_
         grasped[:, 1] == lid_handle,
     ], 1)
 
+    wipe_step, wipe_done = wipe_labels(sponge - ref, float(ref[2]), task_flags[:, 2], stage, dt, contact_dist)
+
     xyz = np.zeros((T, len(VISION_OBJECTS), 3))
     mask = np.ones((T, len(VISION_OBJECTS)), dtype=bool)
     xyz[:, OBJ["chamber"]] = ref
@@ -305,8 +364,8 @@ def label_arrays(s: dict, conv, fps: float = csf.FPS, lid_span: float = csf.LID_
     return {
         "stage": stage, "progress": progress, "phase": phase, "outcome_ok": outcome_ok,
         "lid_angle": lid, "lid_shut": lid_shut, "object_state": object_state, "grasped": grasped,
-        "contact": contact, "object_xyz": xyz.astype(np.float32), "xyz_mask": mask, "proprio": proprio,
-        "task_flags": task_flags,
+        "contact": contact, "wipe_step": wipe_step, "wipe_done": wipe_done, "object_xyz": xyz.astype(np.float32),
+        "xyz_mask": mask, "proprio": proprio, "task_flags": task_flags, "_points": points,
         "_info": {"xyz_frame": "base" if root is not None else "env", "old_part_ref": ref.tolist()},
     }
 
@@ -341,6 +400,10 @@ def load_case(h5: Path, lid_joint: int) -> dict:
     return out
 
 
+def wipe_first_steps(done: np.ndarray) -> dict:
+    return {n: (int(np.argmax(done[:, i])) if done[:, i].any() else None) for i, n in enumerate(WIPE_STEPS[1:])}
+
+
 def summarize(lab: dict) -> dict:
     stage = lab["stage"]
     return {
@@ -350,6 +413,7 @@ def summarize(lab: dict) -> dict:
                    for i, h in enumerate(("left", "right"))},
         "outcome_first_step": {n: (int(np.argmax(lab["outcome_ok"][:, i])) if lab["outcome_ok"][:, i].any() else None)
                                for i, n in enumerate(OUTCOME_CHECKS)},
+        "wipe_done_first_step": wipe_first_steps(lab["wipe_done"]),
         **lab["_info"],
     }
 
@@ -381,6 +445,7 @@ def meta() -> dict:
     return {"label_version": LABEL_VERSION, "fps": csf.FPS, "objects": list(VISION_OBJECTS),
             "object_state_classes": {k: list(v) for k, v in OBJECT_STATE_CLASSES.items()},
             "outcome_checks": list(OUTCOME_CHECKS), "contacts": list(CONTACT_NAMES), "phases": list(PHASES),
+            "wipe_steps": list(WIPE_STEPS),
             "stages": ["LIFT_LID", "EXTRACT_COMPONENT", "PACK_COMPONENT", "WIPE_CHAMBER", "PLACE_REPLACEMENT",
                        "CLOSE_LID", "DONE"]}
 
@@ -438,6 +503,24 @@ def self_test(converter_path: Path) -> None:
     ph = lab["phase"]
     assert ph[500] == PHASES.index("TRANSPORT") and ph[385] == PHASES.index("GRASP") and ph[655] == PHASES.index("PLACE")
     assert lab["contact"][900, 0] and not lab["contact"][100, 0] and lab["contact"][200, 2]
+    # wipe sub-steps: done flags are the task's points 4a / 4b; faces visited in csf.synthetic_case order
+    np.testing.assert_array_equal(lab["wipe_done"], lab["_points"][:, 4:10])
+    ws, wi = lab["wipe_step"], WIPE_STEPS.index
+    first_wipe = int(np.argmax(st == WIPE_STAGE))
+    assert ws[first_wipe] == wi("sponge_pickup") and ws[100] == wi("none") and ws[1400] == wi("none")
+    for k, face in enumerate(WIPE_STEPS[2:]):
+        assert ws[830 + 60 * k] == wi(face), (face, ws[830 + 60 * k])
+    # upgrade path: env-frame wipe labels back from base-frame positions, with a tilted, turning base
+    ang = np.linspace(0, 0.6, T)
+    tilt = 0.15 * np.sin(np.linspace(0, 9, T))
+    q = np.stack([np.sin(tilt / 2) * np.cos(ang / 2), np.sin(tilt / 2) * np.sin(ang / 2),
+                  np.cos(tilt / 2) * np.sin(ang / 2), np.cos(tilt / 2) * np.cos(ang / 2)], 1)
+    root = np.concatenate([np.stack([1.0 + 0.1 * ang, -0.2 * ang, 0.02 * tilt], 1), q], 1)
+    lab_t = label_arrays(dict(s, robot_root=root), conv)
+    up_step, up_done, _ = upgrade_arrays({k: lab_t[k] for k in ("object_xyz", "task_flags", "stage")},
+                                         {"xyz_frame": "base", "old_part_ref": lab_t["_info"]["old_part_ref"]})
+    np.testing.assert_array_equal(up_step, lab["wipe_step"])
+    np.testing.assert_array_equal(up_done, lab["wipe_done"])
     assert lab["proprio"].shape == (T, 39) and not lab["proprio"][0, 34:].any()
     assert lab["proprio"][151, 35] == 1.0 and lab["proprio"][150, 35] == 0.0          # step t sees action t - 1
     np.testing.assert_allclose(lab["proprio"][1, 36:39], [0.2, 0, 0], atol=1e-6)      # equal wheels → vx
@@ -458,7 +541,7 @@ def self_test(converter_path: Path) -> None:
     else:
         assert at.VISION_OBJECTS == VISION_OBJECTS and at.OUTCOME_CHECKS == OUTCOME_CHECKS
         assert at.OBJECT_STATE_CLASSES == OBJECT_STATE_CLASSES and at.CONTACT_NAMES == CONTACT_NAMES
-        assert tuple(p.name for p in at.Phase) == PHASES
+        assert tuple(p.name for p in at.Phase) == PHASES and at.WIPE_STEPS == WIPE_STEPS
 
     try:
         import h5py
@@ -484,6 +567,98 @@ def self_test(converter_path: Path) -> None:
     print("self-test passed")
 
 
+# =========================================================================== upgrade (no HDF5)
+def _frame(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """(..., 3, 3) orthonormal frame with columns along a, then b's part normal to a, then a × b."""
+    e1 = a / np.linalg.norm(a, axis=-1, keepdims=True)
+    e3 = np.cross(a, b)
+    e3 = e3 / np.linalg.norm(e3, axis=-1, keepdims=True)
+    return np.stack([e1, np.cross(e3, e1), e3], -1)
+
+
+def sponge_env_rel(xyz: np.ndarray, ref: np.ndarray, xyz_frame: str) -> np.ndarray:
+    """(T, 3) sponge minus the old part's rest position in the env frame, from stored object_xyz.
+
+    Env-frame labels: a difference. Base-frame labels: the base rotation of each step from two vectors
+    known in both frames, chamber → empty box (box fixed in the env) and chamber → full box (fixed per
+    episode; its env offset is taken on the steps where the base is level, from the yaw alone)."""
+    xyz = np.asarray(xyz, dtype=np.float64)
+    ch = xyz[:, OBJ["chamber"]]
+    rel_b = xyz[:, OBJ["sponge"]] - ch
+    if xyz_frame != "base":
+        return rel_b
+    box_e = np.array([*csf.BOX_CENTER_XY, csf.BOX_TOP_Z]) - np.asarray(ref, dtype=np.float64)
+    box_b, full_b = xyz[:, OBJ["empty_box"]] - ch, xyz[:, OBJ["full_box"]] - ch
+    level = np.abs(box_b[:, 2] - box_e[2]) < 0.002
+    if not level.any():
+        level = np.abs(box_b[:, 2] - box_e[2]) <= np.abs(box_b[:, 2] - box_e[2]).min() + 1e-6
+    yaw = np.arctan2(box_e[1], box_e[0]) - np.arctan2(box_b[level, 1], box_b[level, 0])
+    c, s_ = np.cos(yaw), np.sin(yaw)
+    f = full_b[level]
+    full_e = np.median(np.stack([c * f[:, 0] - s_ * f[:, 1], s_ * f[:, 0] + c * f[:, 1], f[:, 2]], 1), 0)
+    R = _frame(np.broadcast_to(box_e, box_b.shape), np.broadcast_to(full_e, full_b.shape)) @ \
+        np.swapaxes(_frame(box_b, full_b), -1, -2)
+    return np.einsum("tij,tj->ti", R, rel_b)
+
+
+def upgrade_arrays(lab: dict, info: dict) -> tuple[np.ndarray, np.ndarray, int]:
+    """wipe_step, wipe_done from stored label arrays (object_xyz, task_flags, stage) and the case json;
+    plus the number of steps where the faces disagree with the stored chamber_wiped check."""
+    ref = np.asarray(info["old_part_ref"], dtype=np.float64)
+    rel = sponge_env_rel(lab["object_xyz"], ref, info.get("xyz_frame", "env"))
+    step, done = wipe_labels(rel, float(ref[2]), lab["task_flags"][:, 2], lab["stage"])
+    wiped = lab.get("outcome_ok")
+    mismatch = int((done[:, 1:].all(1) != wiped[:, OUTCOME_CHECKS.index("chamber_wiped")]).sum()) if wiped is not None else 0
+    return step, done, mismatch
+
+
+def upgrade_case(npz: str) -> dict:
+    path = Path(npz)
+    rec = {"case": path.stem, "status": "failed"}
+    try:
+        info = json.loads(path.with_suffix(".json").read_text())
+        with np.load(path) as z:
+            lab = {k: z[k] for k in z.files}
+        step, done, mismatch = upgrade_arrays(lab, info)
+        lab.update(wipe_step=step, wipe_done=done)
+        tmp = path.with_name(f".{path.stem}.tmp.npz")
+        np.savez_compressed(tmp, **lab)
+        tmp.replace(path)
+        info["wipe_done_first_step"] = wipe_first_steps(done)
+        info["upgraded_to"] = LABEL_VERSION
+        path.with_suffix(".json").write_text(json.dumps(info, indent=1))
+        rec.update(status="ok", mismatch_steps=mismatch, faces_done=int(done[-1, 1:].sum()),
+                   pickup=bool(done[-1, 0]))
+    except Exception as exc:  # noqa: BLE001 - reported per case
+        rec["error"] = f"{type(exc).__name__}: {exc}"
+    return rec
+
+
+def upgrade(out_dir: Path, workers: int) -> None:
+    meta_path = out_dir / "meta.json"
+    old = json.loads(meta_path.read_text())
+    if old.get("label_version") == LABEL_VERSION:
+        print(f"{out_dir} is already label version {LABEL_VERSION}")
+        return
+    if old.get("label_version") != "1":
+        raise SystemExit(f"cannot upgrade label version {old.get('label_version')!r}")
+    files = sorted(str(p) for p in out_dir.glob("*/*.npz") if not p.name.startswith("."))
+    recs = []
+    with ProcessPoolExecutor(max_workers=workers) as ex:
+        for i, r in enumerate(ex.map(upgrade_case, files), 1):
+            recs.append(r)
+            if r["status"] != "ok" or i % 50 == 0:
+                print(f"[{i}/{len(files)}] {r['case']}: {r['status']} {r.get('error', '')}", flush=True)
+    bad = [r for r in recs if r["status"] != "ok"]
+    if bad:
+        raise SystemExit(f"{len(bad)} cases failed, meta.json left at version 1")
+    meta_path.write_text(json.dumps({**old, **meta()}, indent=1))
+    mism = [r["mismatch_steps"] for r in recs]
+    print(f"{len(recs)} cases upgraded to label version {LABEL_VERSION}; all five faces done in "
+          f"{sum(r['faces_done'] == 5 for r in recs)}, pickup in {sum(r['pickup'] for r in recs)}; "
+          f"faces vs stored chamber_wiped: {sum(m > 0 for m in mism)} cases differ, at most {max(mism)} steps")
+
+
 # =========================================================================== main
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -497,10 +672,14 @@ def main() -> None:
     ap.add_argument("--converter", type=Path, help="convert_dataset.py (default: next to this script)")
     ap.add_argument("--tmp", type=Path, default=None, help="where archives are unpacked (default: system temp)")
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--upgrade", type=Path, metavar="OUT_DIR", help="add the current version's keys to older labels")
     a = ap.parse_args()
     converter = a.converter or csf.default_converter()
     if a.self_test:
         self_test(converter)
+        return
+    if a.upgrade is not None:
+        upgrade(a.upgrade, a.workers)
         return
     if a.input is None or a.out is None:
         ap.error("INPUT_DIR and OUT_DIR are required (or --self-test)")

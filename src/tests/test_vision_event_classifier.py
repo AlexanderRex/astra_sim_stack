@@ -26,6 +26,7 @@ from astra.types import (
     OUTCOME_CHECKS,
     VISION_OBJECTS,
     VISION_PROPRIO_DIM,
+    WIPE_STEPS,
     CanonicalObs,
     CheckResult,
     Stage,
@@ -70,6 +71,7 @@ class FakeTemporal(nn.Module):
             "visible_logits": torch.zeros(b, 8),
             "grasped_logits": torch.zeros(b, 2, 9),
             "contact_logits": torch.zeros(b, 3),
+            "wipe_step_logits": torch.zeros(b, 7) + newest[:, None] * torch.arange(7.0)[None],
         }
 
 
@@ -79,7 +81,7 @@ def meta(**over):
         "image_hw": {k: list(v) for k, v in VISION_IMAGE_HW.items()}, "proprio_dim": VISION_PROPRIO_DIM,
         "objects": list(VISION_OBJECTS), "outcome_checks": list(OUTCOME_CHECKS),
         "object_state_classes": {k: list(v) for k, v in OBJECT_STATE_CLASSES.items()},
-        "contacts": list(CONTACT_NAMES),
+        "contacts": list(CONTACT_NAMES), "wipe_steps": list(WIPE_STEPS),
     }
     m.update(over)
     return m
@@ -156,9 +158,14 @@ def test_decode_applies_temperatures():
     assert pred.lid_open_sigma == pytest.approx(0.2) and pred.scene_ok == 0.5
     assert set(fields["object_state_probs"]) == set(OBJECT_STATE_CLASSES)
     assert fields["grasped_probs"].shape == (2, 9) and np.allclose(fields["grasped_probs"].sum(1), 1)
+    out["wipe_step_logits"][WIPE_STEPS.index("floor")] = 4.0
+    _, fields = decode_outputs(out, {"wipe_step_logits": 2.0})
+    want = np.exp([0, 0, 0, 0, 0, 0, 2.0]) / np.exp([0, 0, 0, 0, 0, 0, 2.0]).sum()
+    np.testing.assert_allclose(fields["wipe_step_probs"], want, rtol=1e-5)
 
 
 @pytest.mark.parametrize("key,value", [("objects", ["chamber"]), ("format", "other"), ("window", 0),
+                                       ("format", "astra-vision-events/1"), ("wipe_steps", ["none", "floor"]),
                                        ("image_hw", {"head": [224, 224]}), ("temperatures", {"nope": 1.0})])
 def test_meta_mismatch_is_rejected(key, value):
     with pytest.raises(ValueError, match="vision classifier"):

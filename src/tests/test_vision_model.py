@@ -137,6 +137,7 @@ def labels(b=2, t=T):
         "object_state": torch.randint(0, 4, (b, t, 3), generator=g),
         "grasped": torch.randint(0, 9, (b, t, 2), generator=g), "contact": torch.rand(b, t, 3, generator=g) > 0.5,
         "object_xyz": torch.randn(b, t, 8, 3, generator=g), "xyz_mask": torch.rand(b, t, 8, generator=g) > 0.3,
+        "wipe_step": torch.randint(0, 7, (b, t), generator=g),
     }
 
 
@@ -148,7 +149,7 @@ def test_losses_masks_and_backward(cfg):
     out = tmp.forward_dense(f, o, a, v)
     lab = labels()
     total, terms = vision_losses(out, lab, v)
-    assert torch.isfinite(total) and set(terms) >= {"stage", "xyz", "grasped", "lid_angle"}
+    assert torch.isfinite(total) and set(terms) >= {"stage", "xyz", "grasped", "lid_angle", "wipe_step"}
     total.backward()
     assert tmp.stage[0].weight.grad is not None
     # labels under a mask (masked objects, padded frames) do not change the loss

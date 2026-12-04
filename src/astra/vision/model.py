@@ -17,7 +17,7 @@ FrameEncoder, per frame:
 TemporalHeads, over a window of T cached frames (oldest first):
     frame tokens → causal transformer → h (B, T, D)
     object tokens → causal transformer, weights shared over the objects → o (B, T, 8, D)
-    heads (MLP D → 128 → k) on h and o; ``forward`` returns the newest step, ``forward_dense`` every
+    heads (MLP D → 128 → k) on h and o (the wipe sub-step on h with the sponge and chamber tokens); ``forward`` returns the newest step, ``forward_dense`` every
     step (training supervises all of them).
 Time enters as rotary position encoding of the frame times in seconds, so attention depends only
 on the time between frames. With causal attention, step i of a training window then computes exactly
@@ -34,7 +34,14 @@ import torch.nn.functional as F
 from torch import nn
 
 from astra.adapter.views import VISION_IMAGE_HW
-from astra.types import CONTACT_NAMES, OBJECT_STATE_CLASSES, OUTCOME_CHECKS, VISION_OBJECTS, VISION_PROPRIO_DIM
+from astra.types import (
+    CONTACT_NAMES,
+    OBJECT_STATE_CLASSES,
+    OUTCOME_CHECKS,
+    VISION_OBJECTS,
+    VISION_PROPRIO_DIM,
+    WIPE_STEPS,
+)
 
 from .backbone import FrozenBackbone
 
@@ -268,6 +275,7 @@ class TemporalHeads(nn.Module):
         self.grasp_none = mlp(d, hh, 1)
         self.grasp_obj = mlp(2 * d, hh, 1)
         self.contact = mlp(3 * d, hh, len(CONTACT_NAMES))
+        self.wipe_step = mlp(3 * d, hh, len(WIPE_STEPS))         # scene, sponge, chamber
 
     def encode(self, frame_tokens: torch.Tensor, object_tokens: torch.Tensor, ages: torch.Tensor,
                valid: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -310,6 +318,7 @@ class TemporalHeads(nn.Module):
             "visible_logits": self.visible(o).squeeze(-1),
             "grasped_logits": grasped,
             "contact_logits": self.contact(torch.cat([h, o[..., OBJ["sponge"], :], o[..., OBJ["lid_handle"], :]], -1)),
+            "wipe_step_logits": self.wipe_step(torch.cat([h, o[..., OBJ["sponge"], :], o[..., OBJ["chamber"], :]], -1)),
         }
 
     def forward_dense(self, frame_tokens: torch.Tensor, object_tokens: torch.Tensor, ages: torch.Tensor,
