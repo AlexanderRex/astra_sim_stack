@@ -74,6 +74,7 @@ services:
       # Same task repo revision as the server; eval results land in its eval_result/.
       - ../third_party/task_repo:/workspace/task
       - ../src:/workspace/src:ro
+      - ../tests:/workspace/tests:ro
       - ipc:/tmp/ipc
 
   # RL post-training (scripts/start_train.sh): the sim image plus RLinf and GR00T N1.7. It steps the
