@@ -12,7 +12,9 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+ROOT = Path(__file__).resolve().parents[1]
+for _p in (ROOT / "src", ROOT / "third_party" / "task_repo"):   # astra.schema imports robofinals
+    sys.path.insert(0, str(_p))
 
 from astra.vision.evaluate import main  # noqa: E402
 
