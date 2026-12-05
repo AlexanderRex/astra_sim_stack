@@ -61,9 +61,88 @@ def make_task_env(num_envs: int | None = None, seed: int | None = None,
     if seed is not None:
         cfg.seed = int(seed)
     os.environ["ROBOFINALS_GALBOT_WHEEL_SMOOTHING_ALPHA"] = "0.1"
+    if cfg.num_envs > 1:
+        _hook_world_joint_fix(env_server)
     env = env_server.make_env(cfg, env_server.app_launcher_args)
     check_contract(env, cfg.num_envs)
     return env, dict(vars(cfg))
+
+
+def _hook_world_joint_fix(env_server: Any) -> None:
+    """Fix world-anchored joints in the scene USD before physics starts, when there are several envs.
+
+    The scene welds the table to the world with a fixed joint (Table291/Table291/FixedJoint, body0
+    empty) whose world anchor is the env-local pose (0, 0, 0.375). With one env the env origin is 0
+    and that is right. With several, the cloner keeps the anchor ("Cloning joints ... without a body
+    rel ... localPose wont be updated"), so every env's table is welded at the world origin, tens of
+    metres from its env: the camera images have no table, the sponge falls to the floor, and pose
+    writes to the table are pulled back by the joint. A fixed joint to the world is a static body, so
+    the joint is disabled and the body made kinematic; physics replication then places each env's
+    table at its own env offset, and nothing can move it, as before.
+
+    The hook runs after Kit starts (make_env_cfg is called after AppLauncher) and wraps
+    InteractiveScene.__init__, which builds and clones the envs before sim.reset() parses physics.
+    """
+    if getattr(env_server, "_astra_joint_fix", False):
+        return
+    env_server._astra_joint_fix = True
+    orig_make_env_cfg = env_server.make_env_cfg
+
+    def make_env_cfg(cfg):
+        from isaaclab.scene import InteractiveScene
+
+        if not getattr(InteractiveScene, "_astra_joint_fix", False):
+            orig_init = InteractiveScene.__init__
+
+            def init(self, *args, **kwargs):
+                orig_init(self, *args, **kwargs)
+                bodies = _unweld_world_joints(self.stage, self.env_prim_paths)
+                _skip_velocity_writes(self, bodies)
+
+            InteractiveScene.__init__ = init
+            InteractiveScene._astra_joint_fix = True
+        return orig_make_env_cfg(cfg)
+
+    env_server.make_env_cfg = make_env_cfg
+
+
+def _skip_velocity_writes(scene: Any, bodies: list[str]) -> None:
+    """PhysX rejects velocities on kinematic bodies (an error per reset): make those writes no-ops."""
+    import re
+
+    for name, asset in scene.rigid_objects.items():
+        pattern = re.compile(asset.cfg.prim_path.replace(".*", "[^/]*"))
+        if not any(pattern.match(b) for b in bodies):
+            continue
+        for meth in ("write_root_velocity_to_sim", "write_root_com_velocity_to_sim", "write_root_link_velocity_to_sim"):
+            if hasattr(asset, meth):
+                setattr(asset, meth, lambda *a, **k: None)
+        print(f"[astra] {name}: kinematic, velocity writes skipped")
+
+
+def _unweld_world_joints(stage: Any, env_paths: list[str]) -> list[str]:
+    from pxr import Usd, UsdPhysics
+
+    fixed = []
+    for env_path in env_paths:
+        root = stage.GetPrimAtPath(env_path)
+        for prim in Usd.PrimRange(root):
+            if not prim.IsA(UsdPhysics.FixedJoint):
+                continue
+            joint = UsdPhysics.FixedJoint(prim)
+            b0, b1 = joint.GetBody0Rel().GetTargets(), joint.GetBody1Rel().GetTargets()
+            if bool(b0) == bool(b1):
+                continue  # between two bodies (moves with them) or unattached
+            body = stage.GetPrimAtPath(b0[0] if b0 else b1[0])
+            if not body.HasAPI(UsdPhysics.RigidBodyAPI):
+                continue
+            joint.GetJointEnabledAttr().Set(False)
+            UsdPhysics.RigidBodyAPI(body).GetKinematicEnabledAttr().Set(True)
+            fixed.append(str(body.GetPath()))
+    if fixed:
+        print(f"[astra] world-anchored fixed joints disabled, bodies made kinematic: {len(fixed)} "
+              f"({fixed[0]} ...)")
+    return fixed
 
 
 def check_contract(env: Any, num_envs: int) -> None:
