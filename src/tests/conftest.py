@@ -39,6 +39,17 @@ except Exception:  # noqa: BLE001 - missing submodule or missing dependency
             if video_writer is not None:  # the real one writes the side-by-side image with add_image
                 video_writer.add_image(len(camera_key))
 
+        def step_environment(self, task_env, action, usr_args):  # same protocol handling as the real one
+            import torch
+
+            transition = task_env.step(action)
+            if len(transition) == 3:
+                obs, terminated, truncated = transition
+                extras = {}
+            else:
+                obs, _, terminated, truncated, extras = transition
+            return obs, torch.logical_or(torch.as_tensor(terminated), torch.as_tensor(truncated)), extras
+
     base.BasePolicy = BasePolicy
     pkg = types.ModuleType("policy")
     pkg.base = base

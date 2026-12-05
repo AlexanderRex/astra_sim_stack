@@ -28,12 +28,12 @@ def model_action(pos_l=(0.5, 0.2, 1.0), pos_r=(0.5, -0.2, 1.0), rv=(0, 0, 0), gr
     return np.concatenate([pos_l, r6, pos_r, r6, grip, base]).astype(np.float32)
 
 
-def canon(pos=((0.5, 0.2, 1.0), (0.5, -0.2, 1.0)), grip=(0.0, 0.0), valid=True, from_fk=True):
+def canon(pos=((0.5, 0.2, 1.0), (0.5, -0.2, 1.0)), grip=(0.0, 0.0)):
     return CanonicalObs(
         tick=0, t=0.0, images={}, state=np.zeros(34, np.float32), joint_pos=np.zeros(77, np.float32),
         joint_vel=np.zeros(77, np.float32), gripper_raw=np.asarray(grip, np.float32),
         eef_base_pos=np.asarray(pos, float), eef_base_rotmat=np.tile(np.eye(3), (2, 1, 1)),
-        last_action=np.zeros(19, np.float32), eef_base_valid=valid, eef_base_from_fk=from_fk,
+        last_action=np.zeros(19, np.float32),
     )
 
 
@@ -113,12 +113,7 @@ def test_safety_workspace_and_nan():
     assert clamped and np.all(np.isfinite(out))
 
 
-def test_safety_hold_without_any_pose_raises():
-    sf = SafetyFilter({})
-    obs = canon(valid=False, from_fk=False)
-    sf.reset(obs)
-    with pytest.raises(RuntimeError, match="no base-frame"):
-        sf.hold_action(obs)
+def test_safety_hold_keeps_the_gripper_state():
     held = SafetyFilter({})
     held.reset(canon(grip=(1.6, 0.0)))
     h = held.hold_action(canon(grip=(1.6, 0.0)))

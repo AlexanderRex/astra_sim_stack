@@ -26,7 +26,6 @@ the router stays on HOLD. ``script_finished`` tells the control loop to notify t
 from __future__ import annotations
 
 import logging
-import time
 from collections.abc import Callable
 from typing import Any
 
@@ -70,7 +69,6 @@ class PolicyRouter:
         switch_only_at_stage_boundary: never change producer mid-stage (except script enter/exit).
         fault_count: consecutive producer failures; > 0 makes the router emit HOLD chunks.
         fault_total: producer failures this episode (logging).
-        inference_wall_s: last inference wall-clock time (logging only).
         hold_ticks: length of HOLD chunks (the router asks the producer again after it).
         hold_fn: callable obs → (23,) hold action (``SafetyFilter.hold_action``); when unset the
             hold is built from the observation.
@@ -101,7 +99,6 @@ class PolicyRouter:
         self.switch_only_at_stage_boundary: bool = bool(cfg.get("switch_only_at_stage_boundary", True))
         self.fault_count: int = 0
         self.fault_total: int = 0
-        self.inference_wall_s: float = 0.0
         self.hold_ticks: int = max(1, int(cfg.get("hold_chunk_ticks", 10)))
         self.hold_fn: Callable[[CanonicalObs], np.ndarray] | None = None
         self.control_hz = control_hz
@@ -210,7 +207,6 @@ class PolicyRouter:
         backend = self.backends.get(source)
         if source == PolicySource.HOLD or backend is None:
             return self.hold_chunk(obs, orch.stage)
-        start = time.perf_counter()
         try:
             if source == PolicySource.SCRIPT:
                 assert isinstance(backend, ScriptedWipe)
@@ -232,8 +228,6 @@ class PolicyRouter:
                 log.exception("tick %d: %s producer failed (%d in a row): %s", obs.tick, source.value,
                               self.fault_count, exc)
             return self.hold_chunk(obs, orch.stage)
-        finally:
-            self.inference_wall_s = time.perf_counter() - start
         self.fault_count = 0
         chunk.start_tick = obs.tick
         chunk.stage = orch.stage
@@ -265,8 +259,6 @@ class PolicyRouter:
         if self.hold_fn is not None:
             row = np.asarray(self.hold_fn(obs), dtype=np.float32)
         else:
-            if not obs.eef_base_valid:
-                raise RuntimeError("hold chunk: no base-frame EEF pose (set kinematics.urdf_path)")
             row = np.zeros(MODEL_ACTION_DIM, dtype=np.float32)
             for i, sl in enumerate((MODEL_LEFT_EEF, MODEL_RIGHT_EEF)):
                 row[sl.start : sl.start + 3] = obs.eef_base_pos[i]

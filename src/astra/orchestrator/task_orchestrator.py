@@ -76,8 +76,6 @@ class TaskOrchestrator:
         max_retries: retries per stage before falling back to plain re-attempts.
         wipe_script: True when the router has a scripted wipe for the WIPE_CHAMBER stage.
         wipe_target_count: qualified contacts needed in WIPE_CHAMBER (``detectors.wipe_target_count``).
-        script_enter_hold_ticks: without regions and contact proxy, hold the sponge this long in
-            WIPE_CHAMBER before handing over to the script.
         stage: current stage.
         phase: current phase estimate.
         stage_start_tick: tick at which the current stage began.
@@ -117,7 +115,6 @@ class TaskOrchestrator:
         self.max_retries: int = int(cfg.get("max_retries_per_stage", 3))
         self.wipe_script = wipe_script
         self.wipe_target_count = int(wipe_target_count)
-        self.script_enter_hold_ticks: int = int(round(float(cfg.get("script_enter_hold_s", 2.0)) * control_hz))
         self.stage: Stage = Stage.LIFT_LID
         self.phase: Phase = Phase.APPROACH
         self.stage_start_tick: int = 0
@@ -197,7 +194,6 @@ class TaskOrchestrator:
                 phase=Phase.APPROACH,
                 prompt=self.specs[0].prompt,
                 event=OrchestratorEvent.NONE,
-                budget_left_s=float("inf"),
                 retries=0,
                 active_arm=ev.active_arm,
             )
@@ -246,16 +242,10 @@ class TaskOrchestrator:
                 return self._emit(self._retry("no progress"), ev, "no progress")
         return self._output(OrchestratorEvent.NONE, ev)
 
-    def notify_script_done(self, contacts: int | None = None) -> None:
-        """Called by the router when the scripted wiping primitive finishes; next update emits EXIT_SCRIPT.
-
-        Args:
-            contacts: press-dwell-lift cycles the script completed (credited when no contact proxy).
-        """
+    def notify_script_done(self) -> None:
+        """Called by the router when the scripted wiping primitive finishes; next update emits EXIT_SCRIPT."""
         if self.in_script:
             self._script_exit_pending = True
-            if contacts is not None:
-                self.context["script_contacts"] = int(contacts)
 
     # ------------------------------------------------------------------ internals
     def _no_prediction(self) -> StagePrediction:
@@ -270,7 +260,6 @@ class TaskOrchestrator:
             phase=self.phase,
             prompt=self.specs[idx].prompt,
             event=event,
-            budget_left_s=self._budget_left_s(self._tick) if self.stage != Stage.DONE else 0.0,
             retries=self.retries[idx],
             active_arm=ev.active_arm,
         )
@@ -288,7 +277,6 @@ class TaskOrchestrator:
             "cfg": cfg,
             "control_hz": self.control_hz,
             "vision": self.vision,
-            "regions": bool(self.detectors.regions),
             "enter_prob": self.enter_prob,
             "wipe_target_count": self.wipe_target_count,
             "wipe_script": self.wipe_script,
@@ -297,18 +285,15 @@ class TaskOrchestrator:
             "lift_m": 0.0,
             "released_after_grasp": False,
             "release_pos": None,
-            "release_region": None,
             "dist_from_release_m": 0.0,
             "dist_from_handle_m": 0.0,
             "ticks_since_release": 0,
-            "grasp_regions": [],
             "lid_open_stable_ticks": 0,
             "lid_closed_stable_ticks": 0,
             "lid_disagree_ticks": 0,
             "lid_pushed_closed": False,
             "lid_last_estimate": self._lid_memory,
             "released_after_wipes": False,
-            "script_contacts": 0,
             "held_ticks": 0,
         }
 
@@ -401,15 +386,11 @@ class TaskOrchestrator:
         return self.specs[int(self.stage)].budget_s - (tick - self.attempt_start_tick) / self.control_hz
 
     def _ready_for_script(self, ev: EventState) -> bool:
-        """WIPE_CHAMBER hand-over: sponge held and in the chamber (region, else contact, else held long enough)."""
+        """WIPE_CHAMBER hand-over: sponge held and pressed on a surface (contact proxy)."""
         arm = ev.active_arm
         if arm is None or not ev.holding[arm]:
             return False
-        if self.detectors.regions:
-            return ev.arm_regions[arm] == "chamber"
-        if ev.contact_available:
-            return ev.in_contact
-        return int(self.context.get("held_ticks", 0)) >= self.script_enter_hold_ticks
+        return ev.in_contact
 
     def _update_phase(self, ev: EventState, pred: StagePrediction) -> None:
         if self.vision:
@@ -425,44 +406,38 @@ class TaskOrchestrator:
             self.phase = Phase.APPROACH
 
     def _update_stage_context(self, obs: CanonicalObs, ev: EventState, pred: StagePrediction) -> None:
-        """Carry arm, lift, release pose / region / distance, wipe release; lid keys in lid stages."""
+        """Carry arm, lift, release pose / distance, wipe release; lid keys in lid stages."""
         ctx = self.context
         ctx["vision"] = self.vision
         pos = np.asarray(obs.eef_base_pos, dtype=np.float64)
         for i in (0, 1):
             if ev.grasp[i]:
                 ctx["carry_arm"] = i
-                ctx["carry_start_z"] = float(pos[i, 2]) if obs.eef_base_valid else None
+                ctx["carry_start_z"] = float(pos[i, 2])
                 ctx["released_after_grasp"] = False
                 ctx["release_pos"] = None
                 ctx["ticks_since_release"] = 0
                 ctx["lid_open_stable_ticks"] = 0
                 ctx["lid_closed_stable_ticks"] = 0
-                ctx["grasp_regions"].append(ev.arm_regions[i])
         arm = ctx.get("carry_arm")
         if arm is not None:
             if ev.holding[arm]:
                 ctx["held_ticks"] = int(ctx.get("held_ticks", 0)) + 1
-                if ctx.get("carry_start_z") is None and obs.eef_base_valid:
+                if ctx.get("carry_start_z") is None:
                     ctx["carry_start_z"] = float(pos[arm, 2])
-                if ctx.get("carry_start_z") is not None and obs.eef_base_valid:
-                    ctx["lift_m"] = float(pos[arm, 2]) - float(ctx["carry_start_z"])
+                ctx["lift_m"] = float(pos[arm, 2]) - float(ctx["carry_start_z"])
             else:
                 ctx["held_ticks"] = 0
             if ev.release[arm]:
                 ctx["released_after_grasp"] = True
-                ctx["release_pos"] = pos[arm].copy() if obs.eef_base_valid else None
-                ctx["release_region"] = ev.arm_regions[arm]
+                ctx["release_pos"] = pos[arm].copy()
                 ctx["ticks_since_release"] = 0
                 if self.stage == Stage.WIPE_CHAMBER and wipes_counted(ev, ctx):
                     ctx["released_after_wipes"] = True
             elif ctx.get("released_after_grasp"):
                 ctx["ticks_since_release"] = int(ctx["ticks_since_release"]) + 1
-            if ctx.get("release_pos") is not None and obs.eef_base_valid:
+            if ctx.get("release_pos") is not None:
                 ctx["dist_from_release_m"] = float(np.linalg.norm(pos[arm] - ctx["release_pos"]))
-            elif ctx.get("released_after_grasp") and not obs.eef_base_valid:
-                # no pose: count the retract as done after the stability window
-                ctx["dist_from_release_m"] = float("inf") if ctx["ticks_since_release"] > self.control_hz else 0.0
         if self.stage in LID_STAGES:
             self._update_lid_context(obs, ev, pred)
 

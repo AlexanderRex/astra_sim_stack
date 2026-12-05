@@ -6,7 +6,7 @@ import importlib.util
 
 import numpy as np
 import pytest
-from fakes import GRIPPERS, LEFT_ARM, RIGHT_ARM, make_raw_obs, write_test_urdf
+from fakes import GRIPPERS, LEFT_ARM, RIGHT_ARM, make_raw_obs
 from robofinals.distributed.chamber_schema import JOINT_DEFAULT_POS
 
 from astra.adapter.observation_adapter import ObservationAdapter
@@ -64,18 +64,6 @@ def test_invalid_observations_and_hold(schema, rng):
     assert a.needs_hold
 
 
-def test_pose_falls_back_to_the_command_without_fk(schema, rng):
-    a = adapter(schema)
-    first = a.process(make_raw_obs(rng))
-    assert not first.eef_base_valid and not first.eef_base_from_fk
-    act = np.zeros(19)
-    act[0:7] = [0.4, 0.2, 1.1, 0, 0, 0, 1]
-    act[7:14] = [0.4, -0.2, 1.1, 0, 0, 0, 1]
-    second = a.process(make_raw_obs(rng, actions=act))
-    assert second.eef_base_valid
-    np.testing.assert_allclose(second.eef_base_pos[0], [0.4, 0.2, 1.1])
-
-
 def test_views(schema, rng):
     a = adapter(schema)
     obs = None
@@ -104,13 +92,13 @@ def test_history_pads_after_reset(schema, rng):
 
 
 # ---------------------------------------------------------------- detectors
-def det_obs(tick, grip, pos=((0.5, 0.2, 1.0), (0.5, -0.2, 1.0)), from_fk=True, rot=None):
+def det_obs(tick, grip, pos=((0.5, 0.2, 1.0), (0.5, -0.2, 1.0)), rot=None):
     return CanonicalObs(
         tick=tick, t=tick / 50, images={}, state=np.zeros(34, np.float32), joint_pos=np.zeros(77, np.float32),
         joint_vel=np.zeros(77, np.float32), gripper_raw=np.asarray(grip, np.float32),
         eef_base_pos=np.asarray(pos, float),
         eef_base_rotmat=np.tile(np.eye(3), (2, 1, 1)) if rot is None else rot,
-        last_action=np.zeros(19, np.float32), eef_base_from_fk=from_fk,
+        last_action=np.zeros(19, np.float32),
     )
 
 
@@ -166,12 +154,7 @@ def test_wipe_contacts_are_counted_with_breaks():
     seq += [press] * 5  # too short
     ev = run(det, seq)
     assert ev[-1].wipe_count == 3
-    assert any(e.in_contact for e in ev) and ev[-1].contact_available
-    # without FK there is no contact proxy
-    det.reset()
-    det.start_wipe_count()
-    ev = [det.update(det_obs(t, (0, 1.2), from_fk=False), press[1]) for t in range(40)]
-    assert ev[-1].wipe_count == 0 and not ev[-1].contact_available
+    assert any(e.in_contact for e in ev)
 
 
 def test_kinematic_lid_estimate_opening_and_closing():
@@ -200,26 +183,12 @@ def test_kinematic_lid_estimate_opening_and_closing():
     assert ev.lid_angle_kin == pytest.approx(0.0) and ev.lid_angle_kin_min == pytest.approx(0.0)
 
 
-def test_regions_and_hinge_files(tmp_path):
-    (tmp_path / "regions.yaml").write_text(
-        "regions:\n  chamber: {center: [0.5, -0.2, 1.0], radius: 0.1}\n  table: {center: [0.0, 0.0, 0.0], radius: 0.1}\n"
-    )
-    (tmp_path / "hinge.yaml").write_text("hinge: {point: [0, 0, 0], direction: [0, 0, 2]}\n")
-    det = EventDetectors({"regions_calibration": str(tmp_path / "regions.yaml"),
-                          "hinge_calibration": str(tmp_path / "hinge.yaml")}, 50.0)
-    det.reset()
-    ev = det.update(det_obs(0, (0, 0)), cmd())
-    assert ev.arm_regions == ("none", "chamber")
-    np.testing.assert_allclose(det.hinge_axis_dir, [0, 0, 1])
-    (tmp_path / "bad.yaml").write_text("regions:\n  kitchen: {center: [0, 0, 0], radius: 1}\n")
-    with pytest.raises(ValueError, match="unknown region"):
-        det.load_regions(str(tmp_path / "bad.yaml"))
+def test_adapter_base_pose_is_fk(schema, rng):
+    from astra.perception.galbot import GalbotCalibration
 
-
-def test_adapter_uses_fk_when_configured(schema, tmp_path, rng):
-    urdf = write_test_urdf(tmp_path / "r.urdf")
-    schema.kinematics = dict(schema.kinematics, urdf_path=str(urdf), joint_ids={"leg_joint1": 0})
     a = adapter(schema)
     obs = a.process(make_raw_obs(rng))
-    assert obs.eef_base_valid and obs.eef_base_from_fk
+    T = GalbotCalibration().arm_transforms(obs.joint_pos.astype(np.float64))
+    np.testing.assert_allclose(obs.eef_base_pos, T[:, :3, 3], atol=1e-6)
+    np.testing.assert_allclose(obs.eef_base_rotmat, T[:, :3, :3], atol=1e-6)
     assert obs.gripper_raw.shape == (2,) and list(GRIPPERS) == [65, 69]

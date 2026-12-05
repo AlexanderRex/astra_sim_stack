@@ -2,8 +2,8 @@
 
 Purpose
 -------
-``schema.yaml`` is the single source of truth for observation keys, joint names, state and action
-layouts, camera keys and rates. This module loads it once, validates it and exposes resolved index
+``schema.yaml`` is the single source of truth for observation keys, state and action layouts,
+camera keys and rates; the joint names come from the task repo (``chamber_schema.JOINT_NAMES``). This module loads it once, validates it and exposes resolved index
 arrays, so no other module hard-codes a joint index or camera key.
 
 Inputs
@@ -14,10 +14,10 @@ Inputs
 Outputs
 -------
 - A ``Schema`` object with:
-  - joint name → index map over the 77 ``joint_pos`` entries,
-  - index arrays for each state group taken directly from joints (arm q, gripper),
+  - joint name → index map over the 77 ``joint_pos`` entries (``chamber_schema.JOINT_NAMES``),
+  - index arrays for each state group taken directly from joints (arm q, gripper), by joint name,
   - camera name → env observation key and native (H, W),
-  - kinematics settings, quaternion order of the sim action, rates.
+  - quaternion order of the sim action, rates.
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from robofinals.distributed.chamber_schema import JOINT_NAMES
 
 from astra.types import (
     CAMERA_NAMES,
@@ -76,13 +77,12 @@ class Schema:
             observation (FrameTransformer ``target_quat_w``; xyzw in the pinned Isaac Lab).
         sim_action_format: "auto", "velocity19" or "wheels20", form of the action sent to the env
             (see ``ActionCodec``).
-        joint_names: the 77 joint names in ``joint_pos`` order.
+        joint_names: the 77 joint names in ``joint_pos`` order (``chamber_schema.JOINT_NAMES``).
         joint_index: joint name → index into ``joint_pos``.
         state_joint_groups: state group name → index array into ``joint_pos`` (arm q, gripper).
         state_slices: state group name → slice of the 34-D state, in concatenation order.
         eef_world_groups: state group name → arm (0 left, 1 right) for the world-frame EEF groups.
         cameras: Astra camera name → CameraSpec.
-        kinematics: raw kinematics settings (URDF path, links, tool offset).
         raw: the parsed YAML, for anything not resolved above.
     """
 
@@ -98,7 +98,6 @@ class Schema:
     state_slices: dict[str, slice] = field(default_factory=dict)
     eef_world_groups: dict[str, int] = field(default_factory=dict)
     cameras: dict[str, CameraSpec] = field(default_factory=dict)
-    kinematics: dict[str, Any] = field(default_factory=dict)
     raw: dict[str, Any] = field(default_factory=dict)
 
 
@@ -107,9 +106,8 @@ def load_schema(path: str | Path) -> Schema:
 
     Functionality:
         1. Parse YAML (PyYAML, imported lazily).
-        2. Build ``joint_index`` from ``joint_names`` (may be empty until FK is set up); fail if
-           names are duplicated.
-        3. Turn every ``state`` group with ``joint_ids:`` into an index array; record groups with
+        2. Build ``joint_index`` from the task repo's ``JOINT_NAMES``.
+        3. Turn every ``state`` group with ``joints:`` (names) into an index array; record groups with
            ``eef:`` in ``eef_world_groups``. Check the concatenated dims add up to ``types.STATE_DIM`` (34)
            in the documented order. The model action layout lives only in ``astra.types``.
         4. Build ``cameras`` from the ``cameras`` section.
@@ -153,12 +151,8 @@ def schema_from_dict(raw: dict[str, Any], source: str = "schema") -> Schema:
         raise ValueError(f"{source}: sim_action_format must be one of {_SIM_FORMATS}, got {sim_action_format!r}")
 
     # ---------------------------------------------------------------- joints
-    joint_names = [str(n) for n in (raw.get("joint_names") or [])]
-    joint_index: dict[str, int] = {}
-    for i, name in enumerate(joint_names):
-        if name in joint_index:
-            raise ValueError(f"{source}: duplicate joint name {name!r} (indices {joint_index[name]} and {i})")
-        joint_index[name] = i
+    joint_names = list(JOINT_NAMES)
+    joint_index = {name: i for i, name in enumerate(joint_names)}
 
     # ---------------------------------------------------------------- state groups
     state_cfg = raw.get("state") or {}
@@ -185,20 +179,15 @@ def schema_from_dict(raw: dict[str, Any], source: str = "schema") -> Schema:
             )
         state_slices[name] = sl
         offset += dim
-        if "joint_ids" in group or "joints" in group:
-            if "joint_ids" in group:
-                ids = [int(i) for i in group["joint_ids"]]
-            else:
-                missing = [j for j in group["joints"] if j not in joint_index]
-                if missing:
-                    raise ValueError(f"{source}: state group {name!r} names unknown joints {missing}")
-                ids = [joint_index[j] for j in group["joints"]]
+        if "joints" in group:
+            missing = [j for j in group["joints"] if j not in joint_index]
+            if missing:
+                raise ValueError(f"{source}: state group {name!r} names unknown joints {missing}")
+            ids = [joint_index[j] for j in group["joints"]]
             if len(ids) != dim:
                 raise ValueError(f"{source}: state group {name!r} has {len(ids)} joints, dim {dim}")
-            if len(set(ids)) != len(ids) or min(ids) < 0:
-                raise ValueError(f"{source}: state group {name!r} has duplicate or negative joint ids {ids}")
-            if joint_names and max(ids) >= len(joint_names):
-                raise ValueError(f"{source}: state group {name!r} joint id {max(ids)} >= {len(joint_names)} joints")
+            if len(set(ids)) != len(ids):
+                raise ValueError(f"{source}: state group {name!r} names a joint twice")
             state_joint_groups[name] = np.asarray(ids, dtype=np.int64)
         elif "eef" in group:
             arm = int(group["eef"])
@@ -208,7 +197,7 @@ def schema_from_dict(raw: dict[str, Any], source: str = "schema") -> Schema:
                 raise ValueError(f"{source}: state group {name!r}: an eef group is xyz + rot6d, dim 9")
             eef_world_groups[name] = arm
         else:
-            raise ValueError(f"{source}: state group {name!r} needs 'joint_ids', 'joints' or 'eef'")
+            raise ValueError(f"{source}: state group {name!r} needs 'joints' or 'eef'")
     if offset != STATE_DIM:
         raise ValueError(f"{source}: state dims add up to {offset}, expected {STATE_DIM}")
 
@@ -225,8 +214,6 @@ def schema_from_dict(raw: dict[str, Any], source: str = "schema") -> Schema:
     if set(cameras) != set(CAMERA_NAMES):
         raise ValueError(f"{source}: cameras must be {list(CAMERA_NAMES)}, got {list(cameras)}")
 
-    kinematics = dict(raw.get("kinematics") or {})
-
     return Schema(
         version=int(raw["version"]),
         control_hz=control_hz,
@@ -240,7 +227,6 @@ def schema_from_dict(raw: dict[str, Any], source: str = "schema") -> Schema:
         state_slices=state_slices,
         eef_world_groups=eef_world_groups,
         cameras=cameras,
-        kinematics=kinematics,
         raw=raw,
     )
 

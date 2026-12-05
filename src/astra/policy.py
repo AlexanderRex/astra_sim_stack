@@ -17,14 +17,14 @@ Per-tick loop inside ``eval`` (to implement)
                                 adapter.classifier_input())
     source, flush = router.select_source(orch)                       # layer 4
     if flush: executor.flush()
-    if router.script_finished: orchestrator.notify_script_done(contacts)
+    if router.script_finished: orchestrator.notify_script_done()
     if adapter.needs_hold:  model_a = safety.hold_action(obs)
     else:
         if executor.need_chunk(obs.tick):
             executor.push(router.get_chunk(obs, orch, adapter), obs.tick)
         model_a = executor.step(obs.tick)                            # layer 5
     model_a, grip, clamped = safety.apply(model_a, obs)
-    sim_a  = SimAction(codec.decode(model_a, grip), obs.tick, source, clamped)
+    sim_a  = SimAction(codec.decode(model_a, grip), obs.tick, source)
     raw_obs, done, extras = sim.step(sim_a)                          # layer 6 (env side)
     last_action = sim_a
     stop when done, orch.stage == DONE, or sim time ≥ EPISODE_LIMIT_S
@@ -41,7 +41,7 @@ Config paths
 (``astra/config/``). ``usr_args["astra_runtime_overrides"]`` (optional) is merged into runtime.yaml:
 nested sections merge key by key, any other value (lists included) replaces the file's. A run config
 can so switch a few settings (e.g. ``groot.server``) without its own copy of runtime.yaml. Relative
-checkpoint and calibration paths are resolved against the directory of runtime.yaml, after the merge.
+checkpoint and waypoint paths are resolved against the directory of runtime.yaml, after the merge.
 
 Outputs
 -------
@@ -117,9 +117,6 @@ def load_runtime_config(path: str | Path, overrides: dict[str, Any] | None = Non
     for key in ("act", "groot", "stage_classifier"):
         cfg.setdefault("checkpoints", {})
         cfg["checkpoints"][key] = resolve(cfg["checkpoints"].get(key))
-    det = cfg.setdefault("detectors", {})
-    for key in ("hinge_calibration", "regions_calibration"):
-        det[key] = resolve(det.get(key))
     sw = cfg.setdefault("scripted_wipe", {})
     sw["waypoints"] = resolve(sw.get("waypoints"))
     return cfg
@@ -152,7 +149,6 @@ class AstraPolicy(BasePolicy):
         self.executor: ChunkExecutor | None = None
         self.safety: SafetyFilter | None = None
         self.codec: ActionCodec | None = None
-        self.sim: SimActionInterface | None = None
         self.last_action: SimAction | None = None
         self.episode_limit_s: float = EPISODE_LIMIT_S
         self.episode_log: list[dict[str, Any]] = []
@@ -272,7 +268,7 @@ class AstraPolicy(BasePolicy):
         executor, safety, codec = self.executor, self.safety, self.codec
 
         check_runtime_rates(schema, usr_args)
-        self.sim = sim = SimActionInterface(task_env, usr_args)
+        sim = SimActionInterface(task_env, usr_args, policy=self)
         sim.reset()
         sim.check_contract(codec.select_format(sim.accepted_action_dims))
         if self.last_action is not None or adapter.tick != 0:
@@ -285,11 +281,6 @@ class AstraPolicy(BasePolicy):
         raw_obs = observation
         obs = adapter.process(raw_obs)
         safety.reset(obs)
-        if not obs.eef_base_valid and not any(s in router.backends for s in (PolicySource.ACT, PolicySource.GROOT)):
-            raise RuntimeError(
-                "nothing can produce a safe arm command: no forward kinematics (kinematics.urdf_path) to hold "
-                "the pose and no ACT / GR00T checkpoint"
-            )
 
         wall0 = time.perf_counter()
         frames_written = 0
@@ -314,7 +305,7 @@ class AstraPolicy(BasePolicy):
             if flush:
                 executor.flush()
             if router.script_finished and router.script is not None:
-                orch_.notify_script_done(router.script.contacts_done)
+                orch_.notify_script_done()
 
             if adapter.needs_hold:
                 executor.flush()
@@ -328,7 +319,7 @@ class AstraPolicy(BasePolicy):
                 source = executor.current.source if executor.current is not None else source
             model_a, grip, clamped = safety.apply(model_a, obs)
             clamps += int(clamped)
-            sim_a = SimAction(codec.decode(model_a, grip), obs.tick, source, clamped)
+            sim_a = SimAction(codec.decode(model_a, grip), obs.tick, source)
 
             raw_obs, done, _extras = sim.step(sim_a)
             self.last_action = sim_a
