@@ -392,4 +392,3 @@ def _to_hwc_uint8(img: np.ndarray) -> np.ndarray:
             f = f * 255.0
         img = np.clip(np.rint(f), 0, 255).astype(np.uint8)
     return np.ascontiguousarray(img)
-
