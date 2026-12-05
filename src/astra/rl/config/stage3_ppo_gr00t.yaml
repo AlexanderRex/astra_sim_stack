@@ -104,11 +104,13 @@ env:
     astra:                       # astra.rl.stage_env.StageEnvConfig
       stage: 3
       starts_path: /workspace/data/rl/stage3_starts.npz
-      fractions: [0.0, 0.3333333]  # not 2/3: holding still credits the stage from most of those
+      fractions: [0.0]           # the real stage start only (1/3 starts are easier than the eval)
+      max_start_robot_tilt_deg: 20.0  # skip the 19 of 300 starts with the base tipped over
       hold_steps: 10
       success_reward: 1.0
       shaping_scale: 1.0
-      drop_penalty: 0.5
+      drop_penalty: 1.0
+      reward_version: 3          # release pays only below the rim (astra.rl.stage_env)
   eval:
     <<: *env_train
     is_eval: True
@@ -120,7 +122,8 @@ env:
       hold_steps: 10
       success_reward: 1.0
       shaping_scale: 1.0
-      drop_penalty: 0.5
+      drop_penalty: 1.0
+      reward_version: 3
     video_cfg:
       save_video: True
       info_on_video: True
@@ -181,7 +184,7 @@ actor:
     num_steps: 4
   optim:
     master_weights_fp32: True    # astra.rl.optim.MasterAdamW: bf16 AdamW rounds most updates away
-    lr: 5.0e-6
+    lr: 2.0e-6                   # 5e-6 swung between saves (stage 3 at 3/48 to 12/48)
     value_lr: 1.0e-4
     adam_beta1: 0.9
     adam_beta2: 0.95
@@ -189,6 +192,16 @@ actor:
     weight_decay: 0.01
     clip_grad: 1.0
     critic_warmup_steps: 0
+    adaptive_lr:                 # astra.rl.actor: KL-adaptive actor lr (off: constant lr)
+      enabled: false
+      target_kl: 0.01
+      high: 2.0                  # divide by factor when the KL average exceeds target_kl * high
+      low: 0.5                   # multiply by factor when it falls below target_kl * low
+      factor: 1.2
+      window: 10                 # updates in the KL average (approx_kl is noisy at 16 episodes)
+      warmup_updates: 3
+      min_lr: 5.0e-7
+      max_lr: 6.0e-6
   fsdp_config:
     strategy: "fsdp"
     sharding_strategy: "no_shard"

@@ -123,7 +123,18 @@ def _make_astra_stage_env_class():
         def __init__(self, cfg, num_envs, seed_offset, total_num_processes, worker_info):
             self.stage_cfg = _stage_cfg(cfg)
             self._astra = None
+            self._last_raw_info = None
             super().__init__(cfg, num_envs, seed_offset, total_num_processes, worker_info)
+            # RLinf drops the sim env's info dict; keep it so _record_metrics can show in_box / part_z
+            # on the eval video (video_cfg.extra_info_on_video).
+            sim_step = self.env.step
+
+            def tapped_step(action):
+                result = sim_step(action)
+                self._last_raw_info = result[4]
+                return result
+
+            self.env.step = tapped_step
 
         # -- sim side, in RLinf's Isaac subprocess
         def _make_env_function(self):
@@ -217,7 +228,11 @@ def _make_astra_stage_env_class():
         def _record_metrics(self, step_reward, terminations, infos):
             self.returns += step_reward
             self.success_once = self.success_once | terminations.bool()
+            raw = self._last_raw_info or {}
             infos["episode"] = {
+                # numeric copies for the video overlay (RLinf's overlay skips bool values)
+                **{k: raw[k].float() for k in ("in_box", "part_z") if k in raw},
+                "success": self.success_once.float(),
                 "success_once": self.success_once.clone(),
                 "return": self.returns.clone(),
                 "episode_len": self.elapsed_steps.clone(),
