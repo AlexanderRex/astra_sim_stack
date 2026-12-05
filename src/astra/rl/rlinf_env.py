@@ -230,8 +230,10 @@ def _make_astra_stage_env_class():
             self.success_once = self.success_once | terminations.bool()
             raw = self._last_raw_info or {}
             infos["episode"] = {
-                # numeric copies for the video overlay (RLinf's overlay skips bool values)
-                **{k: raw[k].float() for k in ("in_box", "part_z") if k in raw},
+                # numeric copies for the video overlay (RLinf's overlay skips bool values); the release
+                # metrics (astra.rl.stage_env) are latched per episode, and RLinf reads them at its end
+                **{k: raw[k].float() for k in ("in_box", "part_z", "release_err_cm", "release_centred",
+                                               "p_success_hat") if k in raw},
                 "success": self.success_once.float(),
                 "success_once": self.success_once.clone(),
                 "return": self.returns.clone(),

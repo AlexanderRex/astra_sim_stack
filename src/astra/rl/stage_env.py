@@ -42,9 +42,26 @@ step: the service's action checks and normalisation, one env step, then the trai
     part is over the box's outer band (beyond lip_inner) at rim height (0 to lip_height above it,
     resting on the rim; carrying it higher is not penalised); plus a per-step
     -late_hold_cost in the last late_hold_s while the carrying gripper has not opened over the box;
+  - reward_version 5 (from the r4/r5 traces: success is 93% for releases within 4 cm of the box
+    centre, 86% at 4-6 cm, under 50% beyond 6 cm and about 5% beyond 12 cm, and r5 learned to avoid
+    v4's potential terms instead of centring): no per-step shaping, only the success reward, the drop
+    penalty and one release term, paid once at the counted release (below): over the box
+    +release_score * sigmoid((release_score_mid - d_xy) / release_score_width), outside it
+    -release_score_outside;
   - -drop_penalty once if the part is lost: below drop_z (env-local, m, off the table), further than
     max_part_dist from the shaping target (a physics blow-up flings it away), or not finite. Shaping
     stops once the part is lost, and its distance is capped at max_part_dist.
+Release tracking (stage 3, every reward version): the release point is where the part was when the
+carrying arm's gripper was last commanded open (its command flipped from the start value). The
+release counts once per episode, when the part has moved release_sep_margin further from the nearest
+gripper body than at the start (it left the gripper, so opening and closing again on the part counts
+nothing), or when the task credits the stage first. Each step's info carries, per env:
+  release_err_cm   horizontal distance from the box centre at the counted release, capped at 25 cm;
+                   25 when released outside the box footprint or not released (yet)
+  release_centred  1 when released over the box within 6 cm of its centre, else 0
+  p_success_hat    the success rate the r4/r5 traces give for that release distance (linear between
+                   bin edges); actual success below it means the failures happen after the release
+RLinf reads these at the episode's last step and averages them like success.
 ``terminated`` is the latched stage-done flag; the episode keeps running (RLinf ignores
 terminations and resets every env at the start of each rollout).
 
@@ -60,6 +77,14 @@ from typing import Any
 import numpy as np
 
 PART = "Chamber002"  # the original part
+
+# Release metrics (module docstring). Success by horizontal release distance in the r4/r5 traces
+# (192 episodes: 0-4 cm 93%, 4-6 cm 86%, 6-8 48%, 8-10 33%, 10-12 29%, 12-14 4%, beyond 5%), as knots
+# at the bin edges for linear interpolation.
+RELEASE_ERR_CAP_M = 0.25
+RELEASE_CENTRED_M = 0.06
+P_SUCCESS_KNOTS_CM = (0.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 25.0)
+P_SUCCESS_VALUES = (0.93, 0.93, 0.86, 0.48, 0.33, 0.29, 0.04, 0.05)
 
 
 @dataclass
@@ -111,6 +136,14 @@ class StageEnvConfig:
     late_hold_cost: float = 0.005        # per step, carrying gripper still closed over the box late in the episode
     late_hold_s: float = 2.0             # "late": the last this many seconds of the episode
     episode_steps: int = 400             # episode length the late window counts back from
+    # Version 5 (see the module docstring).
+    release_score: float = 0.5           # score for a release at the box centre (sigmoid's top)
+    release_score_mid: float = 0.075     # m from the box centre where the score is half of release_score
+    release_score_width: float = 0.015   # m, the sigmoid's width
+    release_score_outside: float = 0.2   # paid (negative) instead when released outside the box footprint
+    # Release tracking, every version: how much further (m) from the nearest gripper body than at the
+    # start the part must be to count as released (Stage3Trace's release_step uses the same 5 cm).
+    release_sep_margin: float = 0.05
     # Skip starts whose robot base is tilted more than this from upright (degrees; 0 keeps all).
     max_start_robot_tilt_deg: float = 0.0
 
@@ -183,6 +216,7 @@ class StageTaskEnv:
         self.cmd0 = np.zeros(n)
         self.released = np.zeros(n, dtype=bool)
         self.t_ep = 0  # steps since the last reset (v4 late-hold window)
+        self._grip_ids: list[int] | None = None  # robot bodies named *gripper* (release tracking)
         self.trace = Stage3Trace(self, cfg.diag_path) if cfg.diag_path and cfg.stage == 3 else None
 
     # ------------------------------------------------------------------ gym API
@@ -207,6 +241,8 @@ class StageTaskEnv:
         self.dropped[:] = False
         self.t_ep = 0
         self._find_carrying_arm(obs)
+        if self.cfg.stage == 3:
+            self._reset_release_tracking()
         self.prev_phi = self._potential()
         if self.trace is not None:
             self.trace.start(obs)
@@ -238,10 +274,13 @@ class StageTaskEnv:
             fell = lost & ~self.dropped & open_
             reward -= self.cfg.drop_penalty * fell.float()
             self.dropped |= fell
-            if self.cfg.reward_version >= 2:
+            if 2 <= self.cfg.reward_version <= 4:
                 reward += self._release_reward(a.detach().cpu().numpy(), part, open_ & ~self.dropped)
-            if self.cfg.reward_version >= 4:
+            if self.cfg.reward_version == 4:
                 reward -= self._late_hold_cost(part, open_ & ~self.dropped)
+            counted = self._track_release(a.detach().cpu().numpy(), part, (~self.dropped).numpy(), newly.numpy())
+            if self.cfg.reward_version >= 5:
+                reward += self._release_score(counted)
         self.done |= stage_flags
         if self.trace is not None:
             self.trace.step(a.detach().cpu().numpy(), obs)
@@ -252,6 +291,7 @@ class StageTaskEnv:
             in_box = self.task._part_inside_box(u, self.task._asset_pos_w(u, PART))
             out_info["in_box"] = in_box.detach().cpu().clone()
             out_info["part_z"] = self._part_local()[:, 2].clone()
+            out_info.update(self._release_metrics())
         terminated = self.done.clone()
         truncated = torch.zeros(self.num_envs, dtype=torch.bool)
         return obs, reward, terminated, truncated, out_info
@@ -273,6 +313,8 @@ class StageTaskEnv:
             return torch.zeros(self.num_envs)
         if self.cfg.reward_version < 2:
             return -self._dist(self._part_local()).clamp(max=self.cfg.max_part_dist)
+        if self.cfg.reward_version >= 5:
+            return torch.zeros(self.num_envs)  # no per-step shaping
         c = self.cfg
         part = self._part_local()
         cx, cy, _half, rim = self.task._box_geometry()
@@ -339,6 +381,71 @@ class StageTaskEnv:
         over = (part[:, :2] - torch.tensor([cx, cy])).abs().max(dim=1).values <= half
         holding = torch.as_tensor(~self.released)
         return c.late_hold_cost * (over & holding & active).float()
+
+    def _grip_dist(self, part):
+        """Per env, metres from the part centre to the nearest robot body named *gripper*."""
+        torch = self._torch
+        u = self.unwrapped
+        robot = u.scene["robot"]
+        if self._grip_ids is None:
+            import re
+
+            self._grip_ids = [i for i, name in enumerate(robot.body_names) if re.search(r"gripper", name)]
+            if not self._grip_ids and self.cfg.reward_version >= 5:
+                raise RuntimeError("no robot body named *gripper*: reward v5 cannot tell when the part is released")
+        if not self._grip_ids:
+            return torch.full((part.shape[0],), float("nan"))
+        bodies = robot.data.body_pos_w[:, self._grip_ids, :].detach().cpu()
+        bodies = bodies - u.scene.env_origins.detach().cpu().to(bodies.dtype)[:, None, :]
+        return torch.linalg.vector_norm(bodies - part[:, None, :], dim=2).min(dim=1).values
+
+    def _reset_release_tracking(self) -> None:
+        n = self.num_envs
+        self.rel_open = np.zeros(n, dtype=bool)        # carrying gripper commanded open on the last step
+        self.rel_point = np.full((n, 3), np.nan)       # part position when it was last commanded open
+        self.rel_counted = np.zeros(n, dtype=bool)
+        self.rel_d = np.full(n, np.nan)                # horizontal distance to the box centre at the release
+        self.rel_over = np.zeros(n, dtype=bool)        # released over the box footprint
+        self.grip_d0 = self._grip_dist(self._part_local()).numpy().astype(np.float64)
+
+    def _track_release(self, action: np.ndarray, part, active: np.ndarray, credited: np.ndarray) -> np.ndarray:
+        """Count each env's release once (module docstring); returns the envs counted on this step."""
+        n = self.num_envs
+        p = part.numpy().astype(np.float64)
+        cmd = action[np.arange(n), 14 + self.arm]
+        is_open = np.abs(cmd - self.cmd0) > 0.5
+        newly_open = is_open & ~self.rel_open
+        self.rel_point[newly_open] = p[newly_open]
+        self.rel_open = is_open
+        opened = np.isfinite(self.rel_point[:, 0])
+        separated = self._grip_dist(part).numpy() > self.grip_d0 + self.cfg.release_sep_margin
+        now = ~self.rel_counted & active & ((opened & separated) | credited)
+        if now.any():
+            point = np.where(opened[:, None], self.rel_point, p)
+            cx, cy, half, _rim = self.task._box_geometry()
+            dx, dy = point[:, 0] - cx, point[:, 1] - cy
+            self.rel_d = np.where(now, np.hypot(dx, dy), self.rel_d)
+            self.rel_over = np.where(now, np.maximum(np.abs(dx), np.abs(dy)) <= half, self.rel_over)
+            self.rel_counted |= now
+        return now
+
+    def _release_score(self, counted: np.ndarray):
+        """v5, at the counted release: over the box the centring score, outside it -release_score_outside."""
+        c = self.cfg
+        d = np.nan_to_num(self.rel_d, nan=RELEASE_ERR_CAP_M)
+        z = np.clip((c.release_score_mid - d) / c.release_score_width, -50.0, 50.0)
+        r = np.where(self.rel_over, c.release_score / (1.0 + np.exp(-z)), -c.release_score_outside)
+        return self._torch.as_tensor(np.where(counted, r, 0.0), dtype=self._torch.float32)
+
+    def _release_metrics(self) -> dict[str, Any]:
+        """release_err_cm, release_centred, p_success_hat per env (module docstring)."""
+        torch = self._torch
+        ok = self.rel_counted & self.rel_over & np.isfinite(self.rel_d)
+        err_cm = 100.0 * np.where(ok, np.minimum(np.nan_to_num(self.rel_d), RELEASE_ERR_CAP_M), RELEASE_ERR_CAP_M)
+        centred = ok & (np.nan_to_num(self.rel_d, nan=1.0) < RELEASE_CENTRED_M)
+        p_hat = np.interp(err_cm, P_SUCCESS_KNOTS_CM, P_SUCCESS_VALUES)
+        return {k: torch.as_tensor(np.asarray(v, dtype=np.float32))
+                for k, v in (("release_err_cm", err_cm), ("release_centred", centred), ("p_success_hat", p_hat))}
 
     def _dist(self, part):
         """Distance (m) from the part to the shaping target; non-finite positions count as max_part_dist."""
