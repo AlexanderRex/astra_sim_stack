@@ -19,12 +19,49 @@ The value head, the encoders, the decoder and the upper DiT blocks stay trainabl
 actor.optim.master_weights_fp32 True replaces RLinf's AdamW with astra.rl.optim.MasterAdamW (fp32
 master weights and moments on the CPU): with bf16 parameters RLinf's AdamW loses most updates to
 rounding. Its state is never moved to the GPU.
+
+actor.optim.adaptive_lr (enabled: true) sets the actor's learning rate from the measured policy
+change after every update (KL-adaptive PPO): an exponential moving average of actor/approx_kl over
+about ``window`` updates; above target_kl * high the rate is divided by ``factor``, below
+target_kl * low it is multiplied by it, within [min_lr, max_lr], after ``warmup_updates`` updates.
+Only the actor group changes (the critic keeps value_lr). The rate is written into the LR
+scheduler's base_lrs (RLinf's constant schedule resets the optimizer's lr from them every step) and,
+with the average, into adaptive_lr.json beside each checkpoint, so a resume continues from it.
+actor/kl_ema and actor/lr_next are added to the update's metrics.
 """
 
 from __future__ import annotations
 
+import json
+import math
+import os
+
 import torch
 from rlinf.workers.actor.fsdp_actor_worker import EmbodiedFSDPActor
+
+
+ADAPTIVE_LR_FILE = "adaptive_lr.json"
+
+
+def adaptive_lr_step(state: dict, kl: float, lr: float, cfg) -> tuple[dict, float]:
+    """One KL-adaptive update. state: {"kl_ema": float | None, "n": int}. Returns (state, new lr).
+
+    A non-finite kl leaves both unchanged. The first ``warmup_updates`` updates only build the average.
+    """
+    if kl is None or not math.isfinite(kl):
+        return state, lr
+    alpha = 2.0 / (float(cfg.get("window", 5)) + 1.0)
+    ema = kl if state.get("kl_ema") is None else (1.0 - alpha) * state["kl_ema"] + alpha * kl
+    n = int(state.get("n", 0)) + 1
+    target = float(cfg.get("target_kl", 0.01))
+    factor = float(cfg.get("factor", 1.5))
+    if n > int(cfg.get("warmup_updates", 3)):
+        if ema > target * float(cfg.get("high", 2.0)):
+            lr = lr / factor
+        elif ema < target * float(cfg.get("low", 0.5)):
+            lr = lr * factor
+    lr = min(max(lr, float(cfg.get("min_lr", 5e-7))), float(cfg.get("max_lr", 6e-6)))
+    return {"kl_ema": ema, "n": n}, lr
 
 
 def freeze_modules(model, freeze) -> tuple[int, int]:
@@ -101,13 +138,48 @@ class AstraFSDPActor(EmbodiedFSDPActor):
 
     def load_checkpoint(self, *args, **kwargs):
         out = super().load_checkpoint(*args, **kwargs)
+        self._load_adaptive_state(args[0] if args else kwargs.get("load_path"))
         self._release_host_memory("load_checkpoint")
         return out
 
-    def save_checkpoint(self, *args, **kwargs):
-        out = super().save_checkpoint(*args, **kwargs)
-        self._release_host_memory("save_checkpoint")
+    def save_checkpoint(self, save_path: str, step: int = 0):
+        # RLinf stages the resumable (DCP) state on the host and, while that copy is still alive,
+        # stages the full weights again for model_state_dict/full_weights.pt: two host copies of the
+        # 6.3 GB model at once, which ran the host out of memory. Write full_weights.pt here instead,
+        # after the DCP copy is freed.
+        from omegaconf import open_dict
+
+        self._release_host_memory("before save_checkpoint")
+        fsdp_cfg = self._cfg.fsdp_config
+        full = bool(fsdp_cfg.get("save_full_model_weights", True))
+        with open_dict(fsdp_cfg):
+            fsdp_cfg.save_full_model_weights = False
+        try:
+            out = super().save_checkpoint(save_path, step)
+        finally:
+            with open_dict(fsdp_cfg):
+                fsdp_cfg.save_full_model_weights = full
+        self._save_adaptive_state(save_path)
+        self._release_host_memory("save_checkpoint (resumable state)")
+        if full:
+            self._save_full_weights(save_path)
+            self._release_host_memory("save_checkpoint (full weights)")
         return out
+
+    def _save_full_weights(self, save_path: str) -> None:
+        """model_state_dict/full_weights.pt, as RLinf's FSDPStrategyBase.save_checkpoint writes it."""
+        import os
+
+        from torch.distributed.checkpoint.state_dict import StateDictOptions, get_model_state_dict
+
+        opts = StateDictOptions(full_state_dict=True, cpu_offload=True)
+        state = get_model_state_dict(model=self.model, options=opts)
+        if torch.distributed.get_rank() == 0:
+            path = os.path.join(save_path, "model_state_dict")
+            os.makedirs(path, exist_ok=True)
+            torch.save(state, os.path.join(path, "full_weights.pt"))
+        del state
+        torch.distributed.barrier()
 
     def _release_host_memory(self, where: str) -> None:
         # Loading and saving stage full copies of the ~17 GiB optimizer state on the host; hand the
@@ -115,14 +187,17 @@ class AstraFSDPActor(EmbodiedFSDPActor):
         import ctypes
         import gc
 
+        def rss_gib() -> float:
+            with open("/proc/self/status") as f:
+                return next(int(l.split()[1]) for l in f if l.startswith("VmRSS:")) / 2**20
+
+        before = rss_gib()
         gc.collect()
         try:
             ctypes.CDLL("libc.so.6").malloc_trim(0)
         except OSError:
             pass
-        with open("/proc/self/status") as f:
-            rss = next(int(l.split()[1]) for l in f if l.startswith("VmRSS:"))
-        self.log_info(f"astra: after {where}, actor host RSS {rss / 2**20:.1f} GiB")
+        self.log_info(f"astra: after {where}, actor host RSS {rss_gib():.1f} GiB (was {before:.1f})")
 
     def _keep_weights(self) -> bool:
         return not bool(self.cfg.actor.get("offload_weights", True))
@@ -144,7 +219,60 @@ class AstraFSDPActor(EmbodiedFSDPActor):
         if self.cfg.actor.get("recompute_old_logprobs", False):
             self._keep_old_logprobs_fp32()
             self._recompute_old_logprobs()
-        return super().run_training()
+        out = super().run_training()
+        self._adapt_lr(out)
+        self._release_host_memory("run_training")
+        return out
+
+    # ------------------------------------------------------------------ adaptive learning rate
+    def _adaptive_cfg(self):
+        cfg = self.cfg.actor.optim.get("adaptive_lr", None)
+        return cfg if cfg is not None and cfg.get("enabled", False) else None
+
+    def _set_actor_lr(self, lr: float) -> None:
+        self.lr_scheduler.base_lrs[0] = lr
+        group = self.optimizer.param_groups[0]
+        group["lr"] = lr
+        if "initial_lr" in group:
+            group["initial_lr"] = lr
+
+    def _adapt_lr(self, metrics) -> None:
+        cfg = self._adaptive_cfg()
+        if cfg is None or not isinstance(metrics, dict):
+            return
+        kl = metrics.get("actor/approx_kl")
+        kl = float(kl) if kl is not None else None
+        state = getattr(self, "_adaptive_state", None) or {"kl_ema": None, "n": 0}
+        lr = float(self.lr_scheduler.base_lrs[0])
+        state, new_lr = adaptive_lr_step(state, kl, lr, cfg)
+        self._adaptive_state = state
+        if new_lr != lr:
+            self._set_actor_lr(new_lr)
+            self.log_info(f"astra: adaptive lr {lr:.3g} -> {new_lr:.3g} (approx_kl {kl:.4f}, ema {state['kl_ema']:.4f})")
+        if state["kl_ema"] is not None:
+            metrics["actor/kl_ema"] = state["kl_ema"]
+        metrics["actor/lr_next"] = new_lr
+
+    def _save_adaptive_state(self, save_path: str) -> None:
+        if self._adaptive_cfg() is None or torch.distributed.get_rank() != 0:
+            return
+        state = dict(getattr(self, "_adaptive_state", None) or {"kl_ema": None, "n": 0})
+        state["lr"] = float(self.lr_scheduler.base_lrs[0])
+        with open(os.path.join(save_path, ADAPTIVE_LR_FILE), "w") as f:
+            json.dump(state, f)
+
+    def _load_adaptive_state(self, load_path) -> None:
+        if self._adaptive_cfg() is None or not isinstance(load_path, str):
+            return
+        path = os.path.join(load_path, ADAPTIVE_LR_FILE)
+        if not os.path.isfile(path):
+            return
+        with open(path) as f:
+            state = json.load(f)
+        self._adaptive_state = {"kl_ema": state.get("kl_ema"), "n": int(state.get("n", 0))}
+        if state.get("lr"):
+            self._set_actor_lr(float(state["lr"]))
+        self.log_info(f"astra: adaptive lr resumed at {self.lr_scheduler.base_lrs[0]:.3g} from {path}")
 
     def _keep_old_logprobs_fp32(self) -> None:
         """Return the old log-probs to the PPO loss in fp32, not cast to bf16 by FSDP.
