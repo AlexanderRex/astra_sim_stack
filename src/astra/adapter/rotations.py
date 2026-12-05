@@ -4,7 +4,8 @@ Purpose
 -------
 The models predict rotations as rot6d, the sim's DiffIK command takes a quaternion, and FK produces
 rotation matrices. Mixing conventions silently (row vs column rot6d, xyzw vs wxyz, q vs -q) is a
-common source of large orientation errors, so all conversions live here.
+common source of large orientation errors, so all conversions go through here. Quaternions,
+rotation vectors and angles are scipy's (``scipy.spatial.transform.Rotation``); rot6d is GR00T's.
 
 Conventions
 -----------
@@ -21,6 +22,7 @@ Inputs / outputs: numpy arrays; leading batch dimensions are allowed on every fu
 from __future__ import annotations
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 _EPS = 1e-12
 
@@ -28,6 +30,13 @@ _EPS = 1e-12
 def _check_order(order: str) -> None:
     if order not in ("xyzw", "wxyz"):
         raise ValueError(f"quaternion order must be 'xyzw' or 'wxyz', got {order!r}")
+
+
+def _rotations(values: np.ndarray, trailing: tuple[int, ...], make) -> tuple[Rotation, tuple[int, ...]]:
+    """Flatten leading batch dimensions for scipy; returns (Rotation, batch shape)."""
+    arr = np.asarray(values, dtype=np.float64)
+    batch = arr.shape[: arr.ndim - len(trailing)]
+    return make(arr.reshape(-1, *trailing)), batch
 
 
 def matrix_to_rot6d(rotmat: np.ndarray) -> np.ndarray:
@@ -67,83 +76,25 @@ def rot6d_to_matrix(rot6d: np.ndarray) -> np.ndarray:
 
 
 def matrix_to_quat(rotmat: np.ndarray, order: str = "xyzw") -> np.ndarray:
-    """Rotation matrix → unit quaternion in the requested component order.
+    """Rotation matrix (..., 3, 3) → unit quaternion (..., 4) in the requested component order.
 
-    Args:
-        rotmat: (..., 3, 3).
-        order: "xyzw" or "wxyz".
-
-    Returns:
-        (..., 4) unit quaternions (sign not canonicalised; see ``make_hemisphere_consistent``).
+    The sign is not canonicalised; see ``make_hemisphere_consistent``.
     """
     _check_order(order)
-    m = np.asarray(rotmat, dtype=np.float64)
-    batch = m.shape[:-2]
-    m = m.reshape(-1, 3, 3)
-    m00, m11, m22 = m[:, 0, 0], m[:, 1, 1], m[:, 2, 2]
-    tr = m00 + m11 + m22
-    wxyz = np.empty((m.shape[0], 4), dtype=np.float64)
-    # Shepperd's method: pick the largest of w, x, y, z as the pivot for numerical stability.
-    c0 = tr > 0
-    c1 = ~c0 & (m00 > m11) & (m00 > m22)
-    c2 = ~c0 & ~c1 & (m11 > m22)
-    c3 = ~c0 & ~c1 & ~c2
-    if c0.any():
-        s = np.sqrt(tr[c0] + 1.0) * 2.0
-        r = m[c0]
-        wxyz[c0] = np.stack(
-            [0.25 * s, (r[:, 2, 1] - r[:, 1, 2]) / s, (r[:, 0, 2] - r[:, 2, 0]) / s, (r[:, 1, 0] - r[:, 0, 1]) / s], -1
-        )
-    if c1.any():
-        r = m[c1]
-        s = np.sqrt(np.maximum(1.0 + r[:, 0, 0] - r[:, 1, 1] - r[:, 2, 2], _EPS)) * 2.0
-        wxyz[c1] = np.stack(
-            [(r[:, 2, 1] - r[:, 1, 2]) / s, 0.25 * s, (r[:, 0, 1] + r[:, 1, 0]) / s, (r[:, 0, 2] + r[:, 2, 0]) / s], -1
-        )
-    if c2.any():
-        r = m[c2]
-        s = np.sqrt(np.maximum(1.0 + r[:, 1, 1] - r[:, 0, 0] - r[:, 2, 2], _EPS)) * 2.0
-        wxyz[c2] = np.stack(
-            [(r[:, 0, 2] - r[:, 2, 0]) / s, (r[:, 0, 1] + r[:, 1, 0]) / s, 0.25 * s, (r[:, 1, 2] + r[:, 2, 1]) / s], -1
-        )
-    if c3.any():
-        r = m[c3]
-        s = np.sqrt(np.maximum(1.0 + r[:, 2, 2] - r[:, 0, 0] - r[:, 1, 1], _EPS)) * 2.0
-        wxyz[c3] = np.stack(
-            [(r[:, 1, 0] - r[:, 0, 1]) / s, (r[:, 0, 2] + r[:, 2, 0]) / s, (r[:, 1, 2] + r[:, 2, 1]) / s, 0.25 * s], -1
-        )
-    wxyz /= np.maximum(np.linalg.norm(wxyz, axis=-1, keepdims=True), _EPS)
-    out = wxyz[:, [1, 2, 3, 0]] if order == "xyzw" else wxyz
-    return out.reshape(*batch, 4)
+    rot, batch = _rotations(rotmat, (3, 3), Rotation.from_matrix)
+    return rot.as_quat(scalar_first=order == "wxyz").reshape(*batch, 4)
 
 
 def quat_to_matrix(quat: np.ndarray, order: str = "xyzw") -> np.ndarray:
-    """Unit quaternion → rotation matrix.
-
-    Args:
-        quat: (..., 4) in the given order; normalised internally.
-        order: "xyzw" or "wxyz".
-
-    Returns:
-        (..., 3, 3).
-    """
+    """Quaternion (..., 4) in the given order → rotation matrix (..., 3, 3); normalised, ~0 → identity."""
     _check_order(order)
     q = np.asarray(quat, dtype=np.float64)
-    if order == "xyzw":
-        x, y, z, w = q[..., 0], q[..., 1], q[..., 2], q[..., 3]
-    else:
-        w, x, y, z = q[..., 0], q[..., 1], q[..., 2], q[..., 3]
-    n = np.sqrt(w * w + x * x + y * y + z * z)
-    n = np.where(n < _EPS, 1.0, n)
-    w, x, y, z = w / n, x / n, y / n, z / n
-    return np.stack(
-        [
-            np.stack([1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)], -1),
-            np.stack([2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)], -1),
-            np.stack([2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)], -1),
-        ],
-        -2,
-    )
+    zero = np.linalg.norm(q, axis=-1) < _EPS
+    if zero.any():
+        q = q.copy()
+        q[zero] = [0.0, 0.0, 0.0, 1.0] if order == "xyzw" else [1.0, 0.0, 0.0, 0.0]
+    rot, batch = _rotations(q, (4,), lambda v: Rotation.from_quat(v, scalar_first=order == "wxyz"))
+    return rot.as_matrix().reshape(*batch, 3, 3)
 
 
 def make_hemisphere_consistent(quat: np.ndarray, reference: np.ndarray | None, order: str = "xyzw") -> np.ndarray:
@@ -174,61 +125,36 @@ def make_hemisphere_consistent(quat: np.ndarray, reference: np.ndarray | None, o
 
 
 def rotation_angle_between(rot_a: np.ndarray, rot_b: np.ndarray) -> np.ndarray:
-    """Geodesic angle between two rotation matrices, in radians.
-
-    Used by the safety filter (per-tick rotation step limit) and by tests.
-
-    Args:
-        rot_a: (..., 3, 3).
-        rot_b: (..., 3, 3).
-
-    Returns:
-        (...,) angles in [0, π].
-    """
+    """Geodesic angle in [0, π] between rotation matrices (..., 3, 3); safety filter step limit and tests."""
     rel = np.swapaxes(np.asarray(rot_a, dtype=np.float64), -1, -2) @ np.asarray(rot_b, dtype=np.float64)
-    cos = (np.trace(rel, axis1=-2, axis2=-1) - 1.0) / 2.0
-    return np.arccos(np.clip(cos, -1.0, 1.0))
+    rot, batch = _rotations(rel, (3, 3), Rotation.from_matrix)
+    return rot.magnitude().reshape(batch)
 
 
 def matrix_to_rotvec(rotmat: np.ndarray) -> np.ndarray:
-    """Rotation matrix → rotation vector (axis × angle, angle in [0, π]); via the quaternion for stability."""
-    q = matrix_to_quat(rotmat, "wxyz")
-    q = make_hemisphere_consistent(q, None, "wxyz")  # w >= 0 → angle in [0, π]
-    w = np.clip(q[..., 0], -1.0, 1.0)
-    xyz = q[..., 1:]
-    sin_half = np.linalg.norm(xyz, axis=-1)
-    angle = 2.0 * np.arctan2(sin_half, w)
-    scale = np.where(sin_half < 1e-9, 2.0, angle / np.maximum(sin_half, 1e-12))
-    return xyz * scale[..., None]
+    """Rotation matrix (..., 3, 3) → rotation vector (..., 3), axis × angle with angle in [0, π]."""
+    rot, batch = _rotations(rotmat, (3, 3), Rotation.from_matrix)
+    return rot.as_rotvec().reshape(*batch, 3)
 
 
 def rotvec_to_matrix(rotvec: np.ndarray) -> np.ndarray:
-    """Rotation vector → rotation matrix (Rodrigues)."""
-    v = np.asarray(rotvec, dtype=np.float64)
-    angle = np.linalg.norm(v, axis=-1)
-    half = angle / 2.0
-    scale = np.where(angle < 1e-9, 0.5, np.sin(half) / np.maximum(angle, 1e-12))
-    wxyz = np.concatenate([np.cos(half)[..., None], v * scale[..., None]], axis=-1)
-    return quat_to_matrix(wxyz, "wxyz")
+    """Rotation vector (..., 3) → rotation matrix (..., 3, 3)."""
+    rot, batch = _rotations(rotvec, (3,), Rotation.from_rotvec)
+    return rot.as_matrix().reshape(*batch, 3, 3)
 
 
 def limit_rotation_step(rot_from: np.ndarray, rot_to: np.ndarray, max_angle: float) -> tuple[np.ndarray, bool]:
-    """Rotate from ``rot_from`` toward ``rot_to`` by at most ``max_angle`` radians (geodesic slerp).
-
-    Args:
-        rot_from: (3, 3) previous rotation.
-        rot_to: (3, 3) target rotation.
-        max_angle: largest allowed step in radians.
+    """Rotate from ``rot_from`` toward ``rot_to`` (3, 3) by at most ``max_angle`` radians (geodesic).
 
     Returns:
         (rotation (3, 3), limited) where ``limited`` is True if the target was not reached.
     """
-    rel = np.asarray(rot_from, dtype=np.float64).T @ np.asarray(rot_to, dtype=np.float64)
-    rv = matrix_to_rotvec(rel)
+    start = Rotation.from_matrix(np.asarray(rot_from, dtype=np.float64))
+    rv = (start.inv() * Rotation.from_matrix(np.asarray(rot_to, dtype=np.float64))).as_rotvec()
     angle = float(np.linalg.norm(rv))
     if angle <= max_angle:
         return np.asarray(rot_to, dtype=np.float64), False
-    return np.asarray(rot_from, dtype=np.float64) @ rotvec_to_matrix(rv * (max_angle / angle)), True
+    return (start * Rotation.from_rotvec(rv * (max_angle / angle))).as_matrix(), True
 
 
 def pose_to_xyz_rot6d(pos: np.ndarray, quat: np.ndarray, order: str = "xyzw") -> np.ndarray:

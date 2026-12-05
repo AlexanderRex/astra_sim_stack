@@ -7,7 +7,7 @@ import json
 import numpy as np
 import pytest
 import yaml
-from fakes import FakeEnv, write_test_urdf
+from fakes import FakeEnv
 from test_postprocess import canon, model_action
 
 from astra.policies.base import PolicyBackend
@@ -32,7 +32,7 @@ class FrameRecorder(list):
 
 
 def orch_out(event=OrchestratorEvent.NONE, stage=Stage.LIFT_LID, arm=None):
-    return OrchestratorOutput(stage, 0, "p", event, 10.0, 0, arm)
+    return OrchestratorOutput(stage, 0, "p", event, 0, arm)
 
 
 class Dummy(PolicyBackend):
@@ -128,11 +128,8 @@ def test_scripted_wipe_waypoint_file(tmp_path):
 
 
 # ---------------------------------------------------------------- full loop
-def write_configs(tmp_path, urdf=None, **runtime_over):
+def write_configs(tmp_path, **runtime_over):
     schema = yaml.safe_load((SRC / "astra/config/schema.yaml").read_text())
-    if urdf:
-        schema["kinematics"]["urdf_path"] = str(urdf)
-        schema["kinematics"]["joint_ids"] = {"leg_joint1": 0}
     runtime = yaml.safe_load((SRC / "astra/config/runtime.yaml").read_text())
     runtime["device"] = "cpu"
     for k, v in runtime_over.items():
@@ -161,15 +158,15 @@ def make_policy(usr_args, backend=None):
 
 
 def test_eval_holds_with_fk_and_no_models(tmp_path, rng):
-    usr = write_configs(tmp_path, urdf=write_test_urdf(tmp_path / "r.urdf"))
+    usr = write_configs(tmp_path)
     pol = make_policy(usr)
     env = FakeEnv(rng, max_steps=60)
     frames = FrameRecorder()
     assert pol.eval(env, env.first_obs(), usr, frames) is False
     acts = np.stack(env.actions)
-    assert acts.shape == (60, 19)
+    assert acts.shape == (60, 20)
     assert np.all(acts[:, 14:16] == 1.0)  # grippers open
-    np.testing.assert_allclose(acts[:, 16:19], 0.0)  # base still
+    np.testing.assert_allclose(acts[:, 16:20], 0.0)  # base still
     np.testing.assert_allclose(acts[1:, 0:7], np.repeat(acts[:1, 0:7], 59, 0), atol=1e-5)  # arm held
     assert len(frames) == pytest.approx(60 * 30 / 50, abs=2)
     summary = json.loads((tmp_path / "out" / "astra_episode.json").read_text())
@@ -177,7 +174,7 @@ def test_eval_holds_with_fk_and_no_models(tmp_path, rng):
 
 
 def test_eval_runs_a_policy_and_respects_the_safety_filter(tmp_path, rng):
-    usr = write_configs(tmp_path, urdf=write_test_urdf(tmp_path / "r.urdf"))
+    usr = write_configs(tmp_path)
     dummy = Dummy(T=40)
     pol = make_policy(usr, dummy)
     env = FakeEnv(rng, max_steps=100)
@@ -192,7 +189,7 @@ def test_eval_runs_a_policy_and_respects_the_safety_filter(tmp_path, rng):
 
 
 def test_eval_legacy_wheels_format(tmp_path, rng):
-    usr = write_configs(tmp_path, urdf=write_test_urdf(tmp_path / "r.urdf"))
+    usr = write_configs(tmp_path)
     usr["accepted_action_dims"] = [20]
     usr["actions_dim"] = 20
     pol = make_policy(usr, Dummy())
@@ -203,27 +200,24 @@ def test_eval_legacy_wheels_format(tmp_path, rng):
     np.testing.assert_allclose(acts[:, 16:20], np.tile([0.2, 0.2, 0.2, 0.2], (5, 1)), atol=1e-6)
 
 
-def test_eval_rejects_wrong_rate_and_unsafe_setup(tmp_path, rng):
+def test_eval_rejects_a_wrong_rate(tmp_path, rng):
     usr = write_configs(tmp_path)
     pol = make_policy(usr)
     env = FakeEnv(rng, max_steps=5)
     with pytest.raises(ValueError, match="differs"):
         pol.eval(env, env.first_obs(), dict(usr, decimation=8), None)
-    pol.reset_model()
-    with pytest.raises(RuntimeError, match="nothing can produce a safe arm command"):
-        pol.eval(env, env.first_obs(), usr, None)
 
 
-def test_eval_without_fk_uses_the_policy(tmp_path, rng):
+def test_eval_without_a_checkpoint_holds(tmp_path, rng):
     usr = write_configs(tmp_path)
-    pol = make_policy(usr, Dummy())
+    pol = make_policy(usr)
     env = FakeEnv(rng, max_steps=30)
     pol.eval(env, env.first_obs(), usr, None)
     assert len(env.actions) == 30
 
 
 def test_eval_stops_at_the_episode_limit(tmp_path, rng):
-    usr = write_configs(tmp_path, urdf=write_test_urdf(tmp_path / "r.urdf"), episode_limit_s=1.0)
+    usr = write_configs(tmp_path, episode_limit_s=1.0)
     pol = make_policy(usr)
     env = FakeEnv(rng, max_steps=10_000)
     pol.eval(env, env.first_obs(), usr, None)

@@ -63,11 +63,8 @@ STATE_KEYS = ("left_arm_q", "right_arm_q", "gripper", "left_eef_world", "right_e
 
 
 def _import_gr00t() -> tuple[Any, Any]:
-    try:
-        from gr00t.policy.gr00t_policy import Gr00tPolicy
-    except ImportError:
-        from gr00t.model.policy import Gr00tPolicy  # older layout
     from gr00t.data.embodiment_tags import EmbodimentTag
+    from gr00t.policy.gr00t_policy import Gr00tPolicy
 
     return Gr00tPolicy, EmbodimentTag
 
@@ -139,48 +136,27 @@ class Gr00tPolicyBackend(PolicyBackend):
         os.environ.setdefault("HF_HUB_OFFLINE", "1")
         os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
         Gr00tPolicy, EmbodimentTag = _import_gr00t()
-        kwargs: dict[str, Any] = {"embodiment_tag": EmbodimentTag.NEW_EMBODIMENT, "model_path": self.checkpoint,
-                                  "device": self.device}
-        try:
-            self.policy = Gr00tPolicy(strict=self.strict, **kwargs)
-        except TypeError:  # revisions without the strict flag
-            self.policy = Gr00tPolicy(**kwargs)
+        self.policy = Gr00tPolicy(embodiment_tag=EmbodimentTag.NEW_EMBODIMENT, model_path=self.checkpoint,
+                                  device=self.device, strict=self.strict)
         self._check_modality()
         self.loaded = True
         log.info("GR00T loaded from %s: horizon %d", self.checkpoint, self.action_horizon)
 
     def _check_modality(self) -> None:
-        get = getattr(self.policy, "get_modality_config", None)
-        if get is None:
-            return
-        cfg = get()
-        if not isinstance(cfg, dict):
-            return
-
-        def keys(modality: str, prefix: str) -> list[str] | None:
-            mc = cfg.get(modality)
-            if mc is None:
-                return None
-            return [str(k).removeprefix(prefix) for k in getattr(mc, "modality_keys", [])]
-
-        for modality, prefix, want in (("video", "video.", VIDEO_KEYS), ("state", "state.", STATE_KEYS),
-                                       ("action", "action.", self.action_groups)):
-            got = keys(modality, prefix)
-            if got and got != list(want):
+        cfg = self.policy.get_modality_config()
+        for modality, want in (("video", VIDEO_KEYS), ("state", STATE_KEYS), ("action", self.action_groups)):
+            got = list(cfg[modality].modality_keys)
+            if got != list(want):
                 raise ValueError(f"GR00T {modality} keys {got}, expected {list(want)}")
-        language = cfg.get("language")
-        lang_keys = list(getattr(language, "modality_keys", [])) if language is not None else []
-        if len(lang_keys) > 1:
+        lang_keys = list(cfg["language"].modality_keys)
+        if len(lang_keys) != 1:
             raise ValueError(f"GR00T checkpoint has {len(lang_keys)} language keys {lang_keys}, expected one")
-        if lang_keys:
-            self.language_key = str(lang_keys[0])
-        horizon = getattr(cfg.get("action"), "delta_indices", None)
-        if horizon is not None:
-            self.action_horizon = len(list(horizon))
+        self.language_key = str(lang_keys[0])
+        self.action_horizon = len(cfg["action"].delta_indices)
 
     def reset(self) -> None:
         """No recurrent state in GR00T; clear any cached real-time-chunking context."""
-        if self.policy is not None and hasattr(self.policy, "reset"):
+        if self.policy is not None:
             self.policy.reset()
 
     def predict(self, obs: CanonicalObs, view: Gr00tView, orch: OrchestratorOutput) -> ActionChunk:
@@ -205,15 +181,12 @@ class Gr00tPolicyBackend(PolicyBackend):
         if self.language_key is not None and self.language_key not in language:
             language = {self.language_key: next(iter(language.values()))}  # the view uses a generic key
         observation = {"video": view.video, "state": view.state, "language": language}
-        result = self.policy.get_action(observation)
-        action = result[0] if isinstance(result, tuple) else result
+        action, _info = self.policy.get_action(observation)
         groups: dict[str, np.ndarray] = {}
         for name in self.action_groups:
-            value = action.get(name, action.get(f"action.{name}"))
-            if value is None:
+            if name not in action:
                 raise KeyError(f"GR00T output has no {name}; keys {sorted(action)}")
-            arr = value.detach().float().cpu().numpy() if hasattr(value, "detach") else np.asarray(value)
-            arr = np.asarray(arr, dtype=np.float32)
+            arr = np.asarray(action[name], dtype=np.float32)
             if arr.ndim == 3:
                 arr = arr[0]
             sl = GROUP_SLICES[name]

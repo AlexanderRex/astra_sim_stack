@@ -51,8 +51,8 @@ harness loads. `eval()` runs the loop above, and its docstring has the full per-
 | `config/astra_eval.yml` | Config for the evaluation harness (`policy_name: astra.policy:AstraPolicy`) |
 | `config/groot_stage1.yml` | Harness config for the GR00T stage-1 sim test (GR00T server, GR00T on every stage, 90 s limit) |
 | `checkpoints/` | Local checkpoints and the Hugging Face cache (`hf_home/hub`); not tracked in git |
-| `adapter/` | `ObservationAdapter`, `ForwardKinematics`, `HistoryBuffer`, view builders, rotation conversions |
-| `orchestrator/` | `TaskOrchestrator`, `EventDetectors`, `StageClassifier`, `VisionEventClassifier`, `STAGE_SPECS`, `STAGE_PROMPTS` |
+| `adapter/` | `ObservationAdapter`, `HistoryBuffer`, view builders, rotation conversions |
+| `orchestrator/` | `TaskOrchestrator`, `EventDetectors`, `StageClassifier`, `VisionEventClassifier`, `WipeTracker`, `STAGE_SPECS`, `STAGE_PROMPTS` |
 | `vision/` | Vision event classifier training side: network, losses, frame cache, training, evaluation, export |
 | `policies/` | `PolicyRouter`, `PolicyBackend`, `ActPolicy`, `Gr00tPolicyBackend`, `ScriptedWipe` |
 | `policies/groot_client.py` | Client for Isaac-GR00T's inference server (ZeroMQ + msgpack) |
@@ -148,11 +148,11 @@ section is an error).
 LeRobot (for ACT) is not in the policy image yet: add it to `src/requirements.txt` (the task repo
 pins `lerobot==0.5.1` as an extra) before setting an ACT checkpoint.
 
-Tests run without the sim, Isaac or a GPU (needs numpy, PyYAML, OpenCV, torch and pytest; the
+Tests run without the sim, Isaac or a GPU (needs numpy, SciPy, PyYAML, OpenCV, torch and pytest; the
 GR00T client test also needs pyzmq and msgpack-numpy and is skipped without them):
 
 ```bash
-pip install numpy pyyaml opencv-python torch pytest pyzmq msgpack-numpy
+pip install numpy scipy pyyaml opencv-python torch pytest pyzmq msgpack-numpy
 python3 -m pytest src/tests
 ```
 
@@ -259,18 +259,12 @@ flushes the queued chunk.
 
 ## Before first run
 
-- [ ] Fill `schema.yaml: joint_names` (dump `robot.joint_names` once from `start_sim.sh --shell`),
-      or list the leg joints of the FK chain in `kinematics.joint_ids`.
-- [ ] Export a URDF for forward kinematics and set `kinematics.urdf_path` (needed by the detectors
-      and the hold action, not by the model input). FK reads the URDF with its own small parser
-      (fixed, revolute, continuous and prismatic joints).
 - [ ] Verify `action_quat_order` and `obs_quat_order`: command the current FK pose and check that
       the arm stays still.
 - [ ] Set checkpoint paths in `runtime.yaml` (relative paths resolve against that file), or
       `groot.server` for GR00T (see [GR00T](#gr00t)).
-- [ ] Optional calibration files (formats in the module docstrings): `detectors.regions_calibration`
-      (`event_detectors.py`), `detectors.hinge_calibration`, `scripted_wipe.waypoints`
-      (`scripted_wipe.py`). The stage classifier is a TorchScript file
+- [ ] Optional wipe waypoint file `scripted_wipe.waypoints` (format in `scripted_wipe.py`).
+      The stage classifier is a TorchScript file
       (`checkpoints.stage_classifier`, contract in `stage_classifier.py`).
 
 ## What runs with what is configured
@@ -279,15 +273,12 @@ The stack degrades rather than stopping when parts are missing:
 
 | Missing | Effect |
 |---|---|
-| ACT and GR00T checkpoints | The router stays on HOLD: the robot holds its pose (needs FK). Without FK as well, `eval` refuses to start. |
-| URDF (FK) | Base-frame EEF poses repeat the last command. No contact proxy, so wipe contacts are not detected (the scripted wipe's completed presses count instead), and there is no hold pose before the first command. |
+| ACT and GR00T checkpoints | The router stays on HOLD: the robot holds its FK pose. |
 | Stage classifier | Vision terms in the stage predicates are skipped, stability windows count ticks since the release, stalls are not detected (budget and failure retries remain). |
-| Region calibration | Region tests pass; EXTRACT_COMPONENT uses a 10 cm lift. WIPE_CHAMBER hands over to the script on contact (or after holding the sponge 2 s without FK). |
-| Hinge calibration | No slip check on the kinematic lid estimate. |
 | Waypoint file | The scripted wipe presses a grid around the hand-over position, assuming a horizontal surface there. |
 
 Retries come from the stage budget, classifier stalls and failure predicates (empty grasp, drop,
-lid not open after release, part released over the wrong region). After `max_retries_per_stage` the
+lid not open after release). After `max_retries_per_stage` the
 orchestrator keeps going without flushing.
 
 ## Open questions
@@ -302,9 +293,9 @@ orchestrator keeps going without flushing.
   `groot_stage1.yml`) before judging.
 - **Stage-1 retries after the sim scored it.** In the latest 3-point run the orchestrator retried
   stage 1 three times after `1b_lid_stable_open`. Find which failure predicate fired (without a
-  stage classifier or FK, the lid estimate is weak) before relying on retries.
+  stage classifier the lid estimate is weak) before relying on retries.
 
-- **Base-frame calibration.** Region centres, the hinge axis and the wipe waypoints are fixed in
+- **Base-frame calibration.** The wipe waypoints are fixed in
   the base frame, but the demos drive the base (in the three episodes we checked it ends 1.6 to 1.9 m
   from where it started). They hold only while the base stands where it stood at calibration. Otherwise they need
   the chamber pose relative to the base, which this stack does not estimate yet. The random start
@@ -319,7 +310,7 @@ Before any of it, replay one demo's recorded actions open loop with the task rep
 `scripts/run_replay_eval.sh DATASET.hdf5 action` (from `scripts/start_sim.sh --shell`). That checks
 the action contract, the base motion and the data rate without a model or FK.
 
-1. `schema.py`, `adapter/rotations.py`, `adapter/kinematics.py`. Validate FK against
+1. `schema.py`, `adapter/rotations.py`, FK (`perception/galbot.py`). Validate FK against
    `obs["actions"]` with the arm still.
 2. `postprocess/action_codec.py`, `postprocess/safety.py`, `control/sim_interface.py`, plus a hold
    policy. Check end to end that the robot holds still.

@@ -41,7 +41,7 @@ from typing import Any
 
 import numpy as np
 
-from astra.adapter.rotations import matrix_to_quat, matrix_to_rot6d
+from astra.adapter.rotations import matrix_to_rot6d
 from astra.policies.base import PolicyBackend
 from astra.types import (
     CONTROL_HZ,
@@ -83,11 +83,8 @@ class ScriptedWipe(PolicyBackend):
         waypoints: (N, 6) base-frame offsets of contact targets relative to the hand-over position,
             plus outward surface normals; from the calibration file, or the default grid.
         wiping_arm: 0 = left, 1 = right (arm holding the sponge, from the event detectors).
-        anchor_pose: (7,) EEF pose at hand-over, xyz + quaternion xyzw; waypoints are relative to it.
         plan: (T, 3) planned positions of the wiping arm, one per control tick.
         contact_end_ticks: plan index at which each dwell ends (completed contacts are counted there).
-        segment: index of the current waypoint.
-        segment_tick: ticks spent in the current press/dwell/lift segment.
         ptr: next row of ``plan`` to emit.
         done: True when all waypoints are finished.
     """
@@ -111,14 +108,11 @@ class ScriptedWipe(PolicyBackend):
         self.waypoints_path: str | None = cfg.get("waypoints")
         self.waypoints: np.ndarray = np.zeros((0, 6), dtype=np.float32)
         self.wiping_arm: int = 1
-        self.anchor_pose: np.ndarray | None = None
         self._anchor_rot6d: np.ndarray | None = None
         self._other_pose: np.ndarray | None = None
         self._other_gripper: float = 0.0
         self.plan: np.ndarray = np.zeros((0, 3), dtype=np.float64)
         self.contact_end_ticks: list[int] = []
-        self.segment: int = 0
-        self.segment_tick: int = 0
         self.ptr: int = 0
         self.done: bool = False
         self.started: bool = False
@@ -151,13 +145,10 @@ class ScriptedWipe(PolicyBackend):
 
     def reset(self) -> None:
         """Clear progress: segment 0, done False, anchor None."""
-        self.anchor_pose = None
         self._anchor_rot6d = None
         self._other_pose = None
         self.plan = np.zeros((0, 3), dtype=np.float64)
         self.contact_end_ticks = []
-        self.segment = 0
-        self.segment_tick = 0
         self.ptr = 0
         self.done = False
         self.started = False
@@ -174,14 +165,9 @@ class ScriptedWipe(PolicyBackend):
             self.load()
         self.wiping_arm = int(wiping_arm)
         self.started = True
-        if not obs.eef_base_valid:
-            log.warning("scripted wipe: no base-frame EEF pose at hand-over, skipping the primitive")
-            self.done = True
-            return
         a, o = self.wiping_arm, 1 - self.wiping_arm
         pos = np.asarray(obs.eef_base_pos[a], dtype=np.float64)
         rot = np.asarray(obs.eef_base_rotmat[a], dtype=np.float64)
-        self.anchor_pose = np.concatenate([pos, matrix_to_quat(rot, "xyzw")]).astype(np.float32)
         self._anchor_rot6d = matrix_to_rot6d(rot)
         self._other_pose = np.concatenate(
             [np.asarray(obs.eef_base_pos[o], dtype=np.float64), matrix_to_rot6d(obs.eef_base_rotmat[o])]
@@ -260,7 +246,6 @@ class ScriptedWipe(PolicyBackend):
         else:
             rows = [self._row(self.plan[i]) for i in range(self.ptr, end)]
             self.ptr = end
-        self.segment = self.contacts_done
         if self.ptr >= len(self.plan):
             self.done = True
         return ActionChunk(

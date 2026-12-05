@@ -1,8 +1,6 @@
-"""Fake env, observations and a tiny URDF for the tests."""
+"""Fake env and observations for the tests."""
 
 from __future__ import annotations
-
-from pathlib import Path
 
 import numpy as np
 import torch
@@ -94,57 +92,4 @@ class FakeEnv:
         return obs, torch.zeros(1), term, trunc, {}
 
 
-def write_test_urdf(path: Path) -> Path:
-    """Torso joint (leg_joint1) then two 7-joint arms; link offsets of 0.1 m along z / x."""
-    def arm(side: str, y: float) -> str:
-        out = []
-        parent = "torso_link"
-        for k in range(1, 8):
-            child = f"{side}_arm_link{k}"
-            axis = "0 0 1" if k % 2 else "0 1 0"
-            xyz = f"0 {y} 0.1" if k == 1 else "0.1 0 0"
-            out.append(
-                f'<joint name="{side}_arm_joint{k}" type="revolute"><parent link="{parent}"/><child link="{child}"/>'
-                f'<origin xyz="{xyz}" rpy="0 0 0"/><axis xyz="{axis}"/><limit lower="-3" upper="3"/></joint>'
-                f'<link name="{child}"/>'
-            )
-            parent = child
-        return "".join(out)
-
-    urdf = (
-        '<robot name="test"><link name="base_link"/><link name="torso_link"/>'
-        '<joint name="leg_joint1" type="revolute"><parent link="base_link"/><child link="torso_link"/>'
-        '<origin xyz="0 0 0.8" rpy="0 0 0"/><axis xyz="0 1 0"/></joint>'
-        + arm("left", 0.2)
-        + arm("right", -0.2)
-        + "</robot>"
-    )
-    path.write_text(urdf)
-    return path
-
-
-def ref_fk(jp: np.ndarray, side: str) -> np.ndarray:
-    """Hand-written FK of ``write_test_urdf`` for comparison."""
-    def rot(axis, q):
-        x, y, z = axis
-        c, s, C = np.cos(q), np.sin(q), 1 - np.cos(q)
-        return np.array([[c + x * x * C, x * y * C - z * s, x * z * C + y * s],
-                         [y * x * C + z * s, c + y * y * C, y * z * C - x * s],
-                         [z * x * C - y * s, z * y * C + x * s, c + z * z * C]])
-
-    def T(R=np.eye(3), p=(0, 0, 0)):
-        M = np.eye(4)
-        M[:3, :3] = R
-        M[:3, 3] = p
-        return M
-
-    ids = LEFT_ARM if side == "left" else RIGHT_ARM
-    y = 0.2 if side == "left" else -0.2
-    M = T(p=(0, 0, 0.8)) @ T(rot((0, 1, 0), jp[0]))
-    for k in range(7):
-        M = M @ T(p=(0, y, 0.1) if k == 0 else (0.1, 0, 0))
-        M = M @ T(rot((0, 0, 1) if (k + 1) % 2 else (0, 1, 0), jp[ids[k]]))
-    return M
-
-
-__all__ = ["FakeEnv", "make_raw_obs", "write_test_urdf", "ref_fk", "quat_to_matrix", "matrix_to_quat"]
+__all__ = ["FakeEnv", "make_raw_obs", "quat_to_matrix", "matrix_to_quat"]

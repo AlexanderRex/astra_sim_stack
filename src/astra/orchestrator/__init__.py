@@ -11,7 +11,7 @@ Key facts from the sim scorer (``ChamberServiceTask._check_success``) that shape
 
 Modules:
     stage_specs        per-stage prompt, budget, completion predicate, recovery rules
-    event_detectors    holding / grasp / release / drop / contact / wipe counter / region (rules)
+    event_detectors    holding / grasp / release / drop / contact / wipe counter / lid angle (rules)
     stage_classifier   learned stage + phase + progress classifier (inference wrapper)
     vision_event_classifier  frozen-backbone vision model: stage, outcome checks, lid, objects (wrapper)
     task_orchestrator  state machine fusing classifier and detectors
