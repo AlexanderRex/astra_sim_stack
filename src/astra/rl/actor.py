@@ -28,16 +28,29 @@ Only the actor group changes (the critic keeps value_lr). The rate is written in
 scheduler's base_lrs (RLinf's constant schedule resets the optimizer's lr from them every step) and,
 with the average, into adaptive_lr.json beside each checkpoint, so a resume continues from it.
 actor/kl_ema and actor/lr_next are added to the update's metrics.
+
+The rollout batch (mostly the cached pixel_values, ~2.3 GiB at 48 episodes per update, half that
+with rollout.dedup_temporal_patches, see astra.rl.rollout) is received with as few copies alive as
+RLinf's steps allow and dropped after training. RLinf keeps it until the next update's batch
+replaces it and holds the received trajectories, their concatenation and its reshaped copy at once,
+which ran the 60 GB host out of memory on the second update at 48 episodes.
 """
 
 from __future__ import annotations
 
+import gc
 import json
 import math
 import os
 
 import torch
+from rlinf.data.embodied_io_struct import convert_trajectories_to_batch
+from rlinf.scheduler import Worker
+from rlinf.utils.metric_utils import compute_split_num
+from rlinf.utils.utils import clear_memory
 from rlinf.workers.actor.fsdp_actor_worker import EmbodiedFSDPActor
+
+from astra.rl.rollout import DEDUP_KEY, restore_temporal_copy
 
 
 ADAPTIVE_LR_FILE = "adaptive_lr.json"
@@ -83,6 +96,30 @@ def freeze_modules(model, freeze) -> tuple[int, int]:
     return frozen, sum(p.numel() for p in model.parameters() if p.requires_grad)
 
 
+def _flat_tensors(d: dict, prefix: str = "") -> dict:
+    out = {}
+    for k, v in d.items():
+        if isinstance(v, dict):
+            out.update(_flat_tensors(v, f"{prefix}{k}."))
+        elif torch.is_tensor(v):
+            out[prefix + k] = v
+    return out
+
+
+def restore_pixel_values(model) -> None:
+    """Rebuild pixel_values from the rollout worker's deduplicated cache (astra.rl.rollout) before
+    every forward over cached rollout inputs: training, the old log-prob recompute, the check."""
+    base = model.default_forward
+
+    def default_forward(forward_inputs, **kwargs):
+        if DEDUP_KEY in forward_inputs:
+            forward_inputs = dict(forward_inputs)
+            forward_inputs["pixel_values"] = restore_temporal_copy(forward_inputs.pop(DEDUP_KEY))
+        return base(forward_inputs, **kwargs)
+
+    model.default_forward = default_forward
+
+
 class AstraFSDPActor(EmbodiedFSDPActor):
     def model_provider_func(self):
         model = super().model_provider_func()
@@ -100,6 +137,7 @@ class AstraFSDPActor(EmbodiedFSDPActor):
                 return base(sample.float(), mu.float(), sigma.float())
 
             head.get_logprob_norm = logprob_fp32
+        restore_pixel_values(model)
         return model
 
     def _master_fp32(self) -> bool:
@@ -221,8 +259,31 @@ class AstraFSDPActor(EmbodiedFSDPActor):
             self._recompute_old_logprobs()
         out = super().run_training()
         self._adapt_lr(out)
+        self.rollout_batch = None  # nothing reads it after training
         self._release_host_memory("run_training")
         return out
+
+    @Worker.timer("actor/recv_traj")
+    async def recv_rollout_trajectories(self, input_channel) -> None:
+        # RLinf's steps, with each copy freed as soon as the next one exists (see the module docstring).
+        self.rollout_batch = None
+        clear_memory(sync=False)
+        send_num = self._component_placement.get_world_size("env") * self.stage_num
+        split_num = compute_split_num(send_num, self._component_placement.get_world_size("actor"))
+        recv_list = []
+        for _ in range(split_num):
+            recv_list.append(await input_channel.get(async_op=True).async_wait())
+        batch = convert_trajectories_to_batch(recv_list)
+        del recv_list
+        gc.collect()
+        self.rollout_batch = self._process_received_rollout_batch(batch)
+        del batch
+        if not getattr(self, "_astra_batch_logged", False):
+            self._astra_batch_logged = True
+            sizes = {k: v.nbytes for k, v in _flat_tensors(self.rollout_batch).items()}
+            top = ", ".join(f"{k} {b / 2**30:.2f}" for k, b in sorted(sizes.items(), key=lambda kv: -kv[1])[:3])
+            self.log_info(f"astra: rollout batch {sum(sizes.values()) / 2**30:.2f} GiB ({top})")
+        self._release_host_memory("recv_rollout_trajectories")
 
     # ------------------------------------------------------------------ adaptive learning rate
     def _adaptive_cfg(self):

@@ -135,6 +135,7 @@ rollout:
   backend: "huggingface"
   enable_offload: True
   pipeline_stage_num: 1
+  dedup_temporal_patches: True   # astra.rl.rollout: cache half of pixel_values (the other half is a copy)
   model:
     model_path: ${actor.model.model_path}
     precision: ${actor.model.precision}

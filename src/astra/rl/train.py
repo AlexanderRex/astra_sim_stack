@@ -24,6 +24,7 @@ def main(cfg) -> None:
         raise RuntimeError("set RLINF_EXT_MODULE=astra.rl.rlinf_env (scripts/train_rl.sh does)")
     from astra.rl import rlinf_env
     from astra.rl.actor import AstraFSDPActor
+    from astra.rl.rollout import AstraRolloutWorker
 
     rlinf_env.register()  # this driver process too
 
@@ -32,7 +33,6 @@ def main(cfg) -> None:
     from rlinf.scheduler import Cluster
     from rlinf.utils.placement import HybridComponentPlacement
     from rlinf.workers.env.env_worker import EnvWorker
-    from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
 
     cfg = validate_cfg(cfg)
     print(json.dumps(OmegaConf.to_container(cfg, resolve=True), indent=2))
@@ -43,7 +43,7 @@ def main(cfg) -> None:
     placement = HybridComponentPlacement(cfg, cluster)
     actor = AstraFSDPActor.create_group(cfg).launch(
         cluster, name=cfg.actor.group_name, placement_strategy=placement.get_strategy("actor"))
-    rollout = MultiStepRolloutWorker.create_group(cfg).launch(
+    rollout = AstraRolloutWorker.create_group(cfg).launch(
         cluster, name=cfg.rollout.group_name, placement_strategy=placement.get_strategy("rollout"))
     env = EnvWorker.create_group(cfg).launch(
         cluster, name=cfg.env.group_name, placement_strategy=placement.get_strategy("env"))
