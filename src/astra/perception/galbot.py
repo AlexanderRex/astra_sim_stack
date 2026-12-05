@@ -89,11 +89,15 @@ class GalbotCalibration:
             pose[:3, :3] = pose[:3, :3] @ Rotation.from_rotvec([0., 0., joints[index]]).as_matrix()
         return pose
 
-    def arm_poses(self, encoder_positions):
+    def arm_transforms(self, encoder_positions):
+        """(2, 4, 4) base-frame poses of left and right arm_link7 (the DiffIK command frame)."""
         joints = self._joint_array(encoder_positions)
-        poses = [self._chain_pose(joints, name) for name in ("left_wrist", "right_wrist")]
+        return np.stack([self._chain_pose(joints, name) for name in ("left_wrist", "right_wrist")])
+
+    def arm_poses(self, encoder_positions):
+        """(2, 7) base-frame [x, y, z, qx, qy, qz, qw] of left and right arm_link7."""
         return np.asarray([np.r_[pose[:3, 3], Rotation.from_matrix(pose[:3, :3]).as_quat()]
-                           for pose in poses])
+                           for pose in self.arm_transforms(encoder_positions)])
 
     def cameras(self, encoder_positions):
         joints = self._joint_array(encoder_positions)
