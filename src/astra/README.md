@@ -14,8 +14,11 @@ The offline training pipeline is not here yet.
 The standalone RGB workbench localizer runs through `src/camera_localization.yml`.
 See [camera localization](../../docs/camera-localization.md) for the sensor contract and runtime check.
 
-**Status: skeleton.** Classes set up their state from the config. Every behaviour method raises
-`NotImplementedError`, and its docstring says what it must do and what goes in and out.
+**Status: GR00T completes stages 1 and 2 in the sim; ACT not loaded yet.** Every layer is
+implemented and covered by unit tests and fake-env episodes (`src/tests`). The fine-tuned GR00T N1.7
+checkpoint (`checkpoint-30000`) loads offline and drives the robot through the full stack in the
+simulator, scoring up to 3 of 13 points (see [GR00T](#gr00t)). The ACT wrapper is written against LeRobot 0.5.1 but no ACT checkpoint has been
+loaded. There is no stage classifier yet, so the orchestrator cannot confirm a stage and move on.
 
 ## Data flow (one 50 Hz control tick)
 
@@ -46,13 +49,18 @@ harness loads. `eval()` runs the loop above, and its docstring has the full per-
 | `config/schema.yaml` | Single source of truth: joint names, default joint positions, cameras, state / action layouts, quaternion order, rates |
 | `config/runtime.yaml` | Checkpoint paths and the tuning parameters for each layer |
 | `config/astra_eval.yml` | Config for the evaluation harness (`policy_name: astra.policy:AstraPolicy`) |
-| `adapter/` | `ObservationAdapter`, `ForwardKinematics`, `HistoryBuffer`, view builders, rotation conversions |
-| `orchestrator/` | `TaskOrchestrator`, `EventDetectors`, `StageClassifier`, `STAGE_SPECS` |
+| `config/groot_stage1.yml` | Harness config for the GR00T stage-1 sim test (GR00T server, GR00T on every stage, 90 s limit) |
+| `checkpoints/` | Local checkpoints and the Hugging Face cache (`hf_home/hub`); not tracked in git |
+| `adapter/` | `ObservationAdapter`, `HistoryBuffer`, view builders, rotation conversions |
+| `orchestrator/` | `TaskOrchestrator`, `EventDetectors`, `StageClassifier`, `STAGE_SPECS`, `STAGE_PROMPTS` |
 | `policies/` | `PolicyRouter`, `PolicyBackend`, `ActPolicy`, `Gr00tPolicyBackend`, `ScriptedWipe` |
+| `policies/groot_client.py` | Client for Isaac-GR00T's inference server (ZeroMQ + msgpack) |
 | `postprocess/` | `ChunkExecutor`, `SafetyFilter`, `ActionCodec` |
 | `control/` | `SimActionInterface` |
 | `policy.py` | `AstraPolicy`, the harness entry point |
-| `diagrams/make_diagram.py` | Renders the system diagram (`astra_policy_diagram.pdf` / `.png`, not tracked in git) |
+| `../tests/` | Unit tests and fake-env episodes (`python3 -m pytest src/tests`) |
+| `diagrams/make_policy_diagram_pdf.py` | Renders the system diagram (`astra_policy_diagram.pdf` / `.png`, not tracked in git) |
+| `diagrams/make_event_vision_model_pdf.py` | Renders the proposed event-detection vision model (`astra_event_vision_model.pdf`, not tracked in git; a proposal, not implemented) |
 
 ## Vector layouts
 
@@ -121,27 +129,145 @@ These were checked in the task repo (`third_party/task_repo`, pinned to upstream
 ./scripts/start_policy.sh src/astra/config/astra_eval.yml  # terminal 2: one evaluation run
 ```
 
-Until the stubs are implemented, `AstraPolicy` raises `NotImplementedError` as soon as the harness
-constructs it. `policy.py` imports `policy.base` from the task repo, which is on `PYTHONPATH`
-inside the policy container.
+`policy.py` imports `policy.base` from the task repo, which is on `PYTHONPATH` inside the policy
+container. Each episode writes a summary (stage times, retries, clamps, holds, events) to
+`eval_result/test_<n>/astra_episode.json`. That is the policy's own estimate; the simulator's metrics
+are the authority.
 
-Render the system diagram (needs matplotlib; the output is gitignored):
+`scripts/run_headless.sh [CONFIG]` does both steps without the Kit window: it starts the env
+server, runs the policy, then interrupts the service so it closes the episode and writes its score.
+The service's own record of each run is the authority: `third_party/task_repo/eval_result/episodes/
+<run>/env_0000/episode_000000/` holds `score.json`, `events.jsonl` (every action, scored points) and
+one 50 fps video per camera.
+
+A policy config can change `runtime.yaml` without editing it: `astra_runtime_overrides` in the
+config is merged into it (sections merge key by key, other values replace; an unknown top-level
+section is an error).
+
+LeRobot (for ACT) is not in the policy image yet: add it to `src/requirements.txt` (the task repo
+pins `lerobot==0.5.1` as an extra) before setting an ACT checkpoint.
+
+Tests run without the sim, Isaac or a GPU (needs numpy, SciPy, PyYAML, OpenCV, torch and pytest; the
+GR00T client test also needs pyzmq and msgpack-numpy and is skipped without them):
 
 ```bash
-python3 src/astra/diagrams/make_diagram.py [OUTPUT_DIR]    # writes astra_policy_diagram.pdf / .png
+pip install numpy scipy pyyaml opencv-python torch pytest pyzmq msgpack-numpy
+python3 -m pytest src/tests
 ```
+
+If the task repo's `policy.base` cannot be imported (submodule missing, or mediapy not installed),
+the tests register a minimal stand-in for `BasePolicy`.
+
+Render the diagrams (the output is gitignored):
+
+```bash
+python3 src/astra/diagrams/make_policy_diagram_pdf.py [OUTPUT_DIR]      # system diagram, needs matplotlib
+python3 src/astra/diagrams/make_event_vision_model_pdf.py [OUTPUT.pdf]  # event vision model proposal, needs reportlab
+```
+
+## GR00T
+
+Isaac-GR00T cannot share the policy image's Python environment (it pins numpy 1.26.4 and torch 2.9;
+the task repo needs numpy 2). It runs next to the policy in its own image (`astra/gr00t`, built at
+the Isaac-GR00T commit pinned in `docker/versions.env`), and `Gr00tPolicyBackend` talks to it when
+`runtime.yaml` sets `groot.server` (`policies/groot_client.py`: pyzmq and msgpack-numpy only, no
+GR00T install in the policy image). With `groot.server: null` the backend loads `checkpoints.groot`
+in-process instead, which needs GR00T installed.
+
+```bash
+scripts/start_groot_server.sh [CHECKPOINT_DIR]               # terminal 1: serves 127.0.0.1:5555, offline
+scripts/run_headless.sh src/astra/config/groot_stage1.yml    # terminal 2: stage 1, "Lift the chamber top"
+docker stop astra-groot-server                               # frees ~6 GB of GPU memory
+```
+
+`CHECKPOINT_DIR` defaults to `src/astra/checkpoints/checkpoint-30000` (gitignored). Unpack the
+checkpoint archive there, for example
+`tar --zstd -xf checkpoint-30000.tar.zst -C src/astra/checkpoints/`. The first start builds the
+image and clones Isaac-GR00T into `third_party/isaac_gr00t` (gitignored).
+
+What it needs:
+
+- **Two models.** The fine-tuned checkpoint, and `nvidia/Cosmos-Reason2-2B` at the pinned
+  `COSMOS_REVISION` in `checkpoints/hf_home/hub` (override with `HF_CACHE`). Only Cosmos's tokenizer,
+  processor and config are used; the checkpoint carries its own backbone weights. The scripts print
+  the download command if it is missing. Download into the cache with `HF_HUB_CACHE`, not `HF_HOME`
+  (that also moves the login token).
+- **Offline loading.** `scripts/gr00t_common.sh` sets it up: `HF_HUB_OFFLINE`, a `refs/main` for the
+  pinned snapshot, `GROOT_PATCH_MISTRAL=1` (transformers otherwise calls the Hub from the tokenizer
+  loader) and `NO_ALBUMENTATIONS_UPDATE=1`.
+- **The trained prompts.** GR00T is conditioned on the exact per-stage task strings of the training
+  data, `STAGE_PROMPTS` in `orchestrator/stage_specs.py` (a test keeps them equal to
+  `scripts/convert_dataset.py`). The language key is read from the checkpoint's modality config
+  (`annotation.human.task_description`), and the backend checks the served video and state keys
+  on load.
+
+`scripts/groot_load_test.sh [CHECKPOINT_DIR]` checks a checkpoint against this runtime in the same
+image with networking off: weights, a prediction through `ObservationAdapter` and
+`Gr00tPolicyBackend`, output ranges, latency and GPU memory. Its images are synthetic, so it proves
+loading and interfaces, not task performance. `checkpoint-30000` and `checkpoint-27500` both pass:
+all weights match, about 50 ms per 40-step chunk, about 6 GiB of GPU memory. Through the server the
+round trip is also about 50 ms; the env steps in lockstep, so this costs no sim time.
+
+**First sim results (2026-11-27, `checkpoint-30000`, stage 1 only, 90 s).** The robot drives to the
+chamber and brings both hands to the front of the lid, scoring `1a_lid_lifted_1cm` (at 4 s in one
+run, 35 s in another). In the complete run it hovered at the lid edge until about 86 s, then lifted
+the lid clearly; the 90 s limit ended the run mid-lift, before `1b_lid_stable_open` could register.
+The gripper command stayed open throughout, so the hands push the lid up from below. See the open
+questions.
+
+**Latest sim results (2026-11-29 UTC, `checkpoint-30000`, `groot_stage1.yml`, 90 s).** Three runs
+on the current code, scores recorded by the evaluation service:
+
+| Run | Score | Scored points (sim time) |
+|---|---|---|
+| `20261129T042727Z_e95078624b` | 1 / 13 | `1a_lid_lifted_1cm` |
+| `20261129T043206Z_49ec9d794a` | 3 / 13 | `1a`, `1b_lid_stable_open`, `2_part_lifted_1cm` |
+| `20261129T043631Z_a04812b985` | 3 / 13 | `1a` 3.8 s, `1b` 15.2 s (stage 1), `2_part_lifted_1cm` 21.0 s (stage 2) |
+
+GR00T completed stage 2 without being asked. The orchestrator stayed on stage 1 for the whole run
+(`final_stage: LIFT_LID` in `astra_episode.json`), so GR00T got the stage-1 prompt throughout. The
+orchestrator also retried stage 1 three times after the sim had already scored it; each retry
+flushes the queued chunk.
 
 ## Before first run
 
-- [ ] Fill `schema.yaml: joint_names` (dump `robot.joint_names` once from `start_sim.sh --shell`).
-- [ ] Export a URDF for forward kinematics and set `kinematics.urdf_path` (needed by the detectors
-      and the hold action, not by the model input).
-- [ ] Verify `action_quat_order`: command the current FK pose and check that the arm stays still.
-- [ ] Set checkpoint paths in `runtime.yaml`.
+- [ ] Verify `action_quat_order` and `obs_quat_order`: command the current FK pose and check that
+      the arm stays still.
+- [ ] Set checkpoint paths in `runtime.yaml` (relative paths resolve against that file), or
+      `groot.server` for GR00T (see [GR00T](#gr00t)).
+- [ ] Optional wipe waypoint file `scripted_wipe.waypoints` (format in `scripted_wipe.py`).
+      The stage classifier is a TorchScript file
+      (`checkpoints.stage_classifier`, contract in `stage_classifier.py`).
+
+## What runs with what is configured
+
+The stack degrades rather than stopping when parts are missing:
+
+| Missing | Effect |
+|---|---|
+| ACT and GR00T checkpoints | The router stays on HOLD: the robot holds its FK pose. |
+| Stage classifier | Vision terms in the stage predicates are skipped, stability windows count ticks since the release, stalls are not detected (budget and failure retries remain). |
+| Waypoint file | The scripted wipe presses a grid around the hand-over position, assuming a horizontal surface there. |
+
+Retries come from the stage budget, classifier stalls and failure predicates (empty grasp, drop,
+lid not open after release). After `max_retries_per_stage` the
+orchestrator keeps going without flushing.
 
 ## Open questions
 
-- **Base-frame calibration.** Region centres, the hinge axis and the wipe waypoints are fixed in
+- **How the demos open the lid.** In the first GR00T runs the hands push the lid up with the
+  grippers open, while the facts above describe a hinged lid opened by its handle. Check the demo
+  videos: gripped or pushed, swung on the hinge or lifted. Also check that the gripper channel
+  decodes correctly from the model action.
+- **GR00T's stage-1 time varies widely.** The demos open the lid in about 25 s. The first full run
+  took about 86 s, mostly hovering at the lid edge; the latest 3-point run finished stage 1 in
+  15 s. Run several longer episodes (raise `episode_limit_s` and the stage-1 budget in
+  `groot_stage1.yml`) before judging.
+- **Stage-1 retries after the sim scored it.** In the latest 3-point run the orchestrator retried
+  stage 1 three times after `1b_lid_stable_open`. Find which failure predicate fired (without a
+  stage classifier the lid estimate is weak) before relying on retries.
+
+- **Base-frame calibration.** The wipe waypoints are fixed in
   the base frame, but the demos drive the base (in the three episodes we checked it ends 1.6 to 1.9 m
   from where it started). They hold only while the base stands where it stood at calibration. Otherwise they need
   the chamber pose relative to the base, which this stack does not estimate yet. The random start
@@ -156,7 +282,7 @@ Before any of it, replay one demo's recorded actions open loop with the task rep
 `scripts/run_replay_eval.sh DATASET.hdf5 action` (from `scripts/start_sim.sh --shell`). That checks
 the action contract, the base motion and the data rate without a model or FK.
 
-1. `schema.py`, `adapter/rotations.py`, `adapter/kinematics.py`. Validate FK against
+1. `schema.py`, `adapter/rotations.py`, FK (`perception/galbot.py`). Validate FK against
    `obs["actions"]` with the arm still.
 2. `postprocess/action_codec.py`, `postprocess/safety.py`, `control/sim_interface.py`, plus a hold
    policy. Check end to end that the robot holds still.

@@ -1,7 +1,7 @@
 """Astra: runtime policy stack for the ChamberServiceTask (Galbot-Mobile, Isaac Lab sim).
 
 This package implements the runtime loop of the ACT / GR00T N1.7 switchable system, layers 2 to 6 of
-``src/astra/diagrams/make_diagram.py``. Every control tick (50 Hz) the data flows as follows:
+``src/astra/diagrams/make_policy_diagram_pdf.py``. Every control tick (50 Hz) the data flows as follows:
 
     env server (layer 1, provided)
         │  raw observation dict (joint_pos, eef pose, cameras, ...)
@@ -22,8 +22,8 @@ This package implements the runtime loop of the ACT / GR00T N1.7 switchable syst
 (``policy_name: astra.policy:AstraPolicy`` in ``astra/config/astra_eval.yml``). It owns all
 subsystems and runs the loop inside ``BasePolicy.eval()``.
 
-Status: skeleton. Classes initialise their state; behaviour methods raise ``NotImplementedError``
-and document what they must do. The offline training pipeline is not part of this package yet.
+Status: implemented and unit-tested against a fake env (``src/tests``); not yet run against the sim
+or with trained checkpoints. The offline training pipeline is not part of this package yet.
 """
 
 __version__ = "0.1.0"
