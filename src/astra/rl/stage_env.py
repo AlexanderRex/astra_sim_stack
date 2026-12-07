@@ -503,6 +503,10 @@ class Stage3Trace:
       *_part_tilt_deg   angle between the part's own z axis and world vertical (up or down)
       com_offset_local  centre of mass minus root origin in the part frame: the scorer measures the
                         centre of mass, the recorded scene states the root
+      base_*, rel_base_*, final_base_*   robot base (root) position relative to the box centre (m, env
+                        frame) and heading (deg, the root body's x axis, which is horizontal; the
+                        root body's y axis is vertical): at the start, the commanded release, the end
+      rel_eef_dx/dy     that arm's end effector relative to the box centre at the commanded release
     """
 
     RELEASE_MARGIN_M = 0.05
@@ -555,6 +559,16 @@ class Stage3Trace:
         x, y = q[:, 1], q[:, 2]
         return np.degrees(np.arccos(np.clip(1.0 - 2.0 * (x * x + y * y), -1.0, 1.0)))
 
+    def _base(self):
+        """Per env: base (root) x, y relative to the box centre (env frame) and heading in degrees."""
+        from astra.adapter.rotations import quat_to_matrix
+
+        data = self.env.unwrapped.scene["robot"].data
+        pos = (data.root_pos_w - self.env.unwrapped.scene.env_origins).detach().cpu().numpy().astype(np.float64)
+        rot = quat_to_matrix(data.root_quat_w.detach().cpu().numpy().astype(np.float64), "wxyz")
+        yaw = np.degrees(np.arctan2(rot[:, 1, 0], rot[:, 0, 0]))
+        return pos[:, 0] - self.box[0], pos[:, 1] - self.box[1], yaw
+
     @staticmethod
     def _tilt(rot) -> float:
         return float(np.degrees(np.arccos(np.clip(abs(rot[2, 2]), 0.0, 1.0))))
@@ -571,6 +585,7 @@ class Stage3Trace:
         self.prev = part.clone()
         self.t = 0
         tilt = self._robot_tilt()
+        bx, by, byaw = self._base()
         self.rec = [{
             "env": i, "robot_tilt_start_deg": round(float(tilt[i]), 2), "robot_tilt_max_deg": round(float(tilt[i]), 2),
             "arm": int(self.arm[i]), "grip_cmd_start": float(self.cmd0[i]),
@@ -581,6 +596,7 @@ class Stage3Trace:
             "best_still_run_s": 0.0, "_run": 0, "min_xy_excess": 1e9, "min_box_dx": None, "min_box_dy": None,
             "max_z_above_rim": -1e9, "grip_dist_start": float(g[i]), "grip_dist_max": float(g[i]),
             "release_step": None, "rel_cmd_step": None,
+            "base_dx": round(float(bx[i]), 4), "base_dy": round(float(by[i]), 4), "base_yaw_deg": round(float(byaw[i]), 2),
         } for i in range(e.num_envs)]
 
     def step(self, action: np.ndarray, obs) -> None:
@@ -598,6 +614,7 @@ class Stage3Trace:
         g = self._grip_dist(part).tolist()
         done = e.done.tolist()
         tilt = self._robot_tilt()
+        bx, by, byaw = self._base()
         self.t += 1
         for i, r in enumerate(self.rec):
             r["robot_tilt_max_deg"] = max(r["robot_tilt_max_deg"], round(float(tilt[i]), 2))
@@ -629,12 +646,15 @@ class Stage3Trace:
                          rel_eef_z_above_rim=float(eef_pos[i, arm, 2]) - rim,
                          rel_eef_tilt_x_deg=float(np.degrees(np.arccos(np.clip(er[2, 0], -1.0, 1.0)))),
                          rel_eef_tilt_vert_deg=float(np.degrees(np.arccos(np.clip(np.abs(er[2]).max(), 0.0, 1.0)))),
-                         max_speed_after_release=0.0)
+                         max_speed_after_release=0.0,
+                         rel_eef_dx=float(eef_pos[i, arm, 0]) - cx, rel_eef_dy=float(eef_pos[i, arm, 1]) - cy,
+                         rel_base_dx=float(bx[i]), rel_base_dy=float(by[i]), rel_base_yaw_deg=float(byaw[i]))
             elif r["rel_cmd_step"] is not None:
                 r["max_speed_after_release"] = max(r["max_speed_after_release"], speed[i])
             r.update(final_dx=dx, final_dy=dy, final_z_above_rim=z - rim, final_speed=speed[i],
                      final_grip_dist=g[i], steps=self.t, dropped=bool(e.dropped[i]),
-                     final_part_tilt_deg=self._tilt(rot[i]))
+                     final_part_tilt_deg=self._tilt(rot[i]), final_base_dx=float(bx[i]), final_base_dy=float(by[i]),
+                     final_base_yaw_deg=float(byaw[i]))
         if e.cfg.diag_episode_steps and self.t >= e.cfg.diag_episode_steps:
             self.flush()
 
