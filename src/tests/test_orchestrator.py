@@ -1,4 +1,4 @@
-"""Task orchestrator driven by scripted detector events (no classifier, no region calibration)."""
+"""Task orchestrator driven by scripted detector events (no classifier)."""
 
 from __future__ import annotations
 
@@ -88,8 +88,8 @@ def make(cfg=CFG, wipe_script=True):
     return orch, World(orch)
 
 
-def test_full_episode_reaches_done():
-    orch, w = make()
+def drive_to_wipe(orch, w):
+    """Stages 1-3: lid, extract (keep queue), pack."""
     # 1 LIFT_LID: grasp the handle, swing to 0.6, release, retract, lid stays open
     w.step(5)
     w.grasp()
@@ -109,13 +109,18 @@ def test_full_episode_reaches_done():
     w.release()
     w.step(30, move=(0, 0, 0.12))
     assert orch.stage == Stage.WIPE_CHAMBER, w.events()
+
+
+def test_full_episode_reaches_done():
+    orch, w = make()
+    drive_to_wipe(orch, w)
     # 4 WIPE_CHAMBER: grasp sponge, contact → script, 6 wipes, script done, put back, retract
     w.step(3)
     w.grasp()
     out = w.step(1, in_contact=True)
     assert out.event == OrchestratorEvent.ENTER_SCRIPT and out.active_arm == 1
     w.step(20, wipe_count=6)
-    orch.notify_script_done(6)
+    orch.notify_script_done()
     assert w.step(1, wipe_count=6).event == OrchestratorEvent.EXIT_SCRIPT
     w.base = dataclasses.replace(w.base, wipe_count=6)
     w.step(5)
@@ -183,10 +188,11 @@ def test_disabled_orchestrator_is_single_stage():
     assert out.stage == Stage.LIFT_LID and out.event == OrchestratorEvent.NONE
 
 
-def test_lid_estimate_prefers_vision_when_slipping():
-    ev = EventState(lid_tracking=True, lid_angle_kin=0.6, lid_slip=True)
+def test_lid_estimate_prefers_vision_after_sustained_disagreement():
+    ev = EventState(lid_tracking=True, lid_angle_kin=0.6)
     pred = StagePrediction(np.zeros(7), np.zeros(5), 0, 0, lid_open=0.3)
-    assert lid_open_estimate(ev, pred, {"vision": True}) == pytest.approx(0.3)
+    assert lid_open_estimate(ev, pred, {"vision": True}) == pytest.approx(0.6)
+    assert lid_open_estimate(ev, pred, {"vision": True, "lid_disagree_ticks": 10_000}) == pytest.approx(0.3)
     assert lid_open_estimate(ev, pred, {"vision": False}) == pytest.approx(0.6)
     assert lid_open_estimate(EventState(), pred, {"vision": False, "lid_last_estimate": 0.5}) == 0.5
     ctx = {"vision": True, "released_after_grasp": True, "dist_from_handle_m": 0.1, "lid_open_stable_ticks": 50,

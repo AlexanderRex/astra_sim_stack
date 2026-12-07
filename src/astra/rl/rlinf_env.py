@@ -22,6 +22,7 @@ hi = bf16(state) and lo = state - hi: hi survives the round trip exactly, lo los
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
 from typing import Any
@@ -163,7 +164,9 @@ def _make_astra_stage_env_class():
                 from astra.postprocess.safety import SafetyFilter
                 from astra.schema import load_schema
 
-                schema = load_schema(CONFIG_DIR / "schema.yaml")
+                # The RL env takes the service's 19-value action (base velocity, smoothed by the env),
+                # whatever form the shipped schema sends at run time.
+                schema = dataclasses.replace(load_schema(CONFIG_DIR / "schema.yaml"), sim_action_format="velocity19")
                 rt = load_runtime_config(CONFIG_DIR / "runtime.yaml")
                 adapters, safeties, codecs = [], [], []
                 for _ in range(self.num_envs):

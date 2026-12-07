@@ -79,7 +79,7 @@ class SafetyFilter:
         """
         closed_th = 0.5 * GRIPPER_CLOSED_RAD
         self.gripper_state = [bool(obs.gripper_raw[0] > closed_th), bool(obs.gripper_raw[1] > closed_th)]
-        self.prev_action = self._pose_action(obs) if obs.eef_base_valid else None
+        self.prev_action = self._pose_action(obs)
         self.clamp_count = 0
 
     def apply(self, model_action: np.ndarray, obs: CanonicalObs) -> tuple[np.ndarray, tuple[bool, bool], bool]:
@@ -160,19 +160,8 @@ class SafetyFilter:
         Returns:
             (23,) model-space action.
 
-        Raises:
-            RuntimeError: no pose is known (no FK, nothing commanded yet, no previous output).
         """
-        if obs.eef_base_valid and obs.eef_base_from_fk:
-            a = self._pose_action(obs)
-        elif self.prev_action is not None:
-            a = self.prev_action.copy()
-        elif obs.eef_base_valid:
-            a = self._pose_action(obs)
-        else:
-            raise RuntimeError(
-                "hold action: no base-frame EEF pose is known (set kinematics.urdf_path for forward kinematics)"
-            )
+        a = self._pose_action(obs)
         a[MODEL_GRIPPER] = [1.0 if c else 0.0 for c in self.gripper_state]
         a[MODEL_BASE_VEL] = 0.0
         return a.astype(np.float32)

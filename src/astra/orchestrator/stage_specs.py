@@ -33,18 +33,15 @@ Context keys used by the predicates (``ctx``, owned by the orchestrator, reset p
     control_hz               tick rate
     vision                   True when the stage classifier runs (otherwise vision terms are skipped
                              and the stability windows count plain ticks since the release)
-    regions                  True when region calibration is loaded (otherwise region tests pass)
     carry_arm                arm that grasped in this stage (or carried over from EXTRACT_COMPONENT)
     lift_m                   rise of the carrying EEF (base-frame z) since its grasp
-    release_region           region of the carrying EEF at its release
     dist_from_release_m      distance of the carrying EEF from its pose at the release
     ticks_since_release      ticks since that release (0 before it)
-    grasp_regions            regions of the grasps in this stage, in order
     lid_pushed_closed        CLOSE_LID: contact proxy fired with the lid estimate near closed
     lid_last_estimate        last lid estimate (carried across stages; the no-vision fallback)
     released_after_wipes     WIPE_CHAMBER: a release happened once wipe_count reached the target
-    script_contacts          WIPE_CHAMBER: press-dwell-lift cycles the scripted wipe completed
     wipe_target_count        detectors.wipe_target_count
+    wipe_script              the router has a scripted wipe for WIPE_CHAMBER
     enter_prob               classifier threshold
 
 Failure predicates return a short reason string when the stage attempt has failed (the orchestrator
@@ -92,11 +89,6 @@ def _stable_ticks(ctx: dict[str, Any]) -> int:
 
 def _free(ev: EventState) -> bool:
     return not ev.holding[0] and not ev.holding[1]
-
-
-def _region_is(ctx: dict[str, Any], region: str | None, name: str) -> bool:
-    """Region test that passes when no region calibration is loaded."""
-    return not ctx.get("regions") or region == name
 
 
 def _vision_ok(ctx: dict[str, Any], pred: StagePrediction, next_stage: int | None = None) -> bool:
@@ -155,8 +147,8 @@ def lid_open_estimate(ev: EventState, pred: StagePrediction, ctx: dict[str, Any]
 
     Functionality:
         - If ``ev.lid_tracking`` (a hand holds the handle): return ``ev.lid_angle_kin``; if vision
-          disagrees by more than ~0.2 for a sustained period (``ctx["lid_disagree_ticks"]``), or the
-          slip check fires, trust vision instead.
+          disagrees by more than ~0.2 for a sustained period (``ctx["lid_disagree_ticks"]``), trust
+          vision instead.
         - Otherwise: return ``pred.lid_open`` (vision), or without vision the last estimate
           (``ctx["lid_last_estimate"]``; the lid stays where it was let go).
 
@@ -174,7 +166,7 @@ def lid_open_estimate(ev: EventState, pred: StagePrediction, ctx: dict[str, Any]
         if vision:
             disagree = int(ctx.get("lid_disagree_ticks", 0))
             limit = int(round(_c(ctx, "lid_disagree_s") * float(ctx.get("control_hz", 50.0))))
-            if ev.lid_slip or disagree >= limit:
+            if disagree >= limit:
                 return float(pred.lid_open)
         return float(ev.lid_angle_kin)
     if vision:
@@ -240,17 +232,13 @@ def stage_failed_lift_lid(ev: EventState, pred: StagePrediction, ctx: dict[str, 
 def stage_complete_extract_part(ev: EventState, pred: StagePrediction, ctx: dict[str, Any]) -> bool:
     """EXTRACT_COMPONENT done: part held and lifted clear of the chamber rim (no release).
 
-    Evidence: ``holding`` True on the carrying arm, EEF z above rim height + margin (region test),
+    Evidence: ``holding`` True on the carrying arm, EEF risen ``extract_lift_m`` since the grasp,
     classifier agrees. Transition emits ADVANCE_KEEP_QUEUE (continuous carry into PACK_COMPONENT).
-    Without region calibration the rim test is a rise of ``extract_lift_m`` since the grasp.
     """
     arm = ctx.get("carry_arm")
     if arm is None or not ev.holding[arm]:
         return False
-    if ctx.get("regions"):
-        clear = ev.arm_regions[arm] != "chamber" and float(ctx.get("lift_m", 0.0)) >= 0.5 * _c(ctx, "extract_lift_m")
-    else:
-        clear = float(ctx.get("lift_m", 0.0)) >= _c(ctx, "extract_lift_m")
+    clear = float(ctx.get("lift_m", 0.0)) >= _c(ctx, "extract_lift_m")
     return clear and _vision_ok(ctx, pred, int(Stage.PACK_COMPONENT))
 
 
@@ -259,11 +247,10 @@ def stage_failed_extract_part(ev: EventState, pred: StagePrediction, ctx: dict[s
     return _empty_or_drop(ev, ctx, "part")
 
 
-def _released_and_clear(ev: EventState, ctx: dict[str, Any], region: str) -> bool:
+def _released_and_clear(ev: EventState, ctx: dict[str, Any]) -> bool:
     return (
         bool(ctx.get("released_after_grasp"))
         and _free(ev)
-        and _region_is(ctx, ctx.get("release_region"), region)
         and float(ctx.get("dist_from_release_m", 0.0)) >= _c(ctx, "retract_m")
     )
 
@@ -271,36 +258,33 @@ def _released_and_clear(ev: EventState, ctx: dict[str, Any], region: str) -> boo
 def stage_complete_pack_part(ev: EventState, pred: StagePrediction, ctx: dict[str, Any]) -> bool:
     """PACK_COMPONENT done: released above the empty box, retracted ≥ 10 cm, part seen in the box.
 
-    Evidence: release event with region == "empty_box", retract distance, ``pred.scene_ok`` high.
-    The sim requires no robot contact, so the retract is part of the condition.
+    Evidence: release event, retract distance, ``pred.scene_ok`` high. The sim requires no robot
+    contact, so the retract is part of the condition.
     """
-    return _released_and_clear(ev, ctx, "empty_box") and _vision_ok(ctx, pred, int(Stage.WIPE_CHAMBER))
+    return _released_and_clear(ev, ctx) and _vision_ok(ctx, pred, int(Stage.WIPE_CHAMBER))
 
 
 def stage_failed_pack_part(ev: EventState, pred: StagePrediction, ctx: dict[str, Any]) -> str | None:
-    """Part dropped on the way, or released outside the box."""
-    reason = _empty_or_drop(ev, ctx, "part")
-    if reason:
-        return reason
-    if ctx.get("regions") and ctx.get("released_after_grasp") and ctx.get("release_region") != "empty_box":
-        return f"released over {ctx.get('release_region')}, not the empty box"
-    return None
+    """Empty grasp or the part dropped on the way."""
+    return _empty_or_drop(ev, ctx, "part")
 
 
 def stage_complete_wipe(ev: EventState, pred: StagePrediction, ctx: dict[str, Any]) -> bool:
     """WIPE_CHAMBER done: ≥ wipe_target_count qualified contacts and the sponge put back on the table.
 
-    Evidence: ``ev.wipe_count >= wipe_target_count`` (margin over the sim's 5), then a release with
-    region == "table". The task rules require the sponge back on the tabletop (any position); left
+    Evidence: ``ev.wipe_count >= wipe_target_count`` (margin over the sim's 5), then a release and
+    retract. The task rules require the sponge back on the tabletop (any position); left
     in the chamber or dropped on the floor does not count, and in the chamber it would also block
     the replacement part. The sim flag does not test this, so the orchestrator has to.
-    Without a contact proxy (no FK) the scripted wipe's completed presses count instead.
     """
-    target = int(ctx.get("wipe_target_count", 6))
-    count = ev.wipe_count if ev.contact_available else max(ev.wipe_count, int(ctx.get("script_contacts", 0)))
-    if count < target or not ctx.get("released_after_wipes"):
+    if not wipes_counted(ev, ctx) or not ctx.get("released_after_wipes"):
         return False
-    return _released_and_clear(ev, ctx, "table")
+    return _released_and_clear(ev, ctx)
+
+
+def wipes_counted(ev: EventState, ctx: dict[str, Any]) -> bool:
+    """Enough qualified wipe contacts (the detectors' contact proxy)."""
+    return ev.wipe_count >= int(ctx.get("wipe_target_count", 6))
 
 
 def stage_failed_wipe(ev: EventState, pred: StagePrediction, ctx: dict[str, Any]) -> str | None:
@@ -311,23 +295,14 @@ def stage_failed_wipe(ev: EventState, pred: StagePrediction, ctx: dict[str, Any]
 def stage_complete_place_replacement(ev: EventState, pred: StagePrediction, ctx: dict[str, Any]) -> bool:
     """PLACE_REPLACEMENT done: new part released above the chamber, retracted, seen seated.
 
-    Evidence: release with region == "chamber", retract, ``pred.scene_ok`` high. A grasp in the
-    ``empty_box`` region during this stage means the wrong part → retry.
+    Evidence: release, retract, ``pred.scene_ok`` high.
     """
-    return _released_and_clear(ev, ctx, "chamber") and _vision_ok(ctx, pred, int(Stage.CLOSE_LID))
+    return _released_and_clear(ev, ctx) and _vision_ok(ctx, pred, int(Stage.CLOSE_LID))
 
 
 def stage_failed_place_replacement(ev: EventState, pred: StagePrediction, ctx: dict[str, Any]) -> str | None:
-    """Empty grasp, drop, the old part picked from the empty box, or released outside the chamber."""
-    reason = _empty_or_drop(ev, ctx, "part")
-    if reason:
-        return reason
-    if ctx.get("regions"):
-        if "empty_box" in (ctx.get("grasp_regions") or []):
-            return "grasped in the empty box (old part)"
-        if ctx.get("released_after_grasp") and ctx.get("release_region") != "chamber":
-            return f"released over {ctx.get('release_region')}, not the chamber"
-    return None
+    """Empty grasp or the part dropped."""
+    return _empty_or_drop(ev, ctx, "part")
 
 
 def stage_complete_close_lid(ev: EventState, pred: StagePrediction, ctx: dict[str, Any]) -> bool:

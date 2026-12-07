@@ -13,8 +13,9 @@ Pipeline per tick
    image shape/dtype. On failure reuse the last valid observation and count invalid ticks.
 3. **Canonicalize**: build the 34-D state from joint angles and the observed EEF poses:
    ``[left_arm_q | right_arm_q | gripper | left_eef_world | right_eef_world]``. Gripper positions
-   are read from ``joint_pos`` by index (``gripper_pos`` holds the same two joints). Forward kinematics is not needed for the state; it fills the base-frame EEF
-   fields of ``CanonicalObs`` for the detectors and the hold action.
+   are read from ``joint_pos`` by index (``gripper_pos`` holds the same two joints). Forward
+   kinematics (``GalbotCalibration.arm_transforms``) is not needed for the state; it fills the
+   base-frame EEF fields of ``CanonicalObs`` for the detectors and the hold action.
 4. **Buffer**: push into the history buffer (sim-time indexed).
 5. **Views**: ACT view, GR00T view, classifier window on request.
 
@@ -45,10 +46,6 @@ If only the images fail (blank frames after reset, a missing camera), the fresh 
 kept and the images of the last valid observation are reused. If the proprioception fails (NaN/Inf),
 the whole last valid observation is repeated with the new tick. Either way the result is flagged
 ``valid=False`` and counts toward ``needs_hold``.
-
-Without a URDF (``kinematics.urdf_path: null``) the base-frame EEF fields repeat the last commanded
-pose from ``obs["actions"]`` (``eef_base_from_fk`` False); right after reset that command is all
-zeros, so ``eef_base_valid`` is False until a pose has been sent.
 """
 
 from __future__ import annotations
@@ -61,15 +58,13 @@ import numpy as np
 from robofinals.distributed.chamber_schema import JOINT_DEFAULT_POS
 
 from astra.adapter.history import HistoryBuffer
-from astra.adapter.kinematics import ForwardKinematics
 from astra.adapter.rotations import matrix_to_rot6d, quat_to_matrix
 from astra.adapter.views import ActViewBuilder, ClassifierViewBuilder, Gr00tViewBuilder
+from astra.perception.galbot import GalbotCalibration
 from astra.schema import Schema
 from astra.types import (
     CAMERA_NAMES,
     CONTROL_HZ,
-    SIM_LEFT_EEF,
-    SIM_RIGHT_EEF,
     STATE_DIM,
     ActView,
     CanonicalObs,
@@ -90,7 +85,7 @@ class ObservationAdapter:
     Attributes:
         schema: resolved schema.
         cfg: ``runtime.yaml: adapter`` section.
-        fk: forward kinematics for base-frame EEF poses.
+        fk: Galbot kinematic model (``perception/galbot_calibration.json``) for base-frame EEF poses.
         history: ring buffer of recent CanonicalObs.
         act_views / groot_views / classifier_views: view builders.
         tick: control ticks since reset.
@@ -104,7 +99,7 @@ class ObservationAdapter:
     def __init__(self, schema: Schema, cfg: dict[str, Any], use_stage_conditioning: bool = True) -> None:
         self.schema = schema
         self.cfg = cfg
-        self.fk = ForwardKinematics(schema)
+        self.fk = GalbotCalibration()
         self.history = HistoryBuffer(cfg.get("history_seconds", 3.0), schema.control_hz or CONTROL_HZ)
         self.act_views = ActViewBuilder(schema, tuple(cfg.get("act_image_hw", (224, 224))), use_stage_conditioning)
         self.act_views.interpolation = str(cfg.get("act_resize_interpolation", "area"))
@@ -122,15 +117,11 @@ class ObservationAdapter:
 
     # ------------------------------------------------------------------ lifecycle
     def load(self) -> None:
-        """One-time setup: load the FK chains (``self.fk.load()``) and check camera specs.
+        """One-time setup: check camera specs.
 
         Raises:
-            RuntimeError: if the robot description cannot be loaded.
+            RuntimeError: if the schema lacks a camera.
         """
-        try:
-            self.fk.load()
-        except (FileNotFoundError, ValueError) as exc:
-            raise RuntimeError(f"forward kinematics: {exc}") from exc
         missing = [c for c in CAMERA_NAMES if c not in self.schema.cameras]
         if missing:
             raise RuntimeError(f"schema has no camera spec for {missing}")
@@ -277,8 +268,8 @@ class ObservationAdapter:
             - arm q / gripper: ``joint_pos[schema.state_joint_groups[...]]``;
             - world EEF groups: ``eef_pos`` + rot6d (rows) of ``eef_quat`` read in
               ``schema.obs_quat_order``;
-            - ``eef_base_*``: ``fk.compute(joint_pos)``, for the detectors and the hold action
-              (without FK: the last commanded pose);
+            - ``eef_base_*``: ``fk.arm_transforms(joint_pos)`` (arm_link7 in the base frame, the
+              DiffIK command frame), for the detectors and the hold action;
             - images: rename env keys to "head", "left_wrist", "right_wrist";
             - t = tick / control_hz.
 
@@ -302,12 +293,7 @@ class ObservationAdapter:
         gripper_ids = self.schema.state_joint_groups.get("gripper")
         gripper_raw = jp[gripper_ids].astype(np.float32) if gripper_ids is not None else np.zeros(2, np.float32)
 
-        if self.fk.available:
-            base_pos, base_rot = self.fk.compute(jp)
-            base_valid, from_fk = True, True
-        else:
-            base_pos, base_rot, base_valid = _pose_from_command(last_action, self.schema.action_quat_order)
-            from_fk = False
+        base = self.fk.arm_transforms(jp)
 
         images = {name: flat[spec.obs_key] for name, spec in self.schema.cameras.items() if spec.obs_key in flat}
         return CanonicalObs(
@@ -318,13 +304,11 @@ class ObservationAdapter:
             joint_pos=jp.astype(np.float32),
             joint_vel=np.asarray(flat["joint_vel"], dtype=np.float32),
             gripper_raw=gripper_raw,
-            eef_base_pos=base_pos,
-            eef_base_rotmat=base_rot,
+            eef_base_pos=base[:, :3, 3],
+            eef_base_rotmat=base[:, :3, :3],
             last_action=last_action,
             valid=True,
             issues=[],
-            eef_base_valid=base_valid,
-            eef_base_from_fk=from_fk,
         )
 
     def _sanitize(self, flat: dict[str, Any]) -> dict[str, Any]:
@@ -408,21 +392,3 @@ def _to_hwc_uint8(img: np.ndarray) -> np.ndarray:
             f = f * 255.0
         img = np.clip(np.rint(f), 0, 255).astype(np.uint8)
     return np.ascontiguousarray(img)
-
-
-def _pose_from_command(action: np.ndarray, quat_order: str) -> tuple[np.ndarray, np.ndarray, bool]:
-    """Base-frame EEF poses from the last commanded sim action; invalid if a quaternion is ~0."""
-    pos = np.zeros((2, 3), dtype=np.float64)
-    rot = np.tile(np.eye(3), (2, 1, 1))
-    if action.shape[0] < 14:
-        return pos, rot, False
-    valid = True
-    for i, sl in enumerate((SIM_LEFT_EEF, SIM_RIGHT_EEF)):
-        a = np.asarray(action[sl], dtype=np.float64)
-        q = a[3:7]
-        if not np.all(np.isfinite(a)) or np.linalg.norm(q) < 0.5:
-            valid = False
-            continue
-        pos[i] = a[0:3]
-        rot[i] = quat_to_matrix(q, quat_order)
-    return pos, rot, valid

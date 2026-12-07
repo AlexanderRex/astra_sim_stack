@@ -6,10 +6,11 @@ import importlib.util
 
 import numpy as np
 import pytest
-from fakes import LEFT_ARM, RIGHT_ARM, ref_fk, write_test_urdf
+from fakes import LEFT_ARM, RIGHT_ARM
+from robofinals.distributed.chamber_schema import JOINT_DEFAULT_POS, JOINT_NAMES
 
 from astra.adapter import rotations as R
-from astra.adapter.kinematics import ForwardKinematics
+from astra.perception.galbot import GalbotCalibration
 from astra.schema import check_runtime_rates, schema_from_dict
 from astra.types import STATE_DIM
 
@@ -19,6 +20,8 @@ from conftest import REPO
 def test_schema_resolves_state_layout(schema):
     assert list(schema.state_joint_groups["left_arm_q"]) == LEFT_ARM
     assert list(schema.state_joint_groups["right_arm_q"]) == RIGHT_ARM
+    assert list(schema.state_joint_groups["gripper"]) == [65, 69]
+    assert len(schema.joint_names) == 77 and schema.joint_index["left_arm_joint1"] == 50
     assert schema.eef_world_groups == {"left_eef_world": 0, "right_eef_world": 1}
     assert sum(s.stop - s.start for s in schema.state_slices.values()) == STATE_DIM
     assert schema.cameras["head"].hw == (480, 640)
@@ -26,14 +29,15 @@ def test_schema_resolves_state_layout(schema):
 
 def test_schema_rejects_bad_layouts(schema):
     raw = dict(schema.raw)
-    bad = dict(raw, state={**raw["state"], "gripper": {"joint_ids": [65], "dim": 2}})
+    bad = dict(raw, state={**raw["state"], "gripper": {"joints": ["left_gripper_joint"], "dim": 2}})
     with pytest.raises(ValueError, match="joints, dim"):
         schema_from_dict(bad)
+    unknown = dict(raw, state={**raw["state"], "gripper": {"joints": ["left_gripper", "right_gripper"], "dim": 2}})
+    with pytest.raises(ValueError, match="unknown joints"):
+        schema_from_dict(unknown)
     swapped = dict(raw, state={k: raw["state"][k] for k in reversed(list(raw["state"]))})
     with pytest.raises(ValueError, match="in this order"):
         schema_from_dict(swapped)
-    with pytest.raises(ValueError, match="duplicate"):
-        schema_from_dict(dict(raw, joint_names=["a", "a"]))
     with pytest.raises(ValueError, match="action_quat_order"):
         schema_from_dict(dict(raw, action_quat_order="zyxw"))
 
@@ -92,33 +96,30 @@ def test_hemisphere_and_angles(rng):
                                R.rotvec_to_matrix(rv), atol=1e-9)
 
 
-def test_forward_kinematics_against_reference(schema, tmp_path, rng):
-    urdf = write_test_urdf(tmp_path / "robot.urdf")
-    schema.kinematics = dict(schema.kinematics, urdf_path=str(urdf), joint_ids={"leg_joint1": 0},
-                             tool_offset_pos=[0.0, 0.0, 0.05])
-    fk = ForwardKinematics(schema)
-    fk.load()
-    assert fk.available
-    for _ in range(5):
-        jp = rng.uniform(-1, 1, size=77)
-        pos, rot = fk.compute(jp)
-        for i, side in enumerate(("left", "right")):
-            ref = ref_fk(jp, side)
-            tool = np.eye(4)
-            tool[2, 3] = 0.05
-            ref = ref @ tool
-            np.testing.assert_allclose(pos[i], ref[:3, 3], atol=1e-12)
-            np.testing.assert_allclose(rot[i], ref[:3, :3], atol=1e-12)
+# A recorded demo frame with the arms nearly still (one teleoperated batch-4 episode, step 3162):
+# absolute joint angles and the arm poses commanded at that step (base frame, xyzw).
+DEMO_JOINTS = {
+    "leg_joint1": 0.928121, "leg_joint2": 2.499568, "leg_joint3": 1.560216, "leg_joint4": -0.000172,
+    "leg_joint5": 0.000294,
+    "left_arm_joint1": 0.983061, "left_arm_joint2": -1.56618, "left_arm_joint3": -0.995264,
+    "left_arm_joint4": -2.329736, "left_arm_joint5": -0.13135, "left_arm_joint6": 0.691492,
+    "left_arm_joint7": 0.516653,
+    "right_arm_joint1": -0.391234, "right_arm_joint2": -0.278849, "right_arm_joint3": -0.555195,
+    "right_arm_joint4": 2.117257, "right_arm_joint5": 1.377528, "right_arm_joint6": 0.171755,
+    "right_arm_joint7": 0.526511,
+}
+DEMO_COMMAND = np.array([
+    [0.253944, 0.32754, 1.274338, 0.061647, 0.99312, -0.017943, 0.097934],
+    [0.256811, -0.437772, 1.274365, -0.049128, -0.983547, 0.150423, 0.087151],
+])
 
 
-def test_forward_kinematics_needs_leg_indices(schema, tmp_path):
-    urdf = write_test_urdf(tmp_path / "robot.urdf")
-    schema.kinematics = dict(schema.kinematics, urdf_path=str(urdf), joint_ids={})
-    with pytest.raises(ValueError, match="leg_joint1"):
-        ForwardKinematics(schema).load()
-
-
-def test_forward_kinematics_off_without_urdf(schema):
-    fk = ForwardKinematics(schema)
-    fk.load()
-    assert not fk.available
+def test_forward_kinematics_matches_a_recorded_command():
+    """FK of arm_link7 lands on the DiffIK command of a still demo frame (same frame, same quaternion order)."""
+    jp = np.asarray(JOINT_DEFAULT_POS, dtype=np.float64).copy()
+    for name, value in DEMO_JOINTS.items():
+        jp[JOINT_NAMES.index(name)] = value
+    T = GalbotCalibration().arm_transforms(jp)
+    for i in (0, 1):
+        assert np.linalg.norm(T[i, :3, 3] - DEMO_COMMAND[i, :3]) < 0.01
+        assert np.degrees(R.rotation_angle_between(T[i, :3, :3], R.quat_to_matrix(DEMO_COMMAND[i, 3:], "xyzw"))) < 4.0

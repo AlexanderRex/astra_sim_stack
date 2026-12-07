@@ -46,8 +46,7 @@ orchestrator:
   lid_disagree_th: 0.2               # kinematic vs vision lid angle gap that counts as a slipping grasp
   lid_disagree_s: 1.0                # ... sustained this long → trust vision
   retract_m: 0.10                    # stages 3-5: hand must move this far from where it released
-  extract_lift_m: 0.10               # stage 2: part lifted this far since the grasp (without regions)
-  script_enter_hold_s: 2.0           # WIPE_CHAMBER without regions and contact proxy: hold the sponge this long before the script
+  extract_lift_m: 0.10               # stage 2: part lifted this far since the grasp
   # TEMPORARY test aid, never in a submission: advance on the sim's own stage flags, read from the
   # evaluation service's live events.jsonl (orchestrator/sim_stage_oracle.py).
   sim_stage_oracle:
@@ -63,9 +62,6 @@ detectors:
   wipe_dwell_s: 0.75                 # > sim's 0.5 s requirement
   wipe_break_s: 0.1                  # contact must be off this long before the next one counts
   wipe_target_count: 6               # > sim's 5 contacts
-  lid_slip_threshold_m: 0.03         # holding EEF this far off the hinge arc → kinematic lid estimate unreliable
-  hinge_calibration: null            # YAML with lid hinge axis (base frame), fitted offline from demos
-  regions_calibration: null          # YAML with region centres / radii (base frame); null = region tests off
 
 router:
   default_source: act
