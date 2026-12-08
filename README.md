@@ -34,12 +34,19 @@ Versions and image names are in [`docker/versions.env`](docker/versions.env).
 
 Prepare dataset metadata by using `compute_stage_flags.py` script. The script goes through all recorded robot demos and works out, for every moment in each one, how much of the task the robot has finished so far. The task has six steps:
 
-- open the lid
-- lift the old part out
-- put it in the box
-- wipe the inside of the chamber with the sponge
-- put the new part in
-- close the lid
+- Lift the chamber top
+- Extract the old part from the chamber
+- Pack the old part into the box
+- Pick up the sponge
+- Wipe left wall
+- Wipe right wall
+- Wipe floor
+- Wipe near wall
+- Wipe far wall
+- Put the sponge down
+- Unbox the new part and place it in the chamber
+- Close and lock the chamber
+- Done
 
 The script can't rerun the simulator, so it looks at where the lid, the two parts and the sponge are in each frame. From that it decides when each step counts as done, using the same rules the simulator's task uses (for example, "lid open and not moving for 1 second").
 It saves those per-frame progress labels to files. Dataset converter then attaches them to the training data, so the model knows which stage of the task it's in.
@@ -58,17 +65,21 @@ uv run scripts/convert_dataset.py --self-test
 ```
 Convert data
 ```bash
-uv run scripts/convert_dataset.py <ORIGINAL_DS_PATH> <CONVERTED_DS_PATH> --workers 4
+uv run --script scripts/compute_stage_flags.py <RAW_DIR> <OUT>.work --batches batch4 --workers 4
+```
+```bash
+uv run --script scripts/convert_dataset.py <RAW_DIR> <OUT> --holdout-out <OUT>_val --holdout 25 --workers 4
 ```
 
 Put the final dataset together from the cases already converted, adding the step-by-step labels (which part of the task each moment belongs to).
 ```bash
-uv run scripts/convert_dataset.py <ORIGINAL_DS_PATH> <CONVERTED_DS_PATH> --merge-only
+uv run --script scripts/convert_dataset.py <RAW_DIR> <OUT> --holdout-out <OUT>_val --holdout 25 --merge-only
 ```
 
 Check the result:
 ```bash
-uv run scripts/validate_lerobot_v21.py <CONVERTED_DS_PATH>
+uv run --script scripts/validate_lerobot_v21.py <OUT> --check-videos
+uv run --script scripts/validate_lerobot_v21.py <OUT>_val --check-videos
 
 ```
 ## Policy
