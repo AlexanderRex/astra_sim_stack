@@ -17,3 +17,7 @@ scripts/run_standalone_stage.sh 4 --trials 5
 ```
 
 Native scores and policy traces are saved under `third_party/task_repo/eval_result`.
+
+## Recovery check
+
+In one fixed-start fault-injection episode, the gripper opened after the floor wipe. The robot found and regrasped the sponge, then recovered it a second time after a slip at the right wall. It completed all five contacts and verified the tabletop return at 152.38 simulated seconds. The sponge was still on the table at the 170-second observation. This check covered the recovery sequence in a single episode.
