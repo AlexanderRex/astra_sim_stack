@@ -12,6 +12,8 @@ from .galbot import GalbotCalibration, read_sensors
 TABLE_SIZE = (1.80, 1.20)
 CHAMBER_SIZE = (.70, .722, .414)
 CHAMBER_BOTTOM_TO_ORIGIN = .23174
+# Offset from the table center to the chamber center in tabletop axes.
+TABLE_TO_CHAMBER = np.array([-.522, -.258])
 # A hypothesis is scored when this share of the enclosure is in the frame, so the true pose can win
 # while it is cut off. The winner is reported only when ACCEPT_VISIBLE of it is in the frame: a
 # cut-off view fixes the pose too loosely (errors of 8-22 cm against 1-5 cm on recorded frames).
@@ -62,9 +64,9 @@ def _rect(center, axes, length, width):
     return center + (corners * [length / 2, width / 2]) @ axes
 
 
-def _table_masks(rgb):
+def _table_masks(rgb, *, white_min=217):
     red, green, blue = rgb.astype(np.int16).transpose(2, 0, 1)
-    bright = (np.minimum(np.minimum(red, green), blue) > 217) & (np.abs(blue - red) < 21)
+    bright = (np.minimum(np.minimum(red, green), blue) > white_min) & (np.abs(blue - red) < 21)
     blue_floor = (blue - red > 16) & (blue - green > 6) & (red < 175)
     return bright, blue_floor
 
@@ -114,6 +116,17 @@ def _edge_support(corners, camera, height, bright, floor):
 
 def _table(rgb, camera, height):
     bright, floor = _table_masks(rgb)
+    table = _fit_table(rgb, camera, height, bright, floor)
+    if table is not None:
+        return table
+    # A shadowed tabletop may have no edge pixels above the usual white
+    # threshold. Keep the usual fit when present to avoid picking up metal
+    # reflections and the forearms as tabletop.
+    bright, _ = _table_masks(rgb, white_min=192)
+    return _fit_table(rgb, camera, height, bright, floor)
+
+
+def _fit_table(rgb, camera, height, bright, floor):
     edges = _table_edges(rgb, camera, height, bright, floor)
     best = None
     grid = np.stack(np.meshgrid(np.linspace(-.78, .78, 11), np.linspace(-.49, .49, 9)), axis=-1).reshape(-1, 2)
@@ -252,12 +265,17 @@ def _roof_material_support(mask, polygon):
     return float(mask[y[visible], x[visible]].mean())
 
 
-def _chamber(rgb, camera, table):
+def _chamber(rgb, camera, table, *, search_radius=1.04):
     pixels = rgb.astype(np.int16)
     chroma = np.ptp(pixels, axis=2)
     value = np.mean(pixels, axis=2)
     neutral = (chroma < 27) & (value < 233)
-    roof_material = (chroma < 26) & (value >= 140) & (value < 237)
+    # The head camera sees the lid from dark to clipped white under the room lights.
+    # Keep the narrower material test on wrist views, where table and arm reflections
+    # can fit the roof outline without showing the chamber.
+    roof_material = (chroma < 26) & (value >= 35)
+    if camera.name != "head":
+        roof_material &= (value >= 140) & (value < 237)
     # A dark panel may have the same luminance as the surroundings. Use two
     # material hypotheses and require the image edges to support the projection.
     mask = np.stack([neutral & (value >= 24), neutral & (value >= 130)], axis=-1).astype(np.uint8)
@@ -281,11 +299,14 @@ def _chamber(rgb, camera, table):
             return
         if _roof_material_support(roof_material, roof_poly) < .80:
             return
+        roof_edges = _line_support(edge_distance, roof_poly)
+        if roof_edges < .48:
+            return
         hull = _silhouette(camera, center, frame, plane, CHAMBER_SIZE)
         score = _silhouette_score(mask, edge_distance, hull)
         if score < .36:
             return
-        score = .77 * score + .23 * _line_support(edge_distance, roof_poly)
+        score = .60 * score + .40 * roof_edges
         if score > best[0]:
             best = score, center, yaw, hull
 
@@ -309,7 +330,7 @@ def _chamber(rgb, camera, table):
                 mid = metric.mean(axis=0) + sign * .35 * normal
                 for offset in (-.09, 0, .09):
                     center = mid + offset * direction
-                    if np.linalg.norm(center - origin) < 1.04:
+                    if np.linalg.norm(center - origin) < search_radius:
                         consider(center, yaw)
     if best[0] < .46:
         return None
@@ -331,10 +352,52 @@ def _chamber(rgb, camera, table):
                      float(yaw % period), period, score, camera.name, hull.tolist())
 
 
+def _table_from_chamber(rgb, camera, table, chamber):
+    # Where the chamber masks the tabletop, compare the four possible table
+    # outlines around its measured roof. The fixture offset is only a prior.
+    poses = []
+    for yaw in chamber.yaw_rad + np.arange(4) * (math.pi / 2):
+        axes = _axes(yaw)
+        center = np.asarray(chamber.base_xyz_m[:2]) - TABLE_TO_CHAMBER @ axes
+        yaw_error = abs((yaw - table.yaw_rad + math.pi / 2) % math.pi - math.pi / 2)
+        if np.linalg.norm(center - table.base_xyz_m[:2]) < .16 and yaw_error < .16:
+            return None
+        poses.append((center, yaw))
+
+    bright, floor = _table_masks(rgb, white_min=192)
+    height = table.base_xyz_m[2]
+    # A small translation lets the projected edges correct roof-fit error.
+    offsets = np.array([(x, y) for x in (-.045, 0., .045) for y in (-.045, 0., .045)])
+    matches = []
+    for origin, yaw in poses:
+        axes = _axes(yaw)
+        best = None
+        for offset in offsets:
+            center = origin + offset @ axes
+            corners = _rect(center, axes, *TABLE_SIZE)
+            supports = _edge_support(corners, camera, height, bright, floor)
+            if np.max(np.minimum(supports, np.roll(supports, 1))) < .11:
+                continue
+            score = float(supports.mean() - .45 * np.linalg.norm(offset))
+            if best is None or score > best[0]:
+                best = (score, center, yaw, corners)
+        if best is not None:
+            matches.append(best)
+    matches.sort(key=lambda match: match[0], reverse=True)
+    if not matches or (len(matches) > 1 and matches[0][0] - matches[1][0] < .08):
+        return None
+    score, center, yaw, corners = matches[0]
+    pixels = camera.project(np.c_[corners, np.full(4, height)])
+    if not np.isfinite(pixels).all():
+        return None
+    return Detection("table", (*map(float, center), height), yaw % math.pi, math.pi,
+                     score + .22, camera.name, pixels.tolist())
+
+
 def _sponge(rgb, camera, table):
     red, green, blue = rgb.astype(np.int16).transpose(2, 0, 1)
     mask = (green - red > 18) & (blue - red > 12) & (green > 85) & (blue - green < 9)
-    count, _, stats, centroids = cv2.connectedComponentsWithStats(mask.astype(np.uint8))
+    count, labels, stats, centroids = cv2.connectedComponentsWithStats(mask.astype(np.uint8))
     plane = table.base_xyz_m[2] + .011
     table_center = np.array(table.base_xyz_m[:2])
     axes = _axes(table.yaw_rad)
@@ -346,11 +409,16 @@ def _sponge(rgb, camera, table):
         xyz = camera.pixels_on_plane([centroids[i]], plane)[0]
         if not np.isfinite(xyz).all() or not np.all(np.abs(axes @ (xyz[:2] - table_center)) < np.array(TABLE_SIZE) / 2):
             continue
-        rim = [[int(px), int(py)] for px, py in ((x, y), (x + w, y), (x + w, y + h), (x, y + h))]
-        rect = camera.pixels_on_plane(rim, plane)
-        extent = np.ptp(rect[:, :2], axis=0)
-        if not .045 < np.max(extent) < .20 or np.min(extent) > .14:
+        # Measure the actual component on the table plane. At a shallow
+        # viewing angle the corners of its pixel bounding box overstate its size.
+        rows, cols = np.nonzero(labels[y:y + h, x:x + w] == i)
+        points = camera.pixels_on_plane(np.c_[x + cols, y + rows], plane)[:, :2]
+        if not np.isfinite(points).all():
             continue
+        _, extent, _ = cv2.minAreaRect(points.astype(np.float32))
+        if not .045 < max(extent) < .20 or min(extent) > .14:
+            continue
+        rim = [[int(px), int(py)] for px, py in ((x, y), (x + w, y), (x + w, y + h), (x, y + h))]
         score = float(area / (w * h))
         if candidate is None or score > candidate.score:
             candidate = Detection("sponge", tuple(map(float, xyz)), None, None, score, camera.name, rim)
@@ -381,13 +449,26 @@ class WorkbenchLocalizer:
         if not tables:
             return {}
         table = max(tables, key=lambda item: item.score)
+        chambers = [hit for name, rgb in images.items() if (hit := _chamber(rgb, cameras[name], table)) is not None]
+        chamber = max(chambers, key=lambda hit: hit.score, default=None)
+        if "head" in images:
+            head = images["head"]
+            camera = cameras["head"]
+            recovered = None if chamber is None else _table_from_chamber(head, camera, table, chamber)
+            if chamber is None or recovered is not None:
+                # The usual search can miss the far roof edge when the
+                # tabletop fit has put its center on the wrong side.
+                anchor = _chamber(head, camera, table, search_radius=1.35)
+                if anchor is not None and (alternate := _table_from_chamber(head, camera, table, anchor)) is not None:
+                    chamber, recovered = anchor, alternate
+            if recovered is not None:
+                table = recovered
         result = {"table": table}
-        for detector in (_chamber, _sponge):
-            candidates = [hit for name, rgb in images.items()
-                          if (hit := detector(rgb, cameras[name], table)) is not None]
-            if candidates:
-                hit = max(candidates, key=lambda item: item.score)
-                result[hit.name] = hit
+        if chamber is not None:
+            result["chamber"] = chamber
+        sponges = [hit for name, rgb in images.items() if (hit := _sponge(rgb, cameras[name], table)) is not None]
+        if sponges:
+            result["sponge"] = max(sponges, key=lambda hit: hit.score)
         return result
 
     def from_observation(self, observation):
