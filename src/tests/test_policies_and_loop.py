@@ -6,6 +6,7 @@ import json
 
 import numpy as np
 import pytest
+import torch
 import yaml
 from fakes import FakeEnv
 from test_postprocess import canon, model_action
@@ -198,6 +199,50 @@ def test_eval_legacy_wheels_format(tmp_path, rng):
     acts = np.stack(env.actions)
     assert acts.shape == (5, 20)
     np.testing.assert_allclose(acts[:, 16:20], np.tile([0.2, 0.2, 0.2, 0.2], (5, 1)), atol=1e-6)
+
+
+def test_grpc_batch_resets_only_completed_environments(tmp_path, rng, monkeypatch):
+    from grpc_runner import run_astra_episodes
+
+    class BatchedEnv:
+        def __init__(self):
+            self.slots = [FakeEnv(rng), FakeEnv(rng)]
+            self.observation = self.batch()
+            self.actions = []
+
+        def batch(self):
+            first, second = [slot.first_obs()["policy"] for slot in self.slots]
+            return {"policy": {key: torch.cat((first[key], second[key])) for key in first},
+                    "embodiment_general_obs": {}}
+
+        def final_observation(self, index):
+            return self.finals[index]
+
+        def step(self, actions):
+            self.actions.append(actions.copy())
+            step = len(self.actions)
+            self.step_applied = step != 2
+            self.finals = [slot.first_obs() for slot in self.slots]
+            finished = 0 if step < 3 else 1
+            self.slots[finished] = FakeEnv(rng)
+            return self.batch(), torch.tensor([step == 1, step == 3]), torch.tensor([step == 2, False])
+
+    usr = write_configs(tmp_path)
+    usr.update(env_cfg={"num_envs": 2}, test_num=3)
+    monkeypatch.chdir(tmp_path)
+    policy = make_policy(usr)
+    env = BatchedEnv()
+    run_astra_episodes(policy, env, usr)
+
+    assert np.asarray(env.actions).shape == (3, 2, 20)
+    assert not np.allclose(env.actions[0][0], env.actions[0][1])  # each uses its own observations
+    assert not np.allclose(env.actions[0][0], env.actions[1][0])  # slot 0 restarted
+    np.testing.assert_array_equal(env.actions[1][1], env.actions[2][1])  # rejected Step never advanced slot 1
+    first = json.loads((tmp_path / "eval_result/env_0/test_0/astra_episode.json").read_text())
+    second = json.loads((tmp_path / "eval_result/env_1/test_0/astra_episode.json").read_text())
+    assert first["ticks"] == 1
+    assert second["ticks"] == 2
+    assert (tmp_path / "eval_result/env_0/test_1/astra_episode.json").is_file()
 
 
 def test_eval_rejects_a_wrong_rate(tmp_path, rng):

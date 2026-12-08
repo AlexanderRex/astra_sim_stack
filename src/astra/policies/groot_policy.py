@@ -121,6 +121,8 @@ class Gr00tPolicyBackend(PolicyBackend):
             TimeoutError: server did not answer within ``server_wait_s`` (server mode).
             ValueError: modality config does not match the schema.
         """
+        if self.loaded:
+            return
         if self.server:
             from astra.policies.groot_client import GrootServerClient
 
