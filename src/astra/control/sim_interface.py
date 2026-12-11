@@ -21,41 +21,49 @@ physics step, physics 200 Hz, decimation 4):
 Inputs:  SimAction (19,) or (20,), the task_env handle, num_envs (1 in evaluation).
 Outputs: (raw observation dict, done flag, extras dict). The env gives the policy no reward, score
          or success flag; done only ends the rollout.
+
+The env call itself is the task repo's ``BasePolicy.step_environment`` (both step protocols, the
+done mask); this class adds the contract check, the per-tick action checks and the counters.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
+import numpy as np
+from policy.base import BasePolicy  # task repo, on PYTHONPATH in the policy container
+
 from astra.types import SIM_ACTION_DIM, SimAction
 
 
 class SimActionInterface:
-    """Thin wrapper around ``task_env.step``.
+    """Thin wrapper around ``BasePolicy.step_environment``.
 
     Attributes:
         task_env: env client handle passed into ``BasePolicy.eval``.
+        policy: the policy whose ``step_environment`` steps the env (None: ``BasePolicy``'s).
+        usr_args: harness arguments, passed on to ``step_environment``.
         num_envs: number of parallel envs (1 for evaluation; action is broadcast as (num_envs, D)).
         action_dim: the env's native action dimension (``usr_args["actions_dim"]``, 19).
         accepted_action_dims: every dimension the env takes (``usr_args["accepted_action_dims"]``,
             [19, 20]; only ``action_dim`` when the env does not report it).
-        device: torch device the env expects for the action tensor ("cuda" in BasePolicy).
+        device: torch device of the action tensor. "cpu": ``RemoteEnv.step`` moves every action
+            to the CPU before sending it, so a CUDA tensor only adds a round trip
+            (``usr_args["action_device"]`` overrides).
         steps: env steps taken since reset.
-        last_terminated: done flag (terminated or truncated) from the last step.
-        last_extras: extras dict from the last step (logging, success info if provided).
     """
 
-    def __init__(self, task_env: Any, usr_args: dict[str, Any]) -> None:
+    def __init__(self, task_env: Any, usr_args: dict[str, Any], policy: BasePolicy | None = None) -> None:
         self.task_env = task_env
+        self.policy = policy
+        self.usr_args = usr_args
         self.num_envs: int = int(usr_args.get("env_cfg", {}).get("num_envs", 1))
         self.action_dim: int = int(usr_args.get("actions_dim", SIM_ACTION_DIM))
         self.accepted_action_dims: list[int] = [
             int(d) for d in usr_args.get("accepted_action_dims", [self.action_dim])
         ]
-        self.device: str = "cuda"
+        self.device: str = str(usr_args.get("action_device", "cpu"))
         self.steps: int = 0
-        self.last_terminated: bool = False
-        self.last_extras: dict[str, Any] = {}
 
     def check_contract(self, produced_dim: int) -> None:
         """Fail fast if the env does not accept the action dimension the codec produces.
@@ -66,17 +74,23 @@ class SimActionInterface:
         Raises:
             ValueError: ``produced_dim not in accepted_action_dims`` (wrong robot, task or format).
         """
-        raise NotImplementedError("SimActionInterface.check_contract")
+        if int(produced_dim) not in self.accepted_action_dims:
+            raise ValueError(
+                f"the codec produces {produced_dim}-value actions, the env accepts {self.accepted_action_dims} "
+                f"(native {self.action_dim}); check the robot, the task and schema.yaml sim_action_format"
+            )
+
+    def reset(self) -> None:
+        """Episode start: clear counters."""
+        self.steps = 0
 
     def step(self, action: SimAction) -> tuple[dict[str, Any], bool, dict[str, Any]]:
         """Send one action and advance the env by one control step.
 
         Functionality:
             Convert ``action.vector`` to a float32 torch tensor of shape (num_envs, D) on
-            ``device`` and call ``task_env.step``. It returns ``(obs, terminated, truncated)``;
-            env revisions before the restricted policy protocol return the 5-tuple
-            ``(obs, reward, terminated, truncated, extras)``. Accept both, reduce
-            ``terminated or truncated`` to a bool, update counters.
+            ``device``, step with ``BasePolicy.step_environment``, reduce its done mask to a bool,
+            update counters.
 
         Args:
             action: the sim action for this tick.
@@ -84,4 +98,25 @@ class SimActionInterface:
         Returns:
             (raw observation dict, done flag, extras; extras is empty when the env returns none).
         """
-        raise NotImplementedError("SimActionInterface.step")
+        import torch
+
+        vec = np.asarray(action.vector, dtype=np.float32).reshape(-1)
+        if vec.shape[0] not in self.accepted_action_dims:
+            raise ValueError(f"action has {vec.shape[0]} values, env accepts {self.accepted_action_dims}")
+        if not np.all(np.isfinite(vec)):
+            raise ValueError(f"non-finite sim action at tick {action.tick}: {vec}")
+        tensor = torch.from_numpy(np.tile(vec, (self.num_envs, 1))).to(self.device)
+        obs, done_mask, extras = BasePolicy.step_environment(self.policy, self.task_env, tensor, self.usr_args)
+        extras = dict(extras) if isinstance(extras, dict) else {}
+        done = _any_true(done_mask)
+        self.steps += 1
+        return obs, done, extras
+
+
+def _any_true(flag: Any) -> bool:
+    """Reduce a bool, numpy array or torch tensor flag to one bool."""
+    if flag is None:
+        return False
+    if hasattr(flag, "detach"):
+        flag = flag.detach().cpu().numpy()
+    return bool(np.asarray(flag).any())

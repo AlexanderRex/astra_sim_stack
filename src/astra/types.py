@@ -102,9 +102,9 @@ class Stage(IntEnum):
     """Orchestrator stages; order = ChamberServiceTask.success_stages. DONE = all six finished."""
 
     LIFT_LID = 0
-    EXTRACT_PART = 1
-    PACK_PART = 2
-    WIPE = 3
+    EXTRACT_COMPONENT = 1
+    PACK_COMPONENT = 2
+    WIPE_CHAMBER = 3
     PLACE_REPLACEMENT = 4
     CLOSE_LID = 5
     DONE = 6
@@ -154,8 +154,8 @@ class CanonicalObs:
             detectors/FK.
         joint_vel: (77,) joint velocities.
         gripper_raw: (2,) measured left/right gripper joint position in rad (0 open, 1.703 closed).
-        eef_base_pos: (2, 3) left/right EEF position in the base frame (from FK).
-        eef_base_rotmat: (2, 3, 3) left/right EEF rotation matrix in the base frame (from FK).
+        eef_base_pos: (2, 3) left/right arm_link7 position in the base frame (from FK).
+        eef_base_rotmat: (2, 3, 3) left/right arm_link7 rotation matrix in the base frame (from FK).
         last_action: (19,) the sim action sent on the previous tick (from obs["actions"]); (20,) on
             an env revision without the velocity interface.
         valid: False if validation failed and the observation was replaced by the last valid one.
@@ -200,7 +200,8 @@ class Gr00tView:
         video: ``{"head": (1,1,480,640,3), "left_wrist": (1,1,224,224,3), ...}`` uint8 (B=1, T=1).
         state: ``{"left_arm_q": (1,1,7), "right_arm_q": (1,1,7), "gripper": (1,1,2),
             "left_eef_world": (1,1,9), "right_eef_world": (1,1,9)}`` float32 raw units.
-        language: ``{"task": [[prompt]]}``; the language key must match galbot_config.py.
+        language: ``{"task": [[prompt]]}``; Gr00tPolicyBackend renames the key to the checkpoint's
+            language modality key (``annotation.human.task_description`` for the Galbot fine-tune).
     """
 
     video: dict[str, np.ndarray]
@@ -218,27 +219,31 @@ class EventState:
         grasp: (left, right) rising edge of ``holding`` on this tick (debounced).
         release: (left, right) gripper re-opened after holding on this tick.
         drop: (left, right) ``holding`` fell while still commanded closed (object slipped).
+        empty_grasp: (left, right) the gripper settled fully closed on this tick while commanded
+            closed: the grasp missed.
         in_contact: True if the contact proxy (EEF tracking error while holding the sponge) is active.
         wipe_count: number of qualified wipe contacts (dwell ≥ threshold, separated by breaks)
-            since the WIPE stage started.
-        region: name of the workspace region the active EEF is in ("chamber", "empty_box",
-            "full_box", "table", "lid_handle", "none"), from base-frame EEF position.
+            since the WIPE_CHAMBER stage started.
         lid_tracking: True while an arm holds the lid handle and the kinematic lid estimate is live.
         lid_angle_kin: normalized lid angle (0 closed … 1 open) estimated from the rotation of the
             holding hand since the handle grasp; None when not tracking.
         lid_angle_kin_peak: largest ``lid_angle_kin`` seen in the current stage (survives release).
+        lid_angle_kin_min: smallest ``lid_angle_kin`` seen in the current stage (CLOSE_LID).
+        active_arm: arm holding an object, else the arm that held one last; None before any grasp.
     """
 
     holding: tuple[bool, bool] = (False, False)
     grasp: tuple[bool, bool] = (False, False)
     release: tuple[bool, bool] = (False, False)
     drop: tuple[bool, bool] = (False, False)
+    empty_grasp: tuple[bool, bool] = (False, False)
     in_contact: bool = False
     wipe_count: int = 0
-    region: str = "none"
     lid_tracking: bool = False
     lid_angle_kin: float | None = None
     lid_angle_kin_peak: float = 0.0
+    lid_angle_kin_min: float = 1.0
+    active_arm: int | None = None
 
 
 @dataclass
@@ -270,16 +275,17 @@ class OrchestratorOutput:
         phase: current most-likely phase.
         prompt: fixed language prompt for the stage (GR00T ``language.task``).
         event: what changed on this tick (see ``OrchestratorEvent``).
-        budget_left_s: remaining time budget of the current stage in seconds.
         retries: number of retries already used in this stage.
+        active_arm: arm currently holding an object (0 left, 1 right), None when both are free;
+            the router hands it to the scripted wipe on ENTER_SCRIPT.
     """
 
     stage: Stage
     phase: Phase
     prompt: str
     event: OrchestratorEvent
-    budget_left_s: float
     retries: int = 0
+    active_arm: int | None = None
 
 
 @dataclass
@@ -310,10 +316,8 @@ class SimAction:
         vector: (19,) float32 in the sim action layout ``SIM_*``, or (20,) in the legacy wheel form.
         tick: control tick it is meant for.
         source: producer of the chunk this action came from (for logging).
-        clamped: True if the safety filter modified the action.
     """
 
     vector: np.ndarray
     tick: int
     source: PolicySource
-    clamped: bool = False
