@@ -32,7 +32,7 @@ services:
               capabilities: [gpu]
     volumes:
       # Task repo: edits apply without a rebuild. Recordings and eval results land here too.
-      - ../third_party/task_repo:/workspace/task
+      - ${ASTRA_XR_TASK_REPO:-../third_party/task_repo}:/workspace/task
       - ./eval_server.json:/workspace/eval_server.json:ro
       # The Kit window (--viz kit above). Access is granted by xhost in start_sim.sh.
       - /tmp/.X11-unix:/tmp/.X11-unix:rw

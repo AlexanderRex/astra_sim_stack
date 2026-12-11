@@ -6,15 +6,20 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 compose=(docker compose --env-file "${repo_root}/docker/versions.env" -f "${repo_root}/docker/docker-compose.yml")
 state="${XDG_CACHE_HOME:-${HOME}/.cache}/astra/xr"
 client_url="https://nvidia.github.io/IsaacCapture/client/release-1.3.x"
+task_repo="${ASTRA_XR_TASK_REPO:-${repo_root}/third_party/task_repo}"
+export ASTRA_XR_TASK_REPO="${task_repo}"
 
 usage() {
     cat <<EOF
-Usage: scripts/xr_check.sh [--galbot]
+Usage: scripts/xr_check.sh [--galbot [--profile] [--xr-scale=0.8] [--lead=0.2]]
 
 Runs Isaac Lab's Franka cube-stacking demo (headless) driven by motion controllers
 and starts the CloudXR runtime, so a Quest 3 can connect and stream the scene in
 stereo. With --galbot, runs scripts/galbot_xr_teleop.py instead: Galbot in the
-task scene. Ctrl+C stops it. See README, "VR check".
+task scene. With --profile, log loop timings and hand tracking to a CSV.
+With --xr-scale, set the XR render resolution multiplier for this run.
+With --lead, aim the hands that many seconds ahead to cancel the arm drives' lag.
+Ctrl+C stops it. ASTRA_XR_TASK_REPO can point to a populated task repo.
 
 Running it accepts the NVIDIA CloudXR EULA:
 https://github.com/NVIDIA/IsaacTeleop/blob/main/deps/cloudxr/CLOUDXR_LICENSE
@@ -26,10 +31,35 @@ run='cd /workspace/isaaclab && exec python -u scripts/environments/teleoperation
 # shellcheck disable=SC2016  # $PYTHON_BIN expands inside the container
 case "${1:-}" in
     "") ;;
-    --galbot) run='source scripts/runtime_common.sh && exec "$PYTHON_BIN" -u /workspace/astra/galbot_xr_teleop.py' ;;
+    --galbot)
+        run='source scripts/runtime_common.sh && exec "$PYTHON_BIN" -u /workspace/astra/galbot_xr_teleop.py'
+        shift
+        for option in "$@"; do
+            case "${option}" in
+                --profile) run+=" ${option}" ;;
+                --xr-scale=*|--lead=*)
+                    if [[ ! ${option#*=} =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+                        usage >&2
+                        exit 2
+                    fi
+                    run+=" ${option}"
+                    ;;
+                *) usage >&2; exit 2 ;;
+            esac
+        done
+        shift "$#"
+        if [[ ! -f "${task_repo}/scripts/runtime_common.sh" ]]; then
+            echo "Set ASTRA_XR_TASK_REPO to the populated task repo checkout." >&2
+            exit 1
+        fi
+        ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
 esac
+if [[ $# -gt 0 ]]; then
+    usage >&2
+    exit 2
+fi
 
 # shellcheck source=docker/versions.env
 source "${repo_root}/docker/versions.env"
