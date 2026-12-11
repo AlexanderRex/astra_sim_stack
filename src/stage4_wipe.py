@@ -363,10 +363,12 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
         recessed_sponge = initial_sponge_area > .126
         area_change = 0.
         rear_press = normal is not None and normal[0] > .7
+        left_press = normal is not None and chamber_anchor is not None and normal[1] > .7
+        floor_press = normal is not None and normal[2] < -.7
         interp = Slerp([0., 1.], Rotation.from_quat([start[3:], orientation.as_quat()]))
         blend = np.linspace(0., 1., count + 1)[1:]
         for fraction in itertools.chain(blend, itertools.repeat(1., dwell)):
-            if stop_on_slip is not None and (rear_press or steps % 3 == 0) and stop_on_slip():
+            if stop_on_slip is not None and (rear_press or left_press or floor_press or steps % 3 == 0) and stop_on_slip():
                 break
             target = start[:3] + fraction * (position - start[:3])
             if normal is not None:
@@ -646,6 +648,7 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
         guided_front = chamber_anchor is not None and name == "front"
         unload_front = False
         unload_left = False
+        left_grip_slipped = False
         rear_contact = False
         rear_hold_confirmed = False
         rear_grip_slipped = False
@@ -661,10 +664,16 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
         if guided_floor:
             floor_normal = chamber_orientation.apply(normal)
             loaded_since = None
+            previous_floor_grip = grip_before_press
+            abrupt_floor_slip = False
 
             def floor_grasp_at_risk():
-                shift = grip() - grip_before_press
-                return shift >= .034 or shift <= -.085
+                nonlocal previous_floor_grip, abrupt_floor_slip
+                current = grip()
+                shift = current - grip_before_press
+                abrupt_floor_slip |= abs(shift) >= .050 and abs(current - previous_floor_grip) >= .035
+                previous_floor_grip = current
+                return abrupt_floor_slip or shift >= .034 or shift <= -.085
 
             def observe_floor_load(wrist_pose, at_target):
                 nonlocal loaded_since
@@ -724,11 +733,13 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
                     # press reading, then unload as soon as the sweep starts.
                     floor_loaded_long_enough = False
                 trace.append({"step": steps, "floor_sweep_unloaded_on_slip": True})
-                if not unload_wall(normal, .024, 9):
+                clearance, duration = (.052, 1) if shifted else (.024, 9)
+                if not unload_wall(normal, clearance, duration):
                     return None
         elif name in {"left", "right", "back"}:
             wall_normal = chamber_orientation.apply(normal)
             load_sample = None
+            slip_sample = rear_grasp_at_risk if below_lid else None
             foam_loaded = False
             center_gaps = []
             if chamber_anchor is not None and name == "left":
@@ -737,6 +748,18 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
 
                 unloaded_mask = mask_at_jaws()
                 load_start = None
+                previous_left_grip = grip_before_press
+
+                def left_grasp_at_risk():
+                    nonlocal previous_left_grip, left_grip_slipped, unload_left
+                    current = grip()
+                    closing = current - grip_before_press
+                    left_grip_slipped = closing >= .040 or (closing >= .020 and current - previous_left_grip >= .012)
+                    previous_left_grip = current
+                    if left_grip_slipped:
+                        unload_left = True
+                        trace.append({"step": steps, "left_wall_grip_shift_rad": closing})
+                    return left_grip_slipped
 
                 def observe_left(measured, at_target):
                     nonlocal load_start, foam_loaded, unload_left
@@ -753,6 +776,7 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
                     return unload_left
 
                 load_sample = observe_left
+                slip_sample = left_grasp_at_risk
             elif chamber_anchor is not None and name == "right":
                 right_load_start = None
 
@@ -892,6 +916,13 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
                             # An open jaw can bounce against the rear wall. Check
                             # a full contact interval before accepting this pose.
                             span = float(np.ptp(jaw_openings[-25:]))
+                            if first_load and reference_edge is not None:
+                                edge = _edge_from_held_mask(rear_mask())
+                                if edge is not None and reference_edge - edge < .018:
+                                    # The visible edge stayed extended while the
+                                    # jaws moved. Try the lower track after unloading.
+                                    trace.append({"step": steps, "back_preload_edge_shift": reference_edge - edge})
+                                    break
                             rear_hold_confirmed = not first_load or span <= .016
                             if rear_hold_confirmed:
                                 break
@@ -914,8 +945,7 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
             right_closing_limit = .018 if retry and name == "right" else .029
             pressed = move_sponge(target, tool, press, normal=wall_normal, dwell=dwell,
                                   right_wall_extent=right_wall_extent, right_closing_limit=right_closing_limit,
-                                  sample_load=load_sample,
-                                  stop_on_slip=rear_grasp_at_risk if below_lid else None)
+                                  sample_load=load_sample, stop_on_slip=slip_sample)
             if (name == "right" and chamber_anchor is not None and not retry and pressed is None
                     and .025 < grip() - grip_before_press < .031 and sponge_wall_clearance(normal, extent) <= .024):
                 # Stop tangential motion when the foam moves in the jaws.
@@ -939,7 +969,7 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
                         pressed = True
                         break
                 trace.append({"step": steps, "right_shift_hold_ticks": loaded_ticks})
-            if pressed and chamber_anchor is not None and name == "left" and not foam_loaded:
+            if pressed and chamber_anchor is not None and name == "left" and not foam_loaded and not unload_left:
                 gap = sponge_wall_clearance(normal, extent)
                 if -.015 < gap < .030 and abs(grip_before_press - grip()) < .090:
                     # A shallow press can still be creeping toward the wall
@@ -949,12 +979,13 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
                         return (observe_left(measured, at_target) or foam_loaded
                                 or abs(grip_before_press - grip()) >= .090)
 
-                    pressed = move_sponge(target, tool, 1, normal=wall_normal, dwell=65, sample_load=finish_left)
+                    pressed = move_sponge(target, tool, 1, normal=wall_normal, dwell=65,
+                                          sample_load=finish_left, stop_on_slip=slip_sample)
             if below_lid and pressed and not settle_rear_pressure():
                 return None
-            if pressed and chamber_anchor is not None and name == "left" and retry == 2:
+            if pressed and chamber_anchor is not None and name == "left" and retry == 2 and not unload_left:
                 sweep = target + [.068, 0., 0.]
-                pressed = move_sponge(sweep, tool, 70, normal=wall_normal, dwell=38)
+                pressed = move_sponge(sweep, tool, 70, normal=wall_normal, dwell=38, stop_on_slip=slip_sample)
                 approach[0] = high[0] = sweep[0]
         elif guided_front:
             wall_normal = chamber_orientation.apply(normal)
@@ -1079,8 +1110,12 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
             completed_faces.add(name)
         if unload_front and not unload_wall(normal, .045, 40):
             return None
-        if unload_left and not unload_wall(normal, .050, 40):
-            return None
+        if unload_left:
+            if left_grip_slipped:
+                if not unload_wall(normal, .032, 1) or not unload_wall(normal, .034, 29):
+                    return None
+            elif not unload_wall(normal, .050, 40):
+                return None
         if chamber_anchor is not None and name == "right":
             if pressed is None and retry and grip_opening < -.018:
                 if not unload_wall(normal, .034, 1) or not unload_wall(normal, .037, 31):
@@ -1131,7 +1166,11 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
                 continue
             attempts = 1 if chamber_anchor is None else {"left": 3}.get(name, 2)
             for retry in range(attempts):
+                optional_rear_retry = name == "back" and retry and contact is False and not require_contact_confirmation
                 if chamber_anchor is not None and not recenter_before_press(name, retry):
+                    if optional_rear_retry and not finished and stay_loaded():
+                        unconfirmed_faces.append(name)
+                        return True
                     return False
                 if name == "back" and chamber_anchor is not None and completed_faces is not None and grip() >= 1.39:
                     # A nearly closed grasp can still hold the sponge in free
@@ -1140,6 +1179,10 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
                     trace.append({"step": steps, "weak_grasp_before_back_rad": grip()})
                     return False
                 if name == "back" and not move_closer_for_back_wall():
+                    if optional_rear_retry and not finished and stay_loaded():
+                        action[0, 16:] = 0.
+                        unconfirmed_faces.append(name)
+                        return True
                     return False
                 if name == "back" and chamber_anchor is not None:
                     rear_support = find_support(*measure(), chamber_position[:2])
@@ -1300,6 +1343,7 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
         nonlocal chamber_position, chamber_orientation
         if chamber_anchor is not None:
             heading = chamber_orientation.as_euler("xyz")[2]
+            velocity = np.zeros(3)
             for sample in range(20):
                 forward = Rotation.from_euler("z", heading).apply([1., 0., 0.])
                 distance = float(chamber_position[:2] @ forward[:2]) - .485
@@ -1307,12 +1351,19 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
                     break
                 speed = min(.105, 1.8 * distance) * forward[:2]
                 yaw_rate = float(np.clip(1.5 * heading, -.13, .13))
-                action[0, 16:] = [*speed, yaw_rate]
-                if not hold(10) or not stay_loaded():
-                    return False
-                turn = Rotation.from_euler("z", -.20 * yaw_rate)
-                chamber_position = turn.apply(chamber_position - np.r_[.20 * speed, 0.])
-                heading -= .20 * yaw_rate
+                target_velocity = np.r_[speed, yaw_rate]
+                travel = np.zeros(3)
+                # Ease into the short drive while holding the sponge. The
+                # camera still updates the target every ten control steps.
+                for _ in range(10):
+                    velocity += np.clip(target_velocity - velocity, -.005, .005)
+                    action[0, 16:] = velocity
+                    if not step():
+                        return False
+                    travel += .02 * velocity
+                turn = Rotation.from_euler("z", -travel[2])
+                chamber_position = turn.apply(chamber_position - np.r_[travel[:2], 0.])
+                heading -= travel[2]
                 anchor = find_wipe_chamber(*measure(), (chamber_position, heading))
                 if anchor is not None and np.linalg.norm(anchor[0][:2] - chamber_position[:2]) <= .075:
                     center, heading = anchor
@@ -1568,6 +1619,18 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
         carry_orientation = Rotation.from_quat(measured_wrist()[3:])
         reason = "chamber_not_visible"
         anchor = chamber_anchor if chamber_anchor is not None else open_chamber_anchor(*measure())
+        if chamber_anchor is not None:
+            rgb, camera = measure()
+            center, heading = chamber_anchor
+            rim = open_chamber_anchor(rgb, camera, max_rim_slope=.78, max_lateral=.66)
+            if rim is not None and (np.linalg.norm(rim[0][:2] - center[:2]) > .17 or abs(rim[1] - heading) > .20):
+                # A transported sponge can arrive with a circle fit seeded
+                # on the side tray. Confirm the rim and raised lid together.
+                observed = dock_chamber_measurement(rgb, camera, *rim, reacquire=True)
+                if observed is not None:
+                    anchor = observed
+                    trace.append({"step": steps, "chamber_reacquired_before_wipe_m": observed[0].tolist(),
+                                  "chamber_reacquired_yaw_rad": observed[1]})
         if anchor is not None:
             chamber_position, chamber_yaw = anchor
             chamber_orientation = Rotation.from_euler("z", chamber_yaw)

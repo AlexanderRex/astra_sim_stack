@@ -1,6 +1,6 @@
 # Chamber service validation
 
-The same controller revision completed all six stages in **4 of 5 randomized starts** on the original simulator layout. The controller used RGB camera images and robot encoders. The simulator recorded scores and final placement measurements separately.
+An earlier controller revision completed all six stages in **4 of 5 randomized starts** on the original simulator layout. The controller used RGB camera images and robot encoders. The simulator recorded scores and final placement measurements separately.
 
 | Trial | Score | Wipe contacts | Sponge on table after wiping | Replacement offset | Lid at finish |
 | --- | ---: | ---: | --- | ---: | ---: |
@@ -14,4 +14,4 @@ Trial 4 stopped at extraction. During the final descent the old part's measured 
 
 ## Running the controller
 
-Run `python grpc_runner.py service_workbench.yml` from `src` in the policy environment with the single-robot simulator service running. The entry point sequences opening, extraction, packing, wiping and sponge return, replacement, and closure. This configuration runs one episode by default.
+Run `python grpc_runner.py service_workbench.yml` from `src` in the policy environment with the single-robot simulator service running. The entry point sequences opening, extraction, packing, wiping and sponge return, replacement, and closure. The runner continues until the simulator ends the session.

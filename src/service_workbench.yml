@@ -1,4 +1,3 @@
 policy_name: service_workbench:ServiceWorkbench
 checkpoint: /workspace/src/unused
-test_num: 1
 instruction: Open, service, and close the chamber

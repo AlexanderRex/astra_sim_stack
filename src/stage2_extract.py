@@ -307,6 +307,7 @@ class ExtractPartPolicy(BasePolicy):
         trace = []
         tick = 0
         finished = False
+        recovered_pinch_view = False
 
         def advance():
             nonlocal observation, finished, tick
@@ -506,15 +507,20 @@ class ExtractPartPolicy(BasePolicy):
             return None
 
         def grasp_disk(center, yaw):
+            nonlocal recovered_pinch_view
             frame = Rotation.from_euler("z", yaw)
             result = "pinch_pose_blocked"
+            retry_pitch = config.get("extraction_pitch_retry", False)
             approaches = (
                 ((0., 0., 0.), vertical_retry),
                 ((-.019, .006, -.008), False),
                 ((.009, -.018, -.010), True),
             )
+            if retry_pitch:
+                # A shifted chamber or an empty pinch gets one new approach.
+                approaches += (((.009, -.018, -.010), True),)
             for attempt, (bias, vertical_approach) in enumerate(approaches):
-                pitched_grasp = vertical_approach and attempt == 2 and config.get("extraction_pitch_retry", False)
+                pitched_grasp = vertical_approach and attempt >= 2 and retry_pitch
                 prepare_outboard = outboard_start or attempt > 0 or vertical_approach
                 if prepare_outboard:
                     current = self.calibration.arm_poses(read_sensors(observation)[1])[1]
@@ -599,6 +605,24 @@ class ExtractPartPolicy(BasePolicy):
                 correction = align_handle(grip_center, frame, allow_shallow_probe=pitched_grasp)
                 if correction is None:
                     continue
+                if pitched_grasp:
+                    # The forearm can turn the chassis even with the base
+                    # command zero. Recheck the disk before closing the jaws.
+                    fresh = detect(allow_rim=False, prior=(center, yaw))
+                    if fresh is not None and (np.linalg.norm(fresh[0][:2] - center[:2]) > .045
+                                              or abs(fresh[1] - yaw) > .095):
+                        trace.append({"tick": tick, "disk_before_pinch_m": fresh[0].tolist(),
+                                      "yaw_before_pinch_rad": fresh[1]})
+                        current = self.calibration.arm_poses(read_sensors(observation)[1])[1]
+                        raised = current[:3] + [0., 0., .16]
+                        if not move_arm(((raised, current[3:], 1., 58),), np.zeros(3), 0.):
+                            return "interrupted"
+                        center, yaw = fresh
+                        frame = Rotation.from_euler("z", yaw)
+                        self.chamber_view = fresh
+                        recovered_pinch_view = True
+                        result = "chamber_shifted_before_pinch"
+                        continue
                 grip_center = grip_center + command_shift + correction
                 result = "grasp_failed"
                 lift_path = GRASP_AND_LIFT[1:]
@@ -611,6 +635,10 @@ class ExtractPartPolicy(BasePolicy):
                     return "interrupted"
                 if grasp_status() >= 1.67:
                     trace.append({"tick": tick, "missed_grasp_at_offset_m": list(bias)})
+                    if pitched_grasp and attempt + 1 < len(approaches):
+                        raised = wrist[:3] + [0., 0., .16]
+                        if not move_arm(((raised, wrist[3:], 1., 58),), np.zeros(3), 0.):
+                            return "interrupted"
                     continue
                 if pitched_grasp:
                     # Keep the pinch angle until the part is above the rim.
@@ -746,6 +774,8 @@ class ExtractPartPolicy(BasePolicy):
                 reason = grasp_disk(center, yaw)
 
         if reason == "holding_part":
+            if recovered_pinch_view:
+                center, yaw = self.chamber_view
             self.chamber_anchor = center.copy(), yaw
 
         output = Path(config["save_path"])

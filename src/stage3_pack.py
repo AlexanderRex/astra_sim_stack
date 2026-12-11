@@ -497,24 +497,37 @@ def pack_part(env, observation, anchor, output, *, visual_grasp=False):
     def verify_part_near_rim(box, disk, reference_box, *, require_wrist_handle=False, centered_handle=False):
         # A tilted but supported part can bias the flat outline fit. Confirm
         # its central handle independently after the open wrist is clear.
-        needs_handle_height = centered_handle and disk[2] > BOX_RIM_Z + .012
+        lateral_error = np.max(np.abs(disk[:2] - box))
+        offset_outline = lateral_error > .085
+        needs_handle_height = centered_handle and (disk[2] > BOX_RIM_Z + .012 or offset_outline)
         max_outline_height = BOX_RIM_Z + (.055 if needs_handle_height else .027)
-        if np.max(np.abs(disk[:2] - box)) > .095 or disk[2] > max_outline_height:
+        # A high outline can belong to a tilted disk overhanging the rim.
+        # Require its triangulated handle to be closer to the box center.
+        stereo_center_limit = .040 if disk[2] > BOX_RIM_Z + .045 else .045 if offset_outline else .065
+        if lateral_error > .095 or disk[2] > max_outline_height:
             return False
         if packed_handle(*empty_box_view, reference_box) is not None:
             return False
         previous = None
         previous_stereo = None
         wrist_reference = None
-        for _ in range(4 if centered_handle else 3):
+        samples = 5 if needs_handle_height else 4 if centered_handle else 3
+        for _ in range(samples):
             images, joints = read_sensors(observation)
             cameras = calibration.cameras(joints)
             current = images["head"], cameras["head"]
             change = box_content_change(empty_box_view, current, box, reference_box=reference_box)
             handle = packed_handle(*current, box)
+            if centered_handle and handle is None:
+                handle = packed_handle(*current, box, darkness=100)
+                if handle is None:
+                    handle = packed_handle(*current, box, darkness=90)
             matching = False
             stereo = None
-            if handle is not None and (require_wrist_handle or centered_handle):
+            if handle is not None and needs_handle_height:
+                stereo = packed_handle_at_rim(images, cameras, box, handle, center_limit=stereo_center_limit)
+                matching = stereo is not None
+            elif handle is not None and (require_wrist_handle or centered_handle):
                 wrist_handle = (packed_handle(images["right_wrist"], cameras["right_wrist"], box)
                                 if "right_wrist" in images else None)
                 matching = wrist_handle is not None and np.linalg.norm(handle - wrist_handle) <= .024
@@ -532,16 +545,6 @@ def pack_part(env, observation, anchor, output, *, visual_grasp=False):
                         matching = (head_disk is not None and wrist_disk is not None
                                     and np.linalg.norm(head_disk - wrist_disk) <= .030
                                     and np.linalg.norm(handle - wrist_disk) <= .065)
-                if needs_handle_height and "right_wrist" in images:
-                    if not matching:
-                        wrist_handle = packed_handle(images["right_wrist"], cameras["right_wrist"], box, darkness=90)
-                        matching = wrist_handle is not None and np.linalg.norm(handle - wrist_handle) <= .024
-                    if matching:
-                        stereo = packed_handle_position(handle, wrist_handle, cameras)
-                        if (stereo is not None and
-                                (not BOX_RIM_Z - .023 <= stereo[2] <= BOX_RIM_Z + .023
-                                 or np.linalg.norm(stereo[:2] - box) > .065)):
-                            stereo = None
                 if require_wrist_handle and not matching:
                     handle = None
             reference = box if centered_handle else disk[:2]
@@ -550,16 +553,21 @@ def pack_part(env, observation, anchor, output, *, visual_grasp=False):
                     and np.linalg.norm(handle - reference) <= tolerance):
                 if matching:
                     wrist_reference = handle
+                stable_head = previous is not None and np.linalg.norm(handle - previous) <= .022
+                if not stable_head:
+                    previous_stereo = None
                 confirmed_center = (not centered_handle or wrist_reference is not None
                                     and np.linalg.norm(handle - wrist_reference) <= .022)
                 confirmed_height = (not needs_handle_height or stereo is not None and previous_stereo is not None
                                     and np.linalg.norm(stereo - previous_stereo) <= .022)
-                if (previous is not None and np.linalg.norm(handle - previous) <= .022
-                        and confirmed_center and confirmed_height):
+                if stable_head and confirmed_center and confirmed_height:
                     trace.append({"step": tick, "verified_packed_handle_m": handle.tolist()})
                     return True
                 previous = handle
-                previous_stereo = stereo
+                # Brief wrist glare is common while the head still tracks
+                # the same stationary handle. Keep the last usable depth.
+                if stereo is not None:
+                    previous_stereo = stereo
             else:
                 previous = None
                 previous_stereo = None
@@ -587,6 +595,23 @@ def pack_part(env, observation, anchor, output, *, visual_grasp=False):
                 return False
         return False
 
+    def packed_handle_at_rim(images, cameras, box, head, *, center_limit=.095):
+        if "right_wrist" not in images:
+            return None
+        head_view = images["head"], cameras["head"]
+        wrist_view = images["right_wrist"], cameras["right_wrist"]
+        wrists = [packed_handle(*wrist_view, box, darkness=darkness) for darkness in (110, 100, 90)]
+        for darkness in (None, 100, 90):
+            candidate = head if darkness is None else packed_handle(*head_view, box, darkness=darkness)
+            for wrist in wrists:
+                if candidate is None or wrist is None or np.linalg.norm(candidate - wrist) > .024:
+                    continue
+                position = packed_handle_position(candidate, wrist, cameras)
+                if (position is not None and BOX_RIM_Z - .023 <= position[2] <= BOX_RIM_Z + .023
+                        and np.linalg.norm(position[:2] - box) <= center_limit):
+                    return position
+        return None
+
     def verify_release(reference_box, yaw):
         box, disk = inspect_box(reference_box, yaw)
         if finished:
@@ -598,6 +623,17 @@ def pack_part(env, observation, anchor, output, *, visual_grasp=False):
             return False, None, box
         if disk is not None:
             lateral_error = float(np.max(np.abs(disk[:2] - box)))
+            if BOX_RIM_Z - .025 < disk[2] <= BOX_RIM_Z + .006 and lateral_error >= .045:
+                # A flat outline can lock onto the tray under a tilted disk.
+                # Use the handle to locate the disk before trying to seat it.
+                images, joints = read_sensors(observation)
+                cameras = calibration.cameras(joints)
+                head = packed_handle(images["head"], cameras["head"], box)
+                handle = packed_handle_at_rim(images, cameras, box, head)
+                if (handle is not None and np.linalg.norm(disk[:2] - handle[:2]) >= .055
+                        and np.linalg.norm(handle[:2] - box) >= .036):
+                    trace.append({"step": tick, "disk_reseat_handle_m": handle.tolist()})
+                    return False, np.r_[handle[:2], disk[2]], box
             if disk[2] > BOX_RIM_Z + .006 and lateral_error >= .025:
                 # A disk perched on the rim can still yield a repeatable
                 # circle on the floor plane. Require the newly visible

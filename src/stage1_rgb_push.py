@@ -360,6 +360,23 @@ class LidPushPolicy(BasePolicy):
                 and motion.wrist(1, before, orientation, 62) and motion.hold(16)):
             return False
 
+        def panel_entry_reached():
+            wrist = motion.arm_poses()[1]
+            angle_error = (orientation.inv() * Rotation.from_quat(wrist[3:])).magnitude()
+            return np.linalg.norm(wrist[:3] - before) <= .065 and angle_error <= .26
+
+        if not panel_entry_reached():
+            # Changing pitch while moving toward the panel can fold the
+            # elbow against its limit. Turn the wrist in the clear aisle.
+            actual = motion.arm_poses()[1]
+            current = Rotation.from_quat(actual[3:])
+            parking = np.array([.25, -.43, 1.49])
+            motion.action[0, 7:14] = actual
+            if not (motion.wrist(1, parking, current, 55) and motion.wrist(1, parking, orientation, 65)
+                    and motion.wrist(1, before, orientation, 78) and motion.hold(16)
+                    and panel_entry_reached()):
+                return False
+
         # A horizontal push at reachable height rotates the raised panel;
         # the hand can stay below the outer handle throughout the stroke.
         span = beyond_stop - before
