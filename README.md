@@ -1,16 +1,17 @@
 # astra_sim_stack
 
-Isaac Sim 6.0.1 and Isaac Lab in Docker for the task repo
-([`third_party/task_repo`](third_party/task_repo)).
+Isaac Sim 6.0.1 and Isaac Lab in Docker for the task repo ([`third_party/task_repo`](third_party/task_repo)).
 
 ## Requirements
 
 - Linux x86_64 with an NVIDIA GPU and driver 570.169 or newer (`nvidia-smi` works).
 - Docker with Buildx and Compose v2.
-- [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html), registered as a Docker runtime.
+- [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html),
+  registered as a Docker runtime.
 - Git LFS (scene and robot assets).
 - An X server and `xhost` (package `x11-xserver-utils`) for the Kit window.
-- About 100 GB free disk for the build. The base image `nvcr.io/nvidia/isaac-sim:6.0.1` is public on NGC; no login is needed.
+- About 100 GB free disk for the build. The base image `nvcr.io/nvidia/isaac-sim:6.0.1` is public on NGC; no login is
+  needed.
 
 ## Usage
 
@@ -32,45 +33,84 @@ Versions and image names are in [`docker/versions.env`](docker/versions.env).
 
 ### Prepare dataset conversion metadata
 
-Prepare dataset metadata by using `compute_stage_flags.py` script. The script goes through all recorded robot demos and works out, for every moment in each one, how much of the task the robot has finished so far. The task has six steps:
+Prepare dataset metadata by using `compute_stage_flags.py` script. The script goes through all recorded robot demos and
+works out, for every moment in each one, how much of the task the robot has finished so far. The task has six steps:
 
-- open the lid
-- lift the old part out
-- put it in the box
-- wipe the inside of the chamber with the sponge
-- put the new part in
-- close the lid
+- Lift the chamber top
+- Extract the old part from the chamber
+- Pack the old part into the box
+- Pick up the sponge
+- Wipe left wall
+- Wipe right wall
+- Wipe floor
+- Wipe near wall
+- Wipe far wall
+- Put the sponge down
+- Unbox the new part and place it in the chamber
+- Close and lock the chamber
+- Done
 
-The script can't rerun the simulator, so it looks at where the lid, the two parts and the sponge are in each frame. From that it decides when each step counts as done, using the same rules the simulator's task uses (for example, "lid open and not moving for 1 second").
-It saves those per-frame progress labels to files. Dataset converter then attaches them to the training data, so the model knows which stage of the task it's in.
-One thing it has to guess: the recordings don't say whether the sponge actually touched a wall. So it counts a wall as wiped if the sponge was close enough to it for long enough.
+The script can't rerun the simulator, so it looks at where the lid, the two parts and the sponge are in each frame. From
+that it decides when each step counts as done, using the same rules the simulator's task uses (for example, "lid open
+and not moving for 1 second").
+It saves those per-frame progress labels to files. Dataset converter then attaches them to the training data, so the
+model knows which stage of the task it's in.
+One thing it has to guess: the recordings don't say whether the sponge actually touched a wall. So it counts a wall as
+wiped if the sponge was close enough to it for long enough.
 
 ```bash
 uv run scripts/compute_stage_flags.py <ORIGINAL_DS_PATH> <CONVERTED_DS_PATH>.work --workers 8
 ```
+
 GR00T fine-tuning needs the demonstrations as a LeRobot v2.1 dataset. `scripts/convert_dataset.py`
 builds one from the folder that holds the batch folders (needs [uv](https://docs.astral.sh/uv/),
 which installs the script's own dependencies):
 
 Self test the converter's own logic without any data:
+
 ```bash
 uv run scripts/convert_dataset.py --self-test
 ```
+
 Convert data
+
 ```bash
-uv run scripts/convert_dataset.py <ORIGINAL_DS_PATH> <CONVERTED_DS_PATH> --workers 4
+uv run --script scripts/compute_stage_flags.py <RAW_DIR> <OUT>.work --batches batch4 --workers 4
 ```
 
-Put the final dataset together from the cases already converted, adding the step-by-step labels (which part of the task each moment belongs to).
 ```bash
-uv run scripts/convert_dataset.py <ORIGINAL_DS_PATH> <CONVERTED_DS_PATH> --merge-only
+uv run --script scripts/convert_dataset.py <RAW_DIR> <OUT> --holdout-out <OUT>_val --holdout 25 --workers 4
+```
+
+Put the final dataset together from the cases already converted, adding the step-by-step labels (which part of the task
+each moment belongs to).
+
+```bash
+uv run --script scripts/convert_dataset.py <RAW_DIR> <OUT> --holdout-out <OUT>_val --holdout 25 --merge-only
 ```
 
 Check the result:
-```bash
-uv run scripts/validate_lerobot_v21.py <CONVERTED_DS_PATH>
 
+```bash
+uv run --script scripts/validate_lerobot_v21.py <OUT> --check-videos
+uv run --script scripts/validate_lerobot_v21.py <OUT>_val --check-videos
 ```
+
+The arm actions (`left_eef`, `right_eef`) are learned relative to the current hand pose (`RELATIVE` in
+`galbot_config.py`). GR00T scales these offsets with their own statistics,
+`meta/relative_stats.json`: one range per action step (40) and value (9) for each arm,
+computed from an action chunk at every frame of every episode.
+
+GR00T computes this file at the start of fine-tuning if it is missing, but in a single-core
+loop that takes about 13 h per arm on this dataset. `scripts/gr00t_relative_stats.py` runs the
+same GR00T code in parallel and writes the file with GR00T's own fingerprints, so fine-tuning
+finds it up to date and starts training right away.
+
+```bash
+uv run python scripts/gr00t_relative_stats.py --dataset-path <OUT> --modality-config-path <OUT>/galbot_config.py --workers <N>
+uv run python -c "from gr00t.data.stats import generate_stats; generate_stats('<OUT>_val')"
+```
+
 ## Policy
 
 The policy runs in its own light container (`astra/policy`: Python, CUDA torch, the task repo's
@@ -101,8 +141,7 @@ The service owns the env: task, scene, number of envs and seed are set in
 
 ## Tests
 
-The tests import the policy code, which needs torch, so they run in the policy image
-(`scripts/build_policy.sh` first):
+The tests import the policy code, which needs torch, so they run in the policy image (`scripts/build_policy.sh` first):
 
 ```bash
 docker compose --env-file docker/versions.env -f docker/docker-compose.yml run --rm \
@@ -112,8 +151,8 @@ docker compose --env-file docker/versions.env -f docker/docker-compose.yml run -
 ## CPU pinning
 
 The env server keeps 9 to 16 cores busy with spinning worker threads, and that slows its own
-simulation step. Pinning the sim container to a few cores makes it faster. On an i9-14900HX laptop
-(8 P-cores, 16 E-cores; headless, three cameras, smoke policy) the server ran 7.8 to 11.4 steps/s on
+simulation step. Pinning the sim container to a few cores makes it faster. On an i9-14900HX laptop (8 P-cores, 16
+E-cores; headless, three cameras, smoke policy) the server ran 7.8 to 11.4 steps/s on
 all 24 cores and 14.5 to 15.8 steps/s on four cores (four P-cores, or two P-cores and two E-cores).
 On two cores Kit did not finish starting.
 
@@ -153,8 +192,8 @@ position; units are metres and radians):
 scripts/run_headless.sh src/base_drive.yml
 ```
 
-It uses only the standard observation. `Odometry` takes the base pose from the world hand poses
-(`eef_pos`, `eef_quat`) minus the arm forward kinematics in `src/astra/perception`, and velocity
+It uses only the standard observation. `Odometry` takes the base pose from the world hand poses (`eef_pos`, `eef_quat`)
+minus the arm forward kinematics in `src/astra/perception`, and velocity
 and time from consecutive observations (0.02 s per step). Each waypoint needs a stationary
 dwell; timeouts, lack of progress, stale observations and the end of the episode are failures.
 The report goes to `eval_result/test_*/base_drive.json` in the task submodule.

@@ -384,6 +384,14 @@ def self_test(converter_path):
         assert r["status"] == "ok", r
         z = np.load(d / "flags" / "batch1" / "ChamberServiceTask_1.npz")
         assert z["flags"].shape == (T, 6) and np.array_equal(z["flags"], lab) and z["points"].shape == (T, 13)
+    # the converter splits the wipe stage by these points: its indices must name the same points
+    conv = load_converter(converter_path)
+    if hasattr(conv, "WIPE_FACE_POINTS"):
+        assert conv.N_POINTS == len(POINT_NAMES) and POINT_NAMES[conv.SPONGE_POINT] == "4a_sponge_picked_up"
+        face = {"left": "x_neg", "right": "x_pos", "near": "y_neg", "far": "y_pos", "floor": "floor"}
+        for k, pt in conv.WIPE_FACE_POINTS.items():
+            want = face[conv.STAGE_TASKS[k].split()[1]]
+            assert POINT_NAMES[pt].endswith(want), f"converter: {conv.STAGE_TASKS[k]!r} -> {POINT_NAMES[pt]}"
     print("self-test passed")
 
 
