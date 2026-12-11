@@ -2,14 +2,13 @@ from dataclasses import replace
 
 import cv2
 import numpy as np
-from robofinals.distributed.chamber_schema import JOINT_DEFAULT_POS
+from astra.perception.galbot import JOINT_DEFAULT_POS
 from scipy.spatial.transform import Rotation
 
 from astra.perception.galbot import GalbotCalibration
-from astra.perception.chamber_localization import RIM_Z
-from astra.perception.chamber_localization import open_chamber_anchor
-from astra.perception.packing_box import BOX_HALF_WIDTH, BOX_RIM_Z, box_center
-from stage3_pack import box_content_change, packed_disk_pose, packed_handle
+from stage2_extract import RIM_Z
+from stage2_extract import open_chamber_anchor
+from stage3_pack import BOX_HALF_WIDTH, BOX_RIM_Z, box_center, box_content_change, packed_disk_pose, packed_handle
 
 
 def test_rim_fit_corrects_the_prior():
@@ -41,6 +40,27 @@ def test_box_contents_must_change_after_releasing_part():
 
     assert box_content_change((rgb, camera), (rgb + 5, camera), box) < .075
     assert box_content_change((rgb, camera), (occupied, camera), box) >= .075
+
+
+def test_box_translation_does_not_count_as_new_contents():
+    camera = GalbotCalibration().cameras(JOINT_DEFAULT_POS)["head"]
+    original = np.array([.72, -.25])
+    moved = original + [-.09, -.08]
+    corners = np.array([[-.08, -.15], [.15, -.15], [.15, .15], [-.08, .15]])
+
+    def view(center, *, occupied=False):
+        rgb = np.full((camera.height, camera.width, 3), 200, dtype=np.uint8)
+        points = np.c_[center + corners, np.full(4, .760)]
+        cv2.fillConvexPoly(rgb, np.rint(camera.project(points)).astype(np.int32), (90, 90, 90))
+        if occupied:
+            disk = center + .07 * np.array([[-1., -1.], [-1., 1.], [1., 1.], [1., -1.]])
+            points = np.c_[disk, np.full(4, .760)]
+            cv2.fillConvexPoly(rgb, np.rint(camera.project(points)).astype(np.int32), (150, 150, 150))
+        return rgb, camera
+
+    before = view(original)
+    assert box_content_change(before, view(moved), moved, reference_box=original) < .055
+    assert box_content_change(before, view(moved, occupied=True), moved, reference_box=original) >= .075
 
 
 def test_two_camera_outline_fit_distinguishes_the_floor_from_the_rim():

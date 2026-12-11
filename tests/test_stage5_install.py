@@ -1,13 +1,12 @@
 import cv2
 import numpy as np
-from robofinals.distributed.chamber_schema import JOINT_DEFAULT_POS
+from astra.perception.galbot import JOINT_DEFAULT_POS
 from scipy.spatial.transform import Rotation
 
 from astra.perception.galbot import GalbotCalibration
-from astra.perception.chamber_localization import DISK_Z, RIM_Z, open_chamber_anchor
-from astra.perception.circle_localization import OUTLINE_RING
-from astra.perception.workcell_geometry import find_support
-from stage5_install import REPLACEMENT_Z, find_partial_rim, find_replacement, find_seated_replacement
+from stage2_extract import RIM_Z
+from stage2_extract import DISK_Z, OUTLINE_RING, find_partial_rim, find_support, open_chamber_anchor
+from stage5_install import REPLACEMENT_Z, find_replacement, find_seated_replacement
 
 
 def test_disk_fit_uses_the_outline_to_correct_the_tray_prior():

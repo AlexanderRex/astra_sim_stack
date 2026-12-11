@@ -10,15 +10,12 @@ from astra.perception.localization import _table
 from astra.perception.planar_odometry import PlanarOdometry
 from scipy.spatial.transform import Rotation, Slerp
 
-from astra.perception.chamber_localization import open_chamber_anchor
-from astra.perception.circle_localization import fit_circle
+from stage2_extract import HELD_DISK_CENTER, VISUAL_GRASP_LIMIT_RAD, find_lifted_disk, fit_circle, open_chamber_anchor
 
 
-from astra.perception.packing_box import BOX_RIM_Z, box_center
-
-
-HELD_DISK_CENTER = np.array([-.2614, .0449, .0147])
-VISUAL_GRASP_LIMIT_RAD = 1.69
+BOX_RIM_Z = .773
+HANDLE_VIEW_Z = BOX_RIM_Z + .017
+BOX_HALF_WIDTH = .175
 PACKED_DISK_Z = .733
 # Installation dimensions in the workbench frame. The chamber supplies the
 # initial visual landmark and the box rim supplies the final measurement.
@@ -31,20 +28,51 @@ HELD_DROP_QUAT = np.array([.1878, -.7465, .6170, .1636])
 EXTRACTED_DROP_OFFSET = np.array([.025, -.043, 0.])
 
 
+def box_center(rgb, camera, prediction, yaw):
+    """Find a compact square rim near the expected empty box."""
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    edges = cv2.Canny(gray, 21, 58)
+    distance = cv2.distanceTransform((edges == 0).astype(np.uint8), cv2.DIST_L2, 3)
+    corners = BOX_HALF_WIDTH * np.array([[-1., -1.], [-1., 1.], [1., 1.], [1., -1.]])
+    samples = corners[:, None, :] + (np.roll(corners, -1, axis=0) - corners)[:, None, :] * np.linspace(
+        .12, .88, 21
+    )[None, :, None]
+    frame = Rotation.from_euler("z", yaw).as_matrix()[:2, :2]
+    offsets = np.linspace(-.130, .130, 19)
+    xy = np.stack(np.meshgrid(offsets, offsets), axis=-1).reshape(-1, 2)
+    xy = prediction + xy @ frame.T
+    points = xy[:, None, None, :] + samples[None] @ frame.T
+    uv = camera.project(np.c_[points.reshape(-1, 2), np.full(points.size // 2, BOX_RIM_Z)])
+    valid = np.isfinite(uv).all(axis=1)
+    indices = np.rint(np.where(valid[:, None], uv, -1.)).astype(int)
+    x, y = indices.T
+    valid &= (x >= 2) & (x < camera.width - 2) & (y >= 2) & (y < camera.height - 2)
+    support = np.zeros(len(uv))
+    support[valid] = np.exp(-distance[y[valid], x[valid]] / 2.)
+    perimeter = support.reshape(len(xy), 4, -1).mean(axis=-1)
+    scores = .7 * perimeter.mean(axis=1) + .3 * perimeter.min(axis=1)
+    scores -= .7 * np.linalg.norm(xy - prediction, axis=1)
+    scores[perimeter.min(axis=1) < .20] = 0.
+    best = int(np.argmax(scores))
+    return xy[best] if scores[best] >= .42 else None
+
+
 def packed_disk(rgb, camera, box, *, height=PACKED_DISK_Z):
     return fit_circle(rgb, camera, box, np.linspace(-.10, .10, 27),
                       (.143, .148, .153, .158), height, .7, .43)
 
 
-def box_content_change(reference, current, box):
+def box_content_change(reference, current, box, *, reference_box=None):
     """Measure newly visible material in the center of a stationary packing box."""
     axis = np.linspace(-.114, .114, 45)
     offsets = np.stack(np.meshgrid(axis, axis), axis=-1).reshape(-1, 2)
-    xy = box + offsets[np.linalg.norm(offsets, axis=1) <= .114]
-    samples = np.c_[xy, np.full(len(xy), .760)]
-    visible = np.ones(len(samples), dtype=bool)
+    offsets = offsets[np.linalg.norm(offsets, axis=1) <= .114]
+    if reference_box is None:
+        reference_box = box
+    visible = np.ones(len(offsets), dtype=bool)
     indices = []
-    for rgb, camera in (reference, current):
+    for (rgb, camera), center in ((reference, reference_box), (current, box)):
+        samples = np.c_[center + offsets, np.full(len(offsets), .760)]
         pixels = camera.project(samples)
         valid = np.isfinite(pixels).all(axis=1)
         x, y = np.rint(np.where(valid[:, None], pixels, -1.)).astype(int).T
@@ -57,9 +85,9 @@ def box_content_change(reference, current, box):
     return float(np.mean(np.abs(before - after).mean(axis=1) >= 23.))
 
 
-def packed_handle(rgb, camera, box):
+def packed_handle(rgb, camera, box, *, darkness=110):
     """Locate the part's dark handle recess near the middle of the box."""
-    height = BOX_RIM_Z + .017
+    height = HANDLE_VIEW_Z
     corners = box + np.array([[-.13, -.13], [-.13, .13], [.13, -.13], [.13, .13]])
     pixels = camera.project(np.c_[corners, np.full(len(corners), height)])
     if not np.isfinite(pixels).all():
@@ -69,7 +97,7 @@ def packed_handle(rgb, camera, box):
     if x0 >= x1 or y0 >= y1:
         return None
     crop = cv2.cvtColor(rgb[y0:y1, x0:x1], cv2.COLOR_RGB2GRAY)
-    count, labels, stats, _ = cv2.connectedComponentsWithStats((crop < 110).astype(np.uint8))
+    count, labels, stats, _ = cv2.connectedComponentsWithStats((crop < darkness).astype(np.uint8))
     best = None
     for label in range(1, count):
         if stats[label, cv2.CC_STAT_AREA] < 8:
@@ -85,6 +113,17 @@ def packed_handle(rgb, camera, box):
             if distance <= .095 and (best is None or distance < best[0]):
                 best = distance, np.asarray(center)
     return None if best is None else best[1]
+
+
+def packed_handle_position(head, wrist, cameras):
+    """Triangulate the handle detections projected to the common reference plane."""
+    origins = [cameras[name].base_from_optical[:3, 3] for name in ("head", "right_wrist")]
+    rays = [np.r_[point, HANDLE_VIEW_Z] - origin for point, origin in zip((head, wrist), origins)]
+    lengths = np.linalg.lstsq(np.column_stack((rays[0], -rays[1])), origins[1] - origins[0], rcond=None)[0]
+    first, second = np.asarray(origins) + lengths[:, None] * rays
+    if min(lengths) <= 0. or np.linalg.norm(first - second) > .012:
+        return None
+    return .5 * (first + second)
 
 
 def packed_disk_pose(views, box):
@@ -118,10 +157,10 @@ def packed_disk_pose(views, box):
     return np.r_[xy[col], heights[row]] if evidence[row, col] >= .45 else None
 
 
-def packing_view_wrist(wrist, camera, box):
+def packing_view_wrist(wrist, camera, box, *, elevated=False):
     """Aim the wrist camera at the box from clear space above its near corner."""
     tool_from_camera = np.linalg.inv(transform(wrist[:3], wrist[3:])) @ camera.base_from_optical
-    look_from = np.r_[box + [-.27, -.18], 1.18]
+    look_from = np.r_[box + [-.29, -.08], 1.30] if elevated else np.r_[box + [-.27, -.18], 1.18]
     forward = np.r_[box, PACKED_DISK_Z] - look_from
     forward /= np.linalg.norm(forward)
     right = np.cross(forward, [0., 0., 1.])
@@ -184,7 +223,17 @@ def pack_part(env, observation, anchor, output, *, visual_grasp=False):
                 return False
         return True
 
-    def drive(target, tolerance):
+    def part_still_held():
+        if gripping() < unloaded_at:
+            return True
+        if not visual_grasp:
+            return False
+        images, joints = read_sensors(observation)
+        camera = calibration.cameras(joints)["head"]
+        wrist = calibration.arm_poses(joints)[1]
+        return find_lifted_disk(images["head"], camera, wrist) is not None
+
+    def drive(target, tolerance, *, speed_limit=.19):
         for _ in range(70):
             current_yaw = float(np.arctan2(pose[1, 0], pose[0, 0]))
             change = pose[:2, :2].T @ (target - pose[:2, 2])
@@ -192,14 +241,16 @@ def pack_part(env, observation, anchor, output, *, visual_grasp=False):
             if np.linalg.norm(change) < tolerance and abs(yaw) < .045:
                 action[0, 16:] = 0.
                 return hold(22, track=True)
-            speed = np.clip(1.65 * change, -.19, .19)
+            speed = np.clip(1.65 * change, -speed_limit, speed_limit)
             action[0, 16:] = [*speed, np.clip(1.6 * yaw, -.30, .30)]
             if tick % 20 == 0:
                 trace.append({"step": tick, "base_xy_m": pose[:2, 2].tolist(), "yaw_rad": current_yaw,
                               "goal_xy_m": target.tolist(), "gripper_rad": gripping()})
             if not hold(10, track=True):
+                trace.append({"step": tick, "transport_tracking_lost": lost})
                 return False
-            if gripping() >= unloaded_at:
+            if not part_still_held():
+                trace.append({"step": tick, "transport_part_lost_gripper_rad": gripping()})
                 return False
         return False
 
@@ -245,7 +296,9 @@ def pack_part(env, observation, anchor, output, *, visual_grasp=False):
                 speed[0] = min(0., speed[0])
             yaw_rate = float(np.clip(1.65 * heading, -.22, .22))
             action[0, 16:] = [*speed, yaw_rate]
-            if not hold(10) or not .15 < gripping() < 1.65:
+            if not hold(10):
+                break
+            if gripping() <= .15 or not (part_still_held() if visual_grasp else gripping() < 1.65):
                 break
             turn = Rotation.from_euler("z", -.20 * yaw_rate).as_matrix()[:2, :2]
             center = turn @ (center - .20 * speed)
@@ -289,22 +342,56 @@ def pack_part(env, observation, anchor, output, *, visual_grasp=False):
                 return False
         return False
 
-    def inspect_disk_height(box):
+    def inspect_box(box, yaw):
         _, encoders = read_sensors(observation)
         wrist = calibration.arm_poses(encoders)[1]
         camera = calibration.cameras(encoders)["right_wrist"]
         point, orientation = packing_view_wrist(wrist, camera, box)
         if not (move_wrist(point, orientation, 65) and hold(24)):
-            return None
-        images, encoders = read_sensors(observation)
-        cameras = calibration.cameras(encoders)
-        if "right_wrist" not in images:
-            return None
-        disk = packed_disk_pose([(images[view], cameras[view]) for view in ("head", "right_wrist")], box)
+            return box, None
+        # Release can slide the box on the table. Confirm the new rim center
+        # from two stopped views before measuring the disk against it.
+        first = box_center(*images_and_camera(), box, yaw)
+        if first is not None and .035 < np.linalg.norm(first - box) <= .165:
+            if not hold(12):
+                return box, None
+            confirmed = box_center(*images_and_camera(), box, yaw)
+            if confirmed is not None and np.linalg.norm(confirmed - first) <= .032:
+                trace.append({"step": tick, "packing_box_shift_m": (confirmed - box).tolist()})
+                box = confirmed
+        disk = None
+        for elevated in (False, True):
+            images, encoders = read_sensors(observation)
+            cameras = calibration.cameras(encoders)
+            if "right_wrist" not in images:
+                break
+            if elevated:
+                wrist = calibration.arm_poses(encoders)[1]
+                point, orientation = packing_view_wrist(wrist, cameras["right_wrist"], box, elevated=True)
+                if not (move_wrist(point, orientation, 78) and hold(28)):
+                    break
+                images, encoders = read_sensors(observation)
+                cameras = calibration.cameras(encoders)
+            viewed = packed_disk_pose([(images[view], cameras[view]) for view in ("head", "right_wrist")], box)
+            if viewed is not None:
+                disk = viewed
+                break
         trace.append({"step": tick, "measured_packed_disk_m": None if disk is None else disk.tolist()})
-        return disk
+        return box, disk
 
-    def withdraw_open_gripper(goal, rotation, box):
+    def unhook_over_box(box, tool):
+        # Point the open fingers down over the box so a threaded handle can
+        # slide off without taking the disk away with the retracting wrist.
+        axis = np.cross(tool.apply([-1., 0., 0.]), [0., 0., -1.])
+        tipped = Rotation.from_rotvec(.74 * axis / np.linalg.norm(axis)) * tool
+        unhook = np.r_[box, BOX_RIM_Z + .085] - tipped.apply(HELD_DISK_CENTER)
+        q = tipped.as_quat()
+        trace.append({"step": tick, "unhook_wrist_m": unhook.tolist()})
+        return (move_wrist(unhook + [0., 0., .07], q, 78)
+                and move_wrist(unhook, q, 50) and hold(60)
+                and move_wrist(unhook + [0., 0., .18], q, 68) and hold(28))
+
+    def withdraw_open_gripper(goal, rotation, box, *, reference_box=None):
         unloaded = gripping() >= unloaded_at
         action[0, 15] = 1.
         if not hold(25 if unloaded else 47):
@@ -341,7 +428,7 @@ def pack_part(env, observation, anchor, output, *, visual_grasp=False):
         if not (move_wrist(raised, rotation, 70) and hold(24)):
             return False
         current = images_and_camera()
-        change = box_content_change(empty_box_view, current, box)
+        change = box_content_change(empty_box_view, current, box, reference_box=reference_box)
         disk = packed_disk(*current, box)
         if disk is None or np.max(np.abs(disk - box)) > .045:
             disk = packed_disk(*current, box, height=BOX_RIM_Z - .019)
@@ -357,27 +444,19 @@ def pack_part(env, observation, anchor, output, *, visual_grasp=False):
         if .075 <= change <= .34 and centered_disk:
             return move_wrist(raised + withdrawal, rotation, 65) and hold(28)
 
-        # Release any threaded handle by pointing the fingertips down and
-        # using the measured box center to keep the drop inside the rim.
-        axis = np.cross(tool.apply([-1., 0., 0.]), [0., 0., -1.])
-        tipped = Rotation.from_rotvec(.74 * axis / np.linalg.norm(axis)) * tool
-        unhook = np.r_[box, BOX_RIM_Z + .085] - tipped.apply(HELD_DISK_CENTER)
-        q = tipped.as_quat()
-        trace.append({"step": tick, "unhook_wrist_m": unhook.tolist()})
-        return (move_wrist(unhook, q, 78) and hold(60)
-                and move_wrist(unhook + [0., 0., .18], q, 68) and hold(28))
+        return unhook_over_box(box, tool)
 
-    def deposit(goal, orientation, box):
+    def deposit(goal, orientation, box, *, reference_box=None):
         hover = goal + [0., 0., .13]
         if not (move_wrist(goal + [0., 0., .30], orientation, 105)
                 and move_wrist(hover, orientation, 55) and hold(34)):
             return False
         if gripping() >= unloaded_at:
-            return withdraw_open_gripper(hover, orientation, box)
+            return withdraw_open_gripper(hover, orientation, box, reference_box=reference_box)
         return (move_wrist(goal, orientation, 65) and hold(40)
-                and withdraw_open_gripper(goal, orientation, box))
+                and withdraw_open_gripper(goal, orientation, box, reference_box=reference_box))
 
-    def recover_disk(disk, goal, rotation, box):
+    def recover_disk(disk, goal, rotation, box, reference_box):
         # The round part was released with this handle orientation. Approach
         # the observed landing point with the fingers open before regrasping.
         wrist = disk - [0., 0., .005] - rotation.apply(HELD_DISK_CENTER)
@@ -390,7 +469,7 @@ def pack_part(env, observation, anchor, output, *, visual_grasp=False):
         if not (hold(35) and .15 < gripping() < 1.65
                 and move_wrist(wrist + [0., 0., .18], orientation, 60) and .15 < gripping() < 1.65):
             return False
-        return deposit(goal, orientation, box)
+        return deposit(goal, orientation, box, reference_box=reference_box)
 
     def nudge_disk(disk, box):
         shift = box - disk[:2]
@@ -400,9 +479,10 @@ def pack_part(env, observation, anchor, output, *, visual_grasp=False):
         inward = shift / distance
         heading = float(np.arctan2(inward[1], inward[0]))
         tool = Rotation.from_euler("z", heading) * Rotation.from_euler("y", -1.96)
-        tip = np.r_[disk[:2] - .038 * inward, BOX_RIM_Z + .065]
+        tip = np.r_[disk[:2] - .038 * inward, max(BOX_RIM_Z + .065, disk[2] + .037)]
         start = tip - tool.apply([-.285, 0., 0.])
-        end = start + np.r_[min(.065, distance + .025) * inward, -.033]
+        depth = min(.067, tip[2] - max(BOX_RIM_Z + .008, disk[2] - .016))
+        end = start + np.r_[min(.065, distance + .025) * inward, -depth]
         q = tool.as_quat()
         if not move_wrist(start + [0., 0., .11], q, 75):
             return False
@@ -414,56 +494,179 @@ def pack_part(env, observation, anchor, output, *, visual_grasp=False):
         action[0, 15] = 1.
         return hold(28)
 
-    def verify_part_near_rim(box, disk):
+    def verify_part_near_rim(box, disk, reference_box, *, require_wrist_handle=False, centered_handle=False):
         # A tilted but supported part can bias the flat outline fit. Confirm
         # its central handle independently after the open wrist is clear.
-        if np.max(np.abs(disk[:2] - box)) > .095 or disk[2] > BOX_RIM_Z + .043:
+        lateral_error = np.max(np.abs(disk[:2] - box))
+        offset_outline = lateral_error > .085
+        needs_handle_height = centered_handle and (disk[2] > BOX_RIM_Z + .012 or offset_outline)
+        max_outline_height = BOX_RIM_Z + (.055 if needs_handle_height else .027)
+        # A high outline can belong to a tilted disk overhanging the rim.
+        # Require its triangulated handle to be closer to the box center.
+        stereo_center_limit = .040 if disk[2] > BOX_RIM_Z + .045 else .045 if offset_outline else .065
+        if lateral_error > .095 or disk[2] > max_outline_height:
             return False
-        if packed_handle(*empty_box_view, box) is not None:
+        if packed_handle(*empty_box_view, reference_box) is not None:
             return False
         previous = None
-        for _ in range(3):
-            current = images_and_camera()
-            change = box_content_change(empty_box_view, current, box)
+        previous_stereo = None
+        wrist_reference = None
+        samples = 5 if needs_handle_height else 4 if centered_handle else 3
+        for _ in range(samples):
+            images, joints = read_sensors(observation)
+            cameras = calibration.cameras(joints)
+            current = images["head"], cameras["head"]
+            change = box_content_change(empty_box_view, current, box, reference_box=reference_box)
             handle = packed_handle(*current, box)
+            if centered_handle and handle is None:
+                handle = packed_handle(*current, box, darkness=100)
+                if handle is None:
+                    handle = packed_handle(*current, box, darkness=90)
+            matching = False
+            stereo = None
+            if handle is not None and needs_handle_height:
+                stereo = packed_handle_at_rim(images, cameras, box, handle, center_limit=stereo_center_limit)
+                matching = stereo is not None
+            elif handle is not None and (require_wrist_handle or centered_handle):
+                wrist_handle = (packed_handle(images["right_wrist"], cameras["right_wrist"], box)
+                                if "right_wrist" in images else None)
+                matching = wrist_handle is not None and np.linalg.norm(handle - wrist_handle) <= .024
+                if centered_handle and not matching and "right_wrist" in images:
+                    # A dark reflection can join the edge of the handle in
+                    # the wrist image. Check the darker core against the head.
+                    wrist_handle = packed_handle(images["right_wrist"], cameras["right_wrist"], box, darkness=100)
+                    matching = wrist_handle is not None and np.linalg.norm(handle - wrist_handle) <= .024
+                    if not matching and BOX_RIM_Z - .010 <= disk[2] <= BOX_RIM_Z + .012:
+                        # Glare can erase the wrist handle while leaving the
+                        # disk outline visible in both cameras at tray height.
+                        height = BOX_RIM_Z - .028
+                        head_disk = packed_disk(*current, box, height=height)
+                        wrist_disk = packed_disk(images["right_wrist"], cameras["right_wrist"], box, height=height)
+                        matching = (head_disk is not None and wrist_disk is not None
+                                    and np.linalg.norm(head_disk - wrist_disk) <= .030
+                                    and np.linalg.norm(handle - wrist_disk) <= .065)
+                if require_wrist_handle and not matching:
+                    handle = None
+            reference = box if centered_handle else disk[:2]
+            tolerance = .065 if centered_handle else .045
             if (handle is not None and .075 <= change <= .34 and gripping() < .18
-                    and np.linalg.norm(handle - disk[:2]) <= .045):
-                if previous is not None and np.linalg.norm(handle - previous) <= .022:
+                    and np.linalg.norm(handle - reference) <= tolerance):
+                if matching:
+                    wrist_reference = handle
+                stable_head = previous is not None and np.linalg.norm(handle - previous) <= .022
+                if not stable_head:
+                    previous_stereo = None
+                confirmed_center = (not centered_handle or wrist_reference is not None
+                                    and np.linalg.norm(handle - wrist_reference) <= .022)
+                confirmed_height = (not needs_handle_height or stereo is not None and previous_stereo is not None
+                                    and np.linalg.norm(stereo - previous_stereo) <= .022)
+                if stable_head and confirmed_center and confirmed_height:
                     trace.append({"step": tick, "verified_packed_handle_m": handle.tolist()})
                     return True
                 previous = handle
+                # Brief wrist glare is common while the head still tracks
+                # the same stationary handle. Keep the last usable depth.
+                if stereo is not None:
+                    previous_stereo = stereo
             else:
                 previous = None
+                previous_stereo = None
             if not hold(32):
                 return False
         return False
 
-    def verify_release(box):
-        first = packed_disk(*images_and_camera(), box)
-        disk = inspect_disk_height(box)
+    def confirm_packed_from_both_views(box):
+        previous = None
+        for _ in range(4):
+            images, joints = read_sensors(observation)
+            cameras = calibration.cameras(joints)
+            if "right_wrist" not in images or gripping() >= .18:
+                return False
+            height = BOX_RIM_Z - .028
+            head = packed_disk(images["head"], cameras["head"], box, height=height)
+            wrist = packed_disk(images["right_wrist"], cameras["right_wrist"], box, height=height)
+            if (head is not None and wrist is not None and np.linalg.norm(head - wrist) <= .030
+                    and np.max(np.abs(wrist - box)) <= .10):
+                if previous is not None and np.linalg.norm(wrist - previous) <= .022:
+                    trace.append({"step": tick, "verified_packed_stereo_m": wrist.tolist()})
+                    return True
+                previous = wrist
+            if not hold(16):
+                return False
+        return False
+
+    def packed_handle_at_rim(images, cameras, box, head, *, center_limit=.095):
+        if "right_wrist" not in images:
+            return None
+        head_view = images["head"], cameras["head"]
+        wrist_view = images["right_wrist"], cameras["right_wrist"]
+        wrists = [packed_handle(*wrist_view, box, darkness=darkness) for darkness in (110, 100, 90)]
+        for darkness in (None, 100, 90):
+            candidate = head if darkness is None else packed_handle(*head_view, box, darkness=darkness)
+            for wrist in wrists:
+                if candidate is None or wrist is None or np.linalg.norm(candidate - wrist) > .024:
+                    continue
+                position = packed_handle_position(candidate, wrist, cameras)
+                if (position is not None and BOX_RIM_Z - .023 <= position[2] <= BOX_RIM_Z + .023
+                        and np.linalg.norm(position[:2] - box) <= center_limit):
+                    return position
+        return None
+
+    def verify_release(reference_box, yaw):
+        box, disk = inspect_box(reference_box, yaw)
         if finished:
-            return False, None
-        change = box_content_change(empty_box_view, images_and_camera(), box)
+            return False, None, box
+        change = box_content_change(empty_box_view, images_and_camera(), box, reference_box=reference_box)
         trace.append({"step": tick, "packed_box_change": change})
         minimum_change = .055 if disk is not None else .075
         if change < minimum_change:
-            return False, None
+            return False, None, box
         if disk is not None:
-            lateral_error = np.max(np.abs(disk[:2] - box))
+            lateral_error = float(np.max(np.abs(disk[:2] - box)))
+            if BOX_RIM_Z - .025 < disk[2] <= BOX_RIM_Z + .006 and lateral_error >= .045:
+                # A flat outline can lock onto the tray under a tilted disk.
+                # Use the handle to locate the disk before trying to seat it.
+                images, joints = read_sensors(observation)
+                cameras = calibration.cameras(joints)
+                head = packed_handle(images["head"], cameras["head"], box)
+                handle = packed_handle_at_rim(images, cameras, box, head)
+                if (handle is not None and np.linalg.norm(disk[:2] - handle[:2]) >= .055
+                        and np.linalg.norm(handle[:2] - box) >= .036):
+                    trace.append({"step": tick, "disk_reseat_handle_m": handle.tolist()})
+                    return False, np.r_[handle[:2], disk[2]], box
+            if disk[2] > BOX_RIM_Z + .006 and lateral_error >= .025:
+                # A disk perched on the rim can still yield a repeatable
+                # circle on the floor plane. Require the newly visible
+                # handle in both cameras before accepting this fit.
+                if verify_part_near_rim(box, disk, reference_box, centered_handle=True):
+                    # A near-rim outline can follow a reflection along the
+                    # tray. Use the observed, stationary handle to locate it.
+                    return True, disk, box
+                if verify_part_near_rim(box, disk, reference_box, require_wrist_handle=True):
+                    return True, disk, box
+                trace.append({"step": tick, "elevated_disk_offset_m": lateral_error})
+                return False, disk, box
+        if change >= .075 and confirm_packed_from_both_views(box):
+            return True, disk, box
+        if disk is not None:
             clearance = BOX_HALF_WIDTH - .150 - lateral_error
             if disk[2] <= BOX_RIM_Z - .024 and clearance >= -.060:
-                return True, disk
+                return True, disk, box
+            if disk[2] <= BOX_RIM_Z - .024 and verify_part_near_rim(box, disk, reference_box, centered_handle=True):
+                # A low outline fit can track the tray edge instead of the
+                # disk. The centered, stationary handle provides a second fit.
+                return True, disk, box
             if disk[2] <= BOX_RIM_Z + .012 and lateral_error <= .060:
-                return True, disk
-            if lateral_error <= .060 and disk[2] <= BOX_RIM_Z + .052:
+                return True, disk, box
+            if lateral_error <= .060 and disk[2] <= BOX_RIM_Z + .027:
                 # A shallow view can fit several heights to a tilted disk.
                 # Confirm the projected outline on the working box plane
                 # before touching a disk whose image already looks settled.
                 height = min(float(disk[2]), BOX_RIM_Z - .019)
                 if confirm_packed_disk(box, None, height=height, tolerance=.061):
-                    return True, disk
-            return verify_part_near_rim(box, disk), disk
-        return confirm_packed_disk(box, first), disk
+                    return True, disk, box
+            return verify_part_near_rim(box, disk, reference_box), disk, box
+        return confirm_packed_disk(box, None), disk, box
 
     reason = "empty_gripper"
     if anchor is None:
@@ -499,38 +702,49 @@ def pack_part(env, observation, anchor, output, *, visual_grasp=False):
             backward = chamber_frame @ np.array([-.20, 0.])
             desired_box = chamber_frame @ np.array([.70, -.34])
             transport = box - desired_box + chamber_frame @ np.array([-.12, 0.])
-            if drive(backward, .027) and drive(transport, .035):
-                reason = "box_not_visible"
+            if drive(backward, .027, speed_limit=.09 if visual_grasp else .19) and drive(transport, .035):
                 relative_yaw = forward_yaw - float(np.arctan2(pose[1, 0], pose[0, 0]))
                 estimate = pose[:2, :2].T @ (box - pose[:2, 2])
                 found = box_center(*images_and_camera(), estimate, relative_yaw)
-                if found is not None:
+                if found is None:
+                    trace.append({"step": tick, "pack_box_search_prior_m": estimate.tolist()})
+                    ready = reach_box_from_held_start(estimate, relative_yaw)
+                    if ready is not None:
+                        found, relative_yaw = ready
+                else:
                     box = pose[:2, :2] @ found + pose[:2, 2]
-                    reason = "box_alignment_failed"
+                    found = None
                     if drive(box - desired_box, .020):
                         relative_yaw = forward_yaw - float(np.arctan2(pose[1, 0], pose[0, 0]))
                         estimate = pose[:2, :2].T @ (box - pose[:2, 2])
                         found = box_center(*images_and_camera(), estimate, relative_yaw)
-                        if found is not None:
-                            reference, camera = images_and_camera()
-                            empty_box_view = reference.copy(), camera
-                            goal, rotation = level_release_pose(found, relative_yaw, EXTRACTED_DROP_OFFSET)
-                            q = rotation.as_quat()
-                            trace.append({"step": tick, "box_xy_m": found.tolist(), "release_target_m": goal.tolist()})
-                            reason = "release_interrupted"
-                            if deposit(goal, q, found):
-                                reason = "part_not_seen_in_box"
-                                placed, disk = verify_release(found)
-                                if placed:
-                                    reason = "release_finished"
-                                elif disk is not None and not finished:
-                                    reason = "part_above_box_floor"
-                                    if nudge_disk(disk, found):
-                                        placed, disk = verify_release(found)
-                                    if not placed and disk is not None and not finished and recover_disk(disk, goal, rotation, found):
-                                        placed, _ = verify_release(found)
-                                    if placed:
-                                        reason = "release_finished"
+                reason = "box_not_visible"
+                if found is not None:
+                    reference, camera = images_and_camera()
+                    empty_box_view = reference.copy(), camera
+                    goal, rotation = level_release_pose(found, relative_yaw, EXTRACTED_DROP_OFFSET)
+                    q = rotation.as_quat()
+                    trace.append({"step": tick, "box_xy_m": found.tolist(), "release_target_m": goal.tolist()})
+                    reason = "release_interrupted"
+                    if deposit(goal, q, found):
+                        reason = "part_not_seen_in_box"
+                        placed, disk, observed_box = verify_release(found, relative_yaw)
+                        if not placed and disk is None and not finished and gripping() < .18:
+                            # An open encoder reading also occurs with a handle
+                            # hanging from one finger. Reseat it over the last
+                            # unobscured box center before looking again.
+                            if unhook_over_box(found, rotation):
+                                placed, disk, observed_box = verify_release(found, relative_yaw)
+                        if not placed and disk is not None and not finished:
+                            reason = "placement_not_confirmed"
+                            if nudge_disk(disk, observed_box):
+                                placed, disk, observed_box = verify_release(found, relative_yaw)
+                            if not placed and disk is not None and not finished:
+                                recovery_goal = goal + np.r_[observed_box - found, 0.]
+                                if recover_disk(disk, recovery_goal, rotation, observed_box, found):
+                                    placed, _, _ = verify_release(found, relative_yaw)
+                        if placed:
+                            reason = "release_finished"
 
     path = Path(output)
     path.mkdir(parents=True, exist_ok=True)

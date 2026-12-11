@@ -9,24 +9,27 @@ from policy.base import BasePolicy
 from scipy.spatial.transform import Rotation, Slerp
 
 from astra.perception.galbot import read_sensors
-from astra.perception.localization import WorkbenchLocalizer, _line_support, _table
+from astra.perception.localization import (
+    WorkbenchLocalizer, _inside_image, _line_support, _mask_at, _roof_material_support, _table,
+)
 from astra.perception.planar_odometry import PlanarOdometry
 from astra.perception.view_search import ViewSearch
-from astra.perception.chamber_localization import DISK_Z, open_chamber_anchor
-from astra.perception.disk_localization import find_disk, find_front_yaw
-from astra.perception.workcell_geometry import TABLE_HEIGHT, TABLE_TO_CHAMBER, find_support, front_heading
-from astra.perception.lid_localization import closed_lid_anchor
+from stage2_extract import (
+    DISK_Z,
+    EXTRACTION_START_DISTANCE,
+    EXTRACTION_START_HEADING,
+    find_disk,
+    find_open_disk,
+    find_support,
+    open_chamber_anchor,
+)
+from stage4_wipe import TABLE_HEIGHT, find_wipe_chamber, table_chamber_estimate
 from workcell_motion import WorkcellMotion
 
 
-# Keep the wrist clear of the rim when checking the open chamber.
-EXTRACTION_START_DISTANCE = .74
-EXTRACTION_START_HEADING = .28
-# The physical stop is at 90 degrees. The camera fit samples 2.5-degree bins.
-LID_STOP_ANGLE = np.deg2rad(87.5)
-LID_CHECK_INTERVAL_TICKS = 50
-LID_CHECK_SAMPLES = 9
-LID_CHECK_MAX_SAMPLES = 11
+# The vision fit uses a 2.5-degree grid. Allow its last bin before the 90-degree stop.
+LID_STOP_VIEW_DEGREES = 87.5
+LID_STOP_OVERTRAVEL_M = .060
 
 
 def planar_rotation(yaw):
@@ -100,50 +103,60 @@ def raised_lid_angle(rgb, camera, center, heading, *, partial=False, clipped=Fal
     return float(angles[row]) if scores[row, column] >= (.64 if partial else .57) else None
 
 
-def find_open_disk(rgb, camera, rim):
-    """Measure the visible old disk and the chamber's front heading."""
+def closed_lid_anchor(rgb, camera, *, require_panel=True):
+    """Fit the closed roof without requiring the whole tabletop in view."""
+    roof_z = 1.127
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-    disk = find_disk(gray, camera)
-    yaw = None if disk is None else find_front_yaw(gray, camera, disk)
-    if yaw is None and rim is not None:
-        disk = find_disk(gray, camera, near=rim[0][:2])
-        yaw = rim[1]
-    if disk is not None and yaw is not None and .48 <= disk[0] <= 1.30:
-        if abs(disk[1]) <= .46 and abs(yaw) <= .52:
-            return disk, yaw
-    return None
-
-
-def table_chamber_estimate(table):
-    if table is None or table.score < .36:
+    lines = cv2.createLineSegmentDetector().detect(gray)[0]
+    if lines is None:
         return None
-    heading = front_heading(table.yaw_rad)
-    if abs(heading) > .60:
-        return None
-    offset = Rotation.from_euler("z", heading).apply([*TABLE_TO_CHAMBER, 0.])[:2]
-    predicted = np.asarray(table.base_xyz_m[:2]) + offset
-    return np.r_[predicted, DISK_Z], heading
-
-
-def find_open_chamber(rgb, camera, previous=None):
-    """Locate the cavity's circular support with a tabletop or tracked prior."""
-    rough = table_chamber_estimate(_table(rgb, camera, TABLE_HEIGHT))
-    if rough is not None:
-        predicted, heading = rough
-        if previous is None or np.linalg.norm(predicted[:2] - previous[0][:2]) <= .24:
-            support = find_support(rgb, camera, predicted[:2])
-            if support is not None:
-                return np.r_[support, DISK_Z], heading
-    if previous is None:
-        return None
-    center, heading = previous
-    support = find_support(rgb, camera, center[:2])
-    if support is None:
-        return None
-    rim = open_chamber_anchor(rgb, camera, max_rim_slope=.70, max_lateral=.52)
-    if rim is not None and np.linalg.norm(rim[0][:2] - support) <= .11 and abs(rim[1] - heading) <= .20:
-        heading = rim[1]
-    return np.r_[support, DISK_Z], heading
+    edge_distance = cv2.distanceTransform((cv2.Canny(gray, 20, 62) == 0).astype(np.uint8),
+                                          cv2.DIST_L2, 3)
+    neutral = np.ptp(rgb, axis=2) < 27
+    # Scene lighting can render the same lid dark or clipped white.
+    material = neutral & (gray >= 35)
+    midtone = material & (gray > 140) & (gray < 240)
+    panel = neutral & (gray > 10) & (gray < 130)
+    width, height = np.meshgrid(np.linspace(-.239, .239, 7), np.linspace(.845, 1.040, 6))
+    best = None
+    for line in lines.reshape(-1, 2, 2):
+        if np.linalg.norm(line[1] - line[0]) < 120:
+            continue
+        ends = camera.pixels_on_plane(line, roof_z)[:, :2]
+        if not np.isfinite(ends).all():
+            continue
+        offset = ends[1] - ends[0]
+        length = np.linalg.norm(offset)
+        front_edge = ends.mean(axis=0)
+        if not .48 < length < .80 or abs(offset[0]) > .52 * abs(offset[1]):
+            continue
+        if not .19 < front_edge[0] < 1.30 or abs(front_edge[1]) > .72:
+            continue
+        lateral = np.sign(offset[1]) * offset / length
+        forward = np.array([lateral[1], -lateral[0]])
+        for shift in (-.05, 0., .05):
+            front = front_edge + shift * lateral
+            back = front + .70 * forward
+            corners = np.asarray([front - .35 * lateral, front + .35 * lateral,
+                                  back + .35 * lateral, back - .35 * lateral])
+            uv = camera.project(np.c_[corners, np.full(4, roof_z)])
+            if not np.isfinite(uv).all() or _roof_material_support(material, uv) < .78:
+                continue
+            sample = front + width.ravel()[:, None] * lateral
+            panel_score = float(_mask_at(panel, camera.project(np.c_[sample, height.ravel()]), camera).mean())
+            if require_panel and panel_score < .49:
+                continue
+            roof_edges = _line_support(edge_distance, uv)
+            if _roof_material_support(midtone, uv) < .78:
+                # A cropped near-white tabletop can look like the lid. Require
+                # the whole outline when relying on the wider exposure range.
+                if not _inside_image(uv, camera, border=2).all() or roof_edges < .48:
+                    continue
+            score = roof_edges - .15 * abs(length - .70) + .18 * panel_score
+            if best is None or score > best[0]:
+                yaw = float(np.arctan2(forward[1], forward[0]))
+                best = score, front + .339 * forward, yaw
+    return None if best is None or best[0] < .40 else best[1:]
 
 
 class LidPushPolicy(BasePolicy):
@@ -166,7 +179,6 @@ class LidPushPolicy(BasePolicy):
             return self.push_once(env, observation, config, video_writer)
 
         output = Path(config["save_path"])
-        self.episode_finished = False
         attempts = (
             {"lid_push_handoff": False, "lid_push_bridge_occlusions": True},
             {"lid_push_contact_depth_m": .024, "lid_push_handle_lateral_m": .020},
@@ -177,6 +189,7 @@ class LidPushPolicy(BasePolicy):
         partly_open = False
         for index, changes in enumerate(attempts):
             options = {**config, "lid_push_part_present": True, "lid_push_handoff": True,
+                       "lid_push_full_height": True,
                        **changes, "lid_push_allow_open_rim": partly_open,
                        "save_path": str(output if index == 0 else output / f"attempt_{index + 1}")}
             finished_push = self.push_once(env, observation, options, video_writer)
@@ -214,21 +227,13 @@ class LidPushPolicy(BasePolicy):
                     if view is not None or not motion.hold(12):
                         break
                     view = self.observed_open_lid(*motion.head())
-            for press in range(3):
-                if view is not None and view[2] < np.deg2rad(40.):
-                    break
-                if view is not None and (view[2] < LID_STOP_ANGLE or press > 0):
-                    if not self.push_mid_panel(motion, view, lower=press == 1):
-                        if motion.finished:
-                            self.episode_finished = True
-                            return False
-                        break
-                stable, view = self.observe_opening(motion)
-                if stable:
-                    self.chamber_view = view[:2]
-                    return True
-                if motion.finished or view is None:
-                    break
+            if view is not None and view[2] < np.deg2rad(LID_STOP_VIEW_DEGREES):
+                self.push_mid_panel(motion, view)
+                if motion.finished:
+                    self.episode_finished = True
+                    return False
+            if self.observe_opening(motion):
+                return True
             if motion.finished or index == len(attempts) - 1:
                 self.episode_finished = motion.finished
                 return False
@@ -243,30 +248,36 @@ class LidPushPolicy(BasePolicy):
         return False
 
     @staticmethod
-    def observed_open_lid(rgb, camera, *, prior=None):
+    def observed_open_lid(rgb, camera):
         rim = open_chamber_anchor(rgb, camera, max_rim_slope=.75, max_lateral=.60)
         disk = find_open_disk(rgb, camera, rim)
-        views = [prior, disk, rim]
+        views = [disk, rim]
         table = table_chamber_estimate(_table(rgb, camera, TABLE_HEIGHT))
         if table is not None:
             center, heading = table
             old_part = find_disk(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), camera, near=center[:2])
             if old_part is not None:
                 views.append((old_part, heading))
-        # Try full contours at all associated locations before accepting a
-        # cropped or partial match from a single candidate.
-        fits = [(view, fit) for fit in ({}, {"clipped": True}, {"partial": True}) for view in views]
-        # The measured table supplies a candidate hinge when the dark cavity
-        # hides the rim and disk. Require the lid outline and its metal interior.
-        fits.extend(((table, {"partial": True}), (table, {"clipped": True})))
-        for view, fit in fits:
-            if (view is None or abs(view[1]) > .52 or not .48 <= view[0][0] <= 1.25
-                    or abs(view[0][1]) > .48):
+        for view in views:
+            if view is None:
                 continue
-            angle = raised_lid_angle(rgb, camera, *view, **fit)
-            if angle is not None and angle >= np.deg2rad(30.):
-                return *view, angle
+            center, heading = view
+            if abs(heading) > .35 or not .48 <= center[0] <= 1.25 or abs(center[1]) > .48:
+                continue
+            for fit in ({}, {"clipped": True}, {"partial": True}):
+                angle = raised_lid_angle(rgb, camera, *view, **fit)
+                if angle is not None and angle >= np.deg2rad(36.):
+                    return *view, angle
         return None
+
+    @classmethod
+    def opening_observation(cls, rgb, camera):
+        lid = cls.observed_open_lid(rgb, camera)
+        if lid is not None:
+            return lid[0], lid[2]
+        rim = open_chamber_anchor(rgb, camera, max_rim_slope=.75, max_lateral=.54)
+        disk = find_open_disk(rgb, camera, rim)
+        return (None, None) if disk is None else (disk[0], None)
 
     @staticmethod
     def panel_dock_measurement(rgb, camera, previous):
@@ -284,161 +295,152 @@ class LidPushPolicy(BasePolicy):
             heading = rim[1]
         return disk, heading
 
-    def dock_for_panel_press(self, motion, center, heading, desired):
-        for _ in range(3):
+    def dock_for_panel_press(self, motion, center, heading):
+        desired = np.array([.49, -.235])
+        previous = center, heading
+        missing = 0
+        for _ in range(63):
+            center, heading = previous
             error = center[:2] - planar_rotation(heading) @ desired
-            if np.linalg.norm(error) > .48 or abs(heading) > .52:
+            if np.linalg.norm(error) < .028 and abs(heading) < .080:
+                motion.action[0, 16:] = 0.
+                if not motion.hold(18):
+                    return None
+                view = self.panel_dock_measurement(*motion.head(), previous)
+                if view is not None:
+                    correction = view[0][:2] - planar_rotation(view[1]) @ desired
+                    if np.linalg.norm(correction) <= .040 and abs(view[1]) <= .104:
+                        return view
+                    previous = view
+                    missing = 0
+                    continue
+                missing = max(missing, 1)
+
+            speed = np.clip(1.65 * error, -.115, .115)
+            if abs(error[1]) > .14 or abs(heading) > .17:
+                speed[0] = min(speed[0], 0.)
+            yaw_rate = float(np.clip(1.6 * heading, -.18, .18))
+            motion.action[0, 16:] = [*speed, yaw_rate] if missing == 0 else 0.
+            if not motion.hold(10):
                 return None
-            # The lid can obscure the rim heading while the base is turning.
-            # Move in the camera-odometry frame and reacquire the fixture once
-            # stopped, so a stale rim estimate cannot keep turning the base.
-            target = motion.pose[:2, :2] @ error + motion.pose[:2, 2]
-            if not motion.drive(target, motion.yaw + heading, speed_limit=.13):
-                print("Lid panel dock: camera odometry lost the approach", flush=True)
-                return None
-            view = self.panel_dock_measurement(*motion.head(), (np.r_[desired, center[2]], 0.))
-            if view is None:
-                print("Lid panel dock: chamber not reacquired after settling", flush=True)
-                return None
-            center, heading = view
-            correction = center[:2] - planar_rotation(heading) @ desired
-            if np.linalg.norm(correction) <= .045 and abs(heading) <= .10:
-                return view
+            view = self.panel_dock_measurement(*motion.head(), previous)
+            if view is not None:
+                previous = view
+                missing = 0
+            else:
+                missing += 1
+                if missing >= 7:
+                    break
+        motion.action[0, 16:] = 0.
         return None
 
-    def push_mid_panel(self, motion, view, *, lower=False):
+    def push_mid_panel(self, motion, view):
         center, heading, angle = view
-        pitch = np.deg2rad(160. if lower else 170.)
-        height = 1.38 if lower else 1.44
-        # Approach from the inboard side of Table291. The outboard
-        # chassis path overlaps its low support in scene04_1.usd.
-        lateral = .13
-        tip_height = height + .285 * np.sin(pitch)
-        clearance = .585 - .285 * np.cos(pitch) - .359 + (tip_height - 1.122) / np.tan(angle)
-        far_stance = [max(.86, clearance + .10), lateral]
-        docked = self.dock_for_panel_press(motion, center, heading, far_stance)
+        if angle >= np.deg2rad(LID_STOP_VIEW_DEGREES):
+            return True
+        docked = self.dock_for_panel_press(motion, center, heading)
         if docked is None:
             return False
         center, heading = docked
-        chamber = Rotation.from_euler("z", heading)
-        forward = chamber.apply([1., 0., 0.])
-        orientation = chamber * Rotation.from_euler("y", pitch)
-        # Keep the wrist and forearm above the front lip as the base moves
-        # in. A forward-tilted low wrist can reach the panel with its tips
-        # while still catching the housing with the forearm.
-        prepared = chamber.apply([.585, lateral, height])
-
-        # Set the wrist in free space. Interpolating its orientation from
-        # the withdrawn handle pose near the lid can bind the elbow or wrist.
-        open_pose = prepared - .13 * forward + [0., 0., .035]
-        motion.action[0, :7] = motion.arm_poses()[0]
-        if not (motion.wrist(0, open_pose, orientation, 92)
-                and motion.wrist(0, prepared, orientation, 78)):
+        expected = center[:2]
+        if not (.445 <= expected[0] <= .56 and -.30 <= expected[1] <= -.16 and abs(heading) <= .16):
             return False
-        for _ in range(7):
-            actual = motion.arm_poses()[0]
-            if np.linalg.norm(actual[:3] - prepared) <= .04:
-                break
+        print(f"Lid panel stance at {expected.round(3)} m and {heading:.3f} rad", flush=True)
+
+        chamber = Rotation.from_euler("z", heading)
+        orientation = chamber * Rotation.from_euler("y", np.pi)
+        fingertip_offset = orientation.apply([-.285, 0., 0.])
+        forward = chamber.apply([1., 0., 0.])
+        hinge = np.r_[expected, 1.122] + chamber.apply([.359, 0., 0.])
+        height = .32
+        reach = height / np.tan(np.clip(angle, np.deg2rad(38.), np.deg2rad(84.)))
+        before = hinge + [0., 0., height] - (reach + .072) * forward - fingertip_offset
+        beyond_stop = hinge + [0., 0., height] + LID_STOP_OVERTRAVEL_M * forward - fingertip_offset
+        if not (motion.wrist(1, before - .09 * forward + [0., 0., .09], orientation, 64)
+                and motion.wrist(1, before, orientation, 62) and motion.hold(16)):
+            return False
+
+        def panel_entry_reached():
+            wrist = motion.arm_poses()[1]
+            angle_error = (orientation.inv() * Rotation.from_quat(wrist[3:])).magnitude()
+            return np.linalg.norm(wrist[:3] - before) <= .065 and angle_error <= .26
+
+        if not panel_entry_reached():
+            # Changing pitch while moving toward the panel can fold the
+            # elbow against its limit. Turn the wrist in the clear aisle.
+            actual = motion.arm_poses()[1]
+            current = Rotation.from_quat(actual[3:])
+            parking = np.array([.25, -.43, 1.49])
+            motion.action[0, 7:14] = actual
+            if not (motion.wrist(1, parking, current, 55) and motion.wrist(1, parking, orientation, 65)
+                    and motion.wrist(1, before, orientation, 78) and motion.hold(16)
+                    and panel_entry_reached()):
+                return False
+
+        # A horizontal push at reachable height rotates the raised panel;
+        # the hand can stay below the outer handle throughout the stroke.
+        span = beyond_stop - before
+        for fraction in np.r_[np.linspace(0., 1., 142)[1:], np.ones(85)]:
+            target = before + fraction * span
+            actual = motion.arm_poses()[1, :3]
+            excess = max(0., float((target - actual) @ forward) - .032)
+            motion.action[0, 7:10] = target - excess * forward
+            if not motion.step():
+                return False
+
+        actual = motion.arm_poses()[1]
+        remaining = float((beyond_stop - actual[:3]) @ forward)
+        if remaining > .025:
+            # When the wrist is near its comfortable reach, carry the
+            # pressure forward a few centimetres with the centered base.
+            motion.action[0, 16:18] = .052 * forward[:2]
+            if not motion.hold(47):
+                return False
+            motion.action[0, 16:] = 0.
             if not motion.hold(18):
                 return False
+            actual = motion.arm_poses()[1]
 
-        actual = motion.arm_poses()[0]
-        tip = actual[:3] + Rotation.from_quat(actual[3:]).apply([-.285, 0., 0.])
-        setup_error = float(np.linalg.norm(actual[:3] - prepared))
-        _, joints = read_sensors(motion.observation)
-        left_angles = [float(np.rad2deg(joints[motion.calibration.joints[f"left_arm_joint{i}"][0]]))
-                       for i in range(1, 8)]
-        # In the chamber frame the hinge is .359 m beyond the cavity center.
-        # Allow for wrist deflection under load while keeping the base clear.
-        hinge_reach = float(tip @ forward - .359)
-        stop_distance = max(.435, hinge_reach - .062)
-        measured = self.panel_dock_measurement(*motion.head(), (center, heading))
-        travel = 0. if measured is None else float(measured[0] @ forward - stop_distance)
-        ready = (setup_error <= .065 and hinge_reach - stop_distance >= .025
-                 and stop_distance <= .54 and .25 <= travel <= .65
-                 and actual[2] >= 1.35 and 1.34 <= tip[2] <= 1.57
-                 and abs(tip[1] - center[1]) <= .10)
-        commanded_stroke = 0.
-        if ready:
-            # Use the aligned heading for the final stroke. The nearby hand
-            # can occlude the disk and make lateral vision corrections drift.
-            contact_travel = .17
-            for distance, speed in ((travel - contact_travel, .092), (contact_travel, .034)):
-                ticks = int(round(distance / (speed * .02)))
-                motion.action[0, 16:18] = speed * forward[:2]
-                if not motion.hold(ticks):
-                    return False
-                commanded_stroke += ticks * speed * .02
-            motion.action[0, 16:] = 0.
-            # Take up the remaining compliance after the base has stopped.
-            if not (motion.wrist(0, prepared + .025 * forward, orientation, 45) and motion.hold(24)):
-                return False
-            # Withdraw the whole robot while holding the same wrist pose to
-            # unload the lid before changing the arm's configuration.
-            motion.action[0, 16:] = [-.15, 0., 0.]
-            if not motion.hold(92):
-                return False
-            motion.action[0, 16:] = 0.
-            if not motion.hold(20):
-                return False
-
-        actual = motion.arm_poses()[0]
-        motion.action[0, :7] = actual
+        motion.action[0, 7:14] = actual
         orientation = Rotation.from_quat(actual[3:])
-        withdrawn = [min(actual[0], .24), actual[1], max(actual[2], 1.38)]
-        if not (motion.wrist(0, withdrawn, orientation, 78)
-                and motion.wrist(0, [.23, .43, 1.43], orientation, 60)
-                and motion.hold(20)):
+        out = actual[:3] - .130 * forward
+        if not (motion.wrist(1, out, orientation, 68) and motion.hold(18)
+                and motion.wrist(1, [.23, -.43, max(out[2], 1.42)], orientation, 68)):
             return False
-        clear = motion.arm_poses()[0]
-        print(f"Lid panel push: setup error={setup_error:.3f} m, "
-              f"fingertip={tip.round(3).tolist()} m, left joints="
-              f"{np.round(left_angles, 1).tolist()} deg, "
-              f"commanded stroke={commanded_stroke:.3f} m", flush=True)
-        return clear[0] < .37 and clear[1] > .32
+        clear = motion.arm_poses()[1]
+        if clear[0] >= .37 or clear[1] >= -.32:
+            if not motion.wrist(1, [.19, -.46, 1.48], orientation, 58):
+                return False
+            clear = motion.arm_poses()[1]
+            if clear[0] >= .37 or clear[1] >= -.32:
+                print(f"Lid wrist stopped at {clear[:3].round(3)} m during withdrawal", flush=True)
+                return False
+        motion.action[0, 16] = -.15
+        if not motion.hold(82):
+            return False
+        motion.action[0, 16:] = 0.
+        if not motion.hold(26):
+            return False
+        print(f"Lid center push: {remaining:.3f} m of wrist lag before withdrawal adjustment", flush=True)
+        return True
 
     def observe_opening(self, motion):
-        """Require stationary RGB evidence near the stop after withdrawal."""
-        motion.action[0, 16:] = 0.
-        anchor = None
-        latest = None
-        readings = []
-        stable = False
-        for sample in range(LID_CHECK_MAX_SAMPLES):
+        frames = []
+        minimum = np.deg2rad(LID_STOP_VIEW_DEGREES)
+        for sample in range(4):
             rgb, camera = motion.head()
-            # Prefer the same hinge geometry while the base is stationary
-            # so pixel jitter does not shift the angle fit between frames.
-            view = self.observed_open_lid(rgb, camera, prior=None if anchor is None else anchor[:2])
-            if view is not None and (anchor is None
-                                     or np.linalg.norm(view[0][:2] - anchor[0][:2]) <= .065
-                                     and abs(view[1] - anchor[1]) <= .12):
-                anchor = view if anchor is None else anchor
-                latest = view
-                readings.append(view[2])
-            else:
-                readings.append(None)
-                if closed_lid_anchor(rgb, camera) is not None:
-                    latest = None
-                    break
-            # Two below-stop readings trigger another press while the lid is
-            # still high enough to use the panel instead of the handle.
-            if len(readings) >= 2 and all(angle is not None and angle < LID_STOP_ANGLE
-                                          for angle in readings[-2:]):
-                break
-            if len(readings) >= LID_CHECK_SAMPLES:
-                measured = [angle for angle in readings if angle is not None]
-                near_stop = [angle is not None and angle >= LID_STOP_ANGLE for angle in readings[-3:]]
-                stable = (len(measured) >= 6 and near_stop[-1] and sum(near_stop) >= 2
-                          and float(np.median(measured[:3])) - float(np.median(measured[-3:]))
-                          <= np.deg2rad(2.5))
-                if stable:
-                    break
-            if sample + 1 < LID_CHECK_MAX_SAMPLES and not motion.hold(LID_CHECK_INTERVAL_TICKS):
-                break
+            center, angle = self.opening_observation(rgb, camera)
+            if closed_lid_anchor(rgb, camera) is not None and (angle is None or angle < minimum):
+                return False
+            associated = center is not None and (not frames or np.linalg.norm(center[:2] - frames[0][0][:2]) <= .065)
+            if associated:
+                frames.append((center, angle))
+            if sample in (0, 3) and not associated:
+                return False
+            if sample < 3 and not motion.hold(85):
+                return False
 
-        degrees = [None if angle is None else round(float(np.rad2deg(angle)), 1) for angle in readings]
-        print(f"Lid settle check: {degrees} deg, stable={stable}", flush=True)
-        return stable, latest
+        return len(frames) >= 2 and all(angle is not None and angle >= minimum for _, angle in frames[-2:])
 
     def push_once(self, env, observation, config, video_writer):
         if config["actions_dim"] != 19 or config["env_cfg"]["num_envs"] != 1:
@@ -495,7 +497,7 @@ class LidPushPolicy(BasePolicy):
                             return center, anchor[1]
                 return roof
             if table is not None:
-                chamber = find_open_chamber(rgb, camera, table)
+                chamber = find_wipe_chamber(rgb, camera, table)
                 if chamber is not None and np.linalg.norm(chamber[0][:2] - table[0][:2]) <= .23:
                     return chamber[0][:2], chamber[1]
                 if roof is None or np.linalg.norm(roof[0] - table[0][:2]) > .24:
@@ -731,6 +733,9 @@ class LidPushPolicy(BasePolicy):
                 support = chamber_center(images["head"], camera, center)
                 if support is not None and np.linalg.norm(support - center) <= .11:
                     current_angle = raised_lid_angle(images["head"], camera, support, yaw, partial=True)
+                    if current_angle is None:
+                        # The upper edge can be above the image during a retry.
+                        current_angle = raised_lid_angle(images["head"], camera, support, yaw, clipped=True)
                     if current_angle is not None and current_angle >= np.deg2rad(28):
                         start_angle = max(0., current_angle - .14)
                         trace.append({"step": steps, "start_lid_angle_rad": current_angle})
@@ -783,15 +788,10 @@ class LidPushPolicy(BasePolicy):
                 action[0, wrist_slice] = wrist_under_handle(angle, behind=contact_depth, under_panel=under_panel)
                 if steps % 25 == 0:
                     _, joints = read_sensors(observation)
-                    calibration = self.localizer.calibration
-                    measured = calibration.arm_poses(joints)[arm]
-                    side = "left" if arm == 0 else "right"
-                    indices = [calibration.joints[f"{side}_arm_joint{i}"][0] for i in range(1, 8)]
+                    measured = self.localizer.calibration.arm_poses(joints)[arm]
                     trace.append({"step": steps, "arc_rad": float(angle), "position_error_m": distance,
                                   "yaw_error_rad": heading, "wrist_m": measured[:3].tolist(),
-                                  "target_wrist_m": action[0, wrist_slice][:3].tolist(),
-                                  "arm_joint_angles_deg": np.rad2deg(joints[indices]).tolist(),
-                                  "base_command": action[0, 16:].tolist()})
+                                  "target_wrist_m": action[0, wrist_slice][:3].tolist()})
                     if recover_handoff and .25 <= angle <= .70:
                         lag = action[0, wrist_slice][2] - measured[2]
                         lag_samples = lag_samples + 1 if lag > .070 else 0
@@ -811,7 +811,43 @@ class LidPushPolicy(BasePolicy):
             sweep_angle = 0.
             if bridge_occlusions:
                 missed_tracking = 0
-            if recover_handoff and not hold(30):
+            if full_height or under_panel:
+                end_position = action[0, wrist_slice][:3].copy()
+                _, joints = read_sensors(observation)
+                measured = self.localizer.calibration.arm_poses(joints)[arm, :3]
+                if np.linalg.norm(end_position - measured) <= .12:
+                    forward = np.r_[pose[:2, :2].T[:, 0], 0.]
+                    # Continue through the stop with bounded wrist lead,
+                    # then give the joints time to take up their tracking lag.
+                    press = np.linspace(0., LID_STOP_OVERTRAVEL_M, 91)[1:]
+                    for advance in np.r_[press, np.full(65, LID_STOP_OVERTRAVEL_M)]:
+                        target = end_position + advance * forward
+                        _, joints = read_sensors(observation)
+                        measured = self.localizer.calibration.arm_poses(joints)[arm, :3]
+                        lead = float((target - measured) @ forward)
+                        action[0, wrist_slice][:3] = target - max(0., lead - .035) * forward
+                        if not move():
+                            return False
+                    _, joints = read_sensors(observation)
+                    measured = self.localizer.calibration.arm_poses(joints)[arm, :3]
+                    difference = end_position + LID_STOP_OVERTRAVEL_M * forward - measured
+                    lead = float(difference @ forward)
+                    reach_error = np.linalg.norm(difference - lead * forward)
+                    # If wrist reach is limiting the press, advance the base
+                    # slowly while the wrist is level with the stop target.
+                    if lead > .025 and reach_error <= .050:
+                        action[0, 16:18] = .045 * forward[:2]
+                        # The open panel can occlude floor features during
+                        # this short straight press. Reobserve on withdrawal.
+                        contact_base_locked = True
+                        advanced = hold(42)
+                        contact_base_locked = False
+                        action[0, 16:] = 0.
+                        if not advanced:
+                            return False
+                    trace.append({"step": steps, "lid_stop_press_m": LID_STOP_OVERTRAVEL_M,
+                                  "wrist_forward_error_m": lead})
+            if (recover_handoff or full_height) and not hold(30):
                 return False
             poses = action[0, :14].reshape(2, 7).copy()
             poses[arm, 0] -= .13

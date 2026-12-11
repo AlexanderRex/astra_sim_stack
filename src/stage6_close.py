@@ -7,9 +7,8 @@ import cv2
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from astra.perception.lid_localization import closed_lid_anchor
-from astra.perception.chamber_localization import open_chamber_anchor
-from astra.perception.disk_localization import find_disk, find_front_yaw
+from stage1_rgb_push import closed_lid_anchor
+from stage2_extract import find_disk, find_front_yaw, open_chamber_anchor
 from workcell_motion import WorkcellMotion
 
 
@@ -48,11 +47,11 @@ READY_PRESS = (
 )
 
 
-def chamber_from_view(rgb, camera):
+def chamber_from_view(rgb, camera, *, near=None):
     """Measure the cavity center and the inward normal of the visible side."""
-    anchor = open_chamber_anchor(rgb, camera, max_rim_slope=.65, max_lateral=.42)
+    anchor = open_chamber_anchor(rgb, camera, max_rim_slope=.65, max_lateral=.42, near=near)
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-    disk = find_disk(gray, camera)
+    disk = find_disk(gray, camera, near=near)
     if anchor is not None:
         if disk is not None and np.linalg.norm(disk[:2] - anchor[0][:2]) <= .12:
             return disk, anchor[1]
@@ -63,7 +62,7 @@ def chamber_from_view(rgb, camera):
     return None if yaw is None else (disk, yaw)
 
 
-def close_lid(env, observation, output, *, side_spawn=False):
+def close_lid(env, observation, output, *, side_spawn=False, ready=False):
     motion = WorkcellMotion(env, observation, grippers=(1., 1.))
     trace = []
 
@@ -91,11 +90,13 @@ def close_lid(env, observation, output, *, side_spawn=False):
             goal = center[:2] + room @ np.array([x, y])
             if not motion.drive(goal, heading + relative_yaw, tolerance=.044,
                                 heading_tolerance=.11, speed_limit=.25):
-                return False
-        # The side rim supplies a fresh frame for the closing motion.
+                return None
+        # Use the front observation and camera odometry to associate the
+        # first side measurement before resetting the local frame.
+        prior = motion.relative_xy(center[:2])
         motion.pose = np.eye(3)
         motion.start_tracking()
-        return True
+        return prior
 
     def side_alignment(side, contact):
         center, inward = side
@@ -107,7 +108,34 @@ def close_lid(env, observation, output, *, side_spawn=False):
         rotation = Rotation.from_euler("z", heading)
         return center[:2] + rotation.apply([*START_BASE[:2], 0.])[:2], yaw
 
-    def align_from_side(side, *, contact=False):
+    def associated_side(center, inward, radius):
+        rgb, camera = motion.head()
+        for near in (center[:2], None):
+            observed = chamber_from_view(rgb, camera, near=near)
+            if (observed is not None and np.linalg.norm(observed[0][:2] - center[:2]) <= radius
+                    and abs(observed[1] - inward) <= .11):
+                return observed
+        return None
+
+    def reacquire_stationary_side(side):
+        center, inward = side
+        stationary = []
+        for _ in range(10):
+            observed = chamber_from_view(*motion.head())
+            if (observed is not None and np.linalg.norm(observed[0][:2] - center[:2]) <= .18
+                    and abs(observed[1] - inward) <= .12):
+                matches = sum(np.linalg.norm(observed[0][:2] - earlier[0][:2]) <= .032
+                              and abs(observed[1] - earlier[1]) <= .057 for earlier in stationary)
+                if matches >= 2:
+                    trace.append({"tick": motion.tick, "reacquired_closing_side_m": observed[0].tolist(),
+                                  "reacquired_closing_side_yaw_rad": observed[1]})
+                    return observed
+                stationary.append(observed)
+            if not motion.hold(6):
+                break
+        return None
+
+    def align_from_side(side, *, contact=False, allow_correction=True):
         """Approach with the visible side rim in the loop and confirm after stopping."""
         for _ in range(48):
             center, inward = side
@@ -120,40 +148,60 @@ def close_lid(env, observation, output, *, side_spawn=False):
             motion.action[0, 16:] = [*speed, np.clip(1.5 * yaw, -.18, .18)]
             if not motion.hold(10):
                 return None
-            refreshed = chamber_from_view(*motion.head())
+            refreshed = chamber_from_view(*motion.head(), near=center[:2])
             if (refreshed is None or np.linalg.norm(refreshed[0][:2] - center[:2]) > .065
                     or abs(refreshed[1] - inward) > .09):
                 motion.action[0, 16:] = 0.
                 if not motion.hold(12):
                     return None
-                refreshed = chamber_from_view(*motion.head())
-                if (refreshed is None or np.linalg.norm(refreshed[0][:2] - center[:2]) > .08
-                        or abs(refreshed[1] - inward) > .11):
+                # A clipped rim or glare on the disk can make the tight
+                # search miss. Reassociate the full image while stopped.
+                refreshed = associated_side(center, inward, .14)
+                if refreshed is None:
                     break
             side = refreshed
 
         motion.action[0, 16:] = 0.
         if not motion.hold(15):
             return None
-        previous = None
+        stationary = []
         for _ in range(8):
-            observed = chamber_from_view(*motion.head())
+            observed = associated_side(*side, .12)
             if observed is not None:
                 shift, yaw = side_alignment(observed, contact)
                 trace.append({"tick": motion.tick, "contact_alignment": contact,
                               "chamber_view_m": observed[0].tolist(), "stance_error_m": shift.tolist(),
                               "stance_yaw_error_rad": yaw})
-                if (np.linalg.norm(shift) <= .05 and abs(yaw) <= .11
+                if (np.linalg.norm(shift) <= .080 and abs(yaw) <= .11
                         and np.linalg.norm(observed[0][:2] - side[0][:2]) <= .075
                         and abs(observed[1] - side[1]) <= .11):
-                    if (previous is not None
-                            and np.linalg.norm(observed[0][:2] - previous[0][:2]) <= .032
-                            and abs(observed[1] - previous[1]) <= .057):
-                        if not motion.hold(6):
+                    # Two competing edges can alternate between frames.
+                    # Require a cluster of three compatible stationary fits.
+                    matching = sum(
+                        np.linalg.norm(observed[0][:2] - earlier[0][:2]) <= .032
+                        and abs(observed[1] - earlier[1]) <= .057
+                        for earlier in stationary
+                    )
+                    if matching >= 2:
+                        if np.linalg.norm(shift) <= .05:
+                            if not motion.hold(6):
+                                return None
+                            motion.pose = np.eye(3)
+                            return observed
+                        if allow_correction and contact:
+                            # A consistent fit can still be outside the press
+                            # stance. Move from that fit, then confirm it again.
+                            motion.action[0, 16:] = [*np.clip(1.25 * shift, -.075, .075), 0.]
+                            moved = motion.hold(24)
+                            motion.action[0, 16:] = 0.
+                            if not moved or not motion.hold(12):
+                                return None
+                            expected = observed[0][:2] - .45 * shift
+                            refreshed = chamber_from_view(*motion.head(), near=expected)
+                            if refreshed is not None and abs(refreshed[1] - observed[1]) <= .11:
+                                return align_from_side(refreshed, contact=True, allow_correction=False)
                             return None
-                        motion.pose = np.eye(3)
-                        return observed
-                    previous = observed
+                    stationary.append(observed)
             if not motion.hold(6):
                 return None
         return None
@@ -217,15 +265,16 @@ def close_lid(env, observation, output, *, side_spawn=False):
                 motion.pose = np.eye(3)
         return result
 
-    def press_from_contact(measured):
+    def press_from_contact(measured, *, already_at_contact):
         offset = np.zeros(2)
         if measured is not None and np.linalg.norm(measured[0][:2] - READY_VIEW) < .10:
             offset = np.clip(measured[0][:2] - READY_VIEW, -.020, .020)
-        contact = np.asarray(READY_PRESS[0][0][:3]) + np.r_[offset, 0.]
-        orientation = Rotation.from_quat(READY_PRESS[0][0][3:])
-        if not (motion.wrist(0, contact + [-.075, .045, .015], orientation, 72)
-                and motion.wrist(0, contact, orientation, 64) and motion.hold(12)):
-            return "lid_contact_interrupted"
+        if not already_at_contact:
+            contact = np.asarray(READY_PRESS[0][0][:3]) + np.r_[offset, 0.]
+            orientation = Rotation.from_quat(READY_PRESS[0][0][3:])
+            if not (motion.wrist(0, contact + [-.075, .045, .015], orientation, 72)
+                    and motion.wrist(0, contact, orientation, 64) and motion.hold(12)):
+                return "lid_contact_interrupted"
         trace.append({"tick": motion.tick, "ready_contact_offset_m": offset.tolist()})
         for wrist, speed in READY_PRESS:
             target = np.asarray(wrist)
@@ -240,7 +289,16 @@ def close_lid(env, observation, output, *, side_spawn=False):
         return "closing_motion_finished"
 
     def finish_from_side(side):
+        trace.append({"tick": motion.tick, "initial_closing_side_m": side[0].tolist(),
+                      "initial_closing_side_yaw_rad": side[1]})
         aligned = align_from_side(side, contact=True)
+        if aligned is None and not motion.finished:
+            # A mistaken tight fit can keep the real disk outside the
+            # association window. Recover a stationary full-image cluster.
+            refreshed = reacquire_stationary_side(side)
+            if refreshed is not None:
+                side = refreshed
+                aligned = align_from_side(side, contact=True)
         if aligned is None and not motion.finished:
             # A short retreat restores the full rim when the approach
             # ends with a partly occluded or inconsistent camera fit.
@@ -250,12 +308,13 @@ def close_lid(env, observation, output, *, side_spawn=False):
             motion.action[0, 16:] = 0.
             if not motion.hold(18):
                 return "side_alignment_failed"
-            refreshed = chamber_from_view(*motion.head())
+            predicted = side[0] + [.078, 0., 0.]
+            refreshed = associated_side(predicted, side[1], .18)
             if refreshed is not None and abs(refreshed[1] + np.pi / 2 + START_BASE[2]) <= .22:
                 aligned = align_from_side(refreshed, contact=True)
         if aligned is None:
             return "side_alignment_failed"
-        result = press_from_contact(aligned)
+        result = press_from_contact(aligned, already_at_contact=False)
         if motion.finished or result != "closing_motion_finished":
             return result
         if closed_lid_anchor(*motion.head(), require_panel=False) is not None:
@@ -267,6 +326,8 @@ def close_lid(env, observation, output, *, side_spawn=False):
         return "side_recovery_failed" if aligned is None else close_from_side(aligned)
 
     def run():
+        if ready:
+            return press_from_contact(chamber_from_view(*motion.head()), already_at_contact=True)
         side = None
         if side_spawn:
             # Observe the side before either wrist crosses the camera's view.
@@ -286,14 +347,16 @@ def close_lid(env, observation, output, *, side_spawn=False):
                     and abs(refreshed[1] - side[1]) <= .15):
                 side = refreshed
             return finish_from_side(side)
+        side_prior = None
         if not side_spawn:
             front = chamber_from_view(*motion.head())
             if front is None:
                 return "chamber_not_visible_from_front"
-            if not approach_side(front):
+            side_prior = approach_side(front)
+            if side_prior is None:
                 return "could_not_reach_side_of_chamber"
         for _ in range(3):
-            side = chamber_from_view(*motion.head())
+            side = chamber_from_view(*motion.head(), near=side_prior)
             if side is not None:
                 return finish_from_side(side)
             if not motion.hold(10):

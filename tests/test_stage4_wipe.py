@@ -1,14 +1,16 @@
 import json
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
+import pytest
 from astra.perception.galbot import JOINT_DEFAULT_POS
 from scipy.spatial.transform import Rotation
 
 from astra.perception.galbot import Camera, GalbotCalibration
 from astra.perception.localization import Detection
-from astra.perception.chamber_localization import DISK_Z
-from astra.perception.circle_localization import OUTLINE_RING
+from stage2_extract import DISK_Z, OUTLINE_RING
+import stage4_sponge_pickup as pickup
 from stage4_sponge_pickup import find_recovery_sponge, find_table_sponge, pickup_axis, scan_for_sponge
 from stage4_wipe import (
     HALF_SPONGE, PRESSES, SPONGE_ROTATION, TABLE_HEIGHT, exposed_sponge_edge, find_wipe_chamber, press_targets,
@@ -23,6 +25,38 @@ def test_crosswise_sponge_uses_the_same_grasp_from_either_axis_direction():
             np.testing.assert_allclose(pickup_axis(heading + angle, heading), angle)
             np.testing.assert_allclose(pickup_axis(heading + angle - np.pi, heading), angle)
         np.testing.assert_allclose(pickup_axis(heading - .30, heading), -.30)
+
+
+@pytest.mark.parametrize("empty_gripper", [0., 1.70])
+def test_wipe_regrasp_keeps_confirmed_faces_and_refreshes_the_camera_prior(monkeypatch, tmp_path, empty_gripper):
+    env = SimpleNamespace(observation=object())
+    entry_view = (np.array([.83, .04, .96]), .02)
+    attempts = []
+
+    def prepare(current_env, observation, folder, *, recover, chamber_view):
+        assert current_env is env
+        attempts.append((recover, chamber_view))
+        return True, False, entry_view
+
+    def wipe(current_env, observation, folder, *, chamber_anchor, completed_faces, require_contact_confirmation):
+        assert require_contact_confirmation
+        assert chamber_anchor is entry_view
+        if len(attempts) == 1:
+            completed_faces.add("floor")
+            return False, False
+        assert completed_faces == {"floor"}
+        return True, False
+
+    motion = SimpleNamespace(
+        grip=lambda: empty_gripper, arm_poses=lambda: [None, np.array([.40, -.2, 1.1, 0., 0., 0., 1.])],
+        wrist=lambda *args: True, observation=env.observation,
+    )
+    monkeypatch.setattr(pickup, "prepare_sponge", prepare)
+    monkeypatch.setattr(pickup, "wipe_chamber", wipe)
+    monkeypatch.setattr(pickup, "WorkcellMotion", lambda *args: motion)
+    assert pickup.wipe_from_table(env, env.observation, tmp_path, chamber_view=entry_view) == (True, False)
+    assert attempts[0][0] is False and attempts[0][1] is entry_view
+    assert attempts[1] == (True, None)
 
 
 def test_regrasp_rejects_a_stereo_center_below_the_cavity_floor():

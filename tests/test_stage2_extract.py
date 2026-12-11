@@ -3,12 +3,10 @@
 import cv2
 import numpy as np
 import pytest
-from robofinals.distributed.chamber_schema import JOINT_DEFAULT_POS
+from astra.perception.galbot import JOINT_DEFAULT_POS
 
 from astra.perception.galbot import GalbotCalibration
-from astra.perception.chamber_localization import DISK_Z, RIM_Z
-from astra.perception.disk_localization import find_disk, find_front_yaw
-from stage2_extract import HELD_DISK_CENTER, find_lifted_disk
+from stage2_extract import DISK_Z, HELD_DISK_CENTER, RIM_Z, find_disk, find_front_yaw, find_lifted_disk
 
 
 @pytest.mark.parametrize("heading", [-.35, .0, .18])
