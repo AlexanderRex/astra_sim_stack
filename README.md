@@ -126,6 +126,50 @@ export SIM_CPUSET=0-3                 # start_sim.sh and run_headless.sh then pi
 `lscpu -e=CPU,CORE,MAXMHZ` lists the CPUs; on Intel hybrid CPUs the P-cores have the higher MAXMHZ.
 These numbers come from one laptop, so measure your machine with `bench_sim.sh` before choosing a set.
 
+## VR check
+
+`scripts/xr_check.sh` checks that a Meta Quest 3 can drive the simulator over CloudXR, with stereo
+rendering in the headset, before any robot-specific teleoperation exists. It runs Isaac Lab's Franka
+cube-stacking demo without the Kit window (the right controller moves the arm, its trigger closes the
+gripper) and starts the CloudXR runtime and its web proxy; everything needed is already in the sim
+image. Without the window Isaac Lab starts the XR session itself; with it (`--visualizer kit`) the
+headset gets no picture until someone clicks **Start XR** in Kit's XR panel.
+
+1. Put the headset and this machine on the same network (Wi-Fi 6, ideally a dedicated router; many
+   office networks block device-to-device traffic). If `ufw` is active, open the CloudXR ports to
+   the local network, for example:
+
+   ```bash
+   sudo ufw allow from 192.168.0.0/16 to any port 49100,48322 proto tcp
+   sudo ufw allow from 192.168.0.0/16 to any port 47998 proto udp
+   ```
+
+2. Start the demo; it prints the client URL and this machine's IP. The first start downloads the
+   demo's assets (a few minutes).
+
+   ```bash
+   ./scripts/xr_check.sh
+   ```
+
+3. In the headset's own browser (not a PC browser seen through Link), open
+   <https://nvidia.github.io/IsaacCapture/client/release-1.3.x>, enter the IP under **Server IP**,
+   open the certificate link it shows (`https://<ip>:48322/`), choose **Advanced**, then
+   **Proceed**, go back and press **Connect**. If the page says it uses IWER (Immersive Web Emulator
+   Runtime), the browser reported no VR support and the client is emulating a headset: allow
+   **Spatial data** for the Browser in the Quest's privacy settings, reopen the page, and in its
+   settings choose **VR Immersive**, device **Quest 3** and at most **100 Mbps** (the server rejects
+   more).
+
+The check passes when the scene appears in stereo in the headset and the arm follows the controller
+(press **Play** in the client's panel if it does not).
+Running the script accepts the
+[NVIDIA CloudXR EULA](https://github.com/NVIDIA/IsaacTeleop/blob/main/deps/cloudxr/CLOUDXR_LICENSE).
+The demo loads its robot from NVIDIA's Isaac 5.1 assets, because the 6.0 set the image points at is
+not published; the script mounts a corrected copy of `apps/isaaclab.python.kit`. NVIDIA's guide
+names an RTX 5090 (or RTX PRO 6000) and a Threadripper 7960X for 45 FPS with 120 Hz physics in XR,
+so expect a lower frame rate on a laptop. Details:
+[`docs/source/how-to/cloudxr_teleoperation.rst`](third_party/IsaacLab/docs/source/how-to/cloudxr_teleoperation.rst).
+
 ## Known issues
 
 - **First build is long.** It pulls Isaac Sim (tens of GB) and builds three images. Later runs reuse
