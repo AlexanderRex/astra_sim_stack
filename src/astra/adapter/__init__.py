@@ -6,7 +6,6 @@ imported by the offline dataset builder so training and runtime inputs are built
 
 Modules:
     observation_adapter  ObservationAdapter: ingest → validate → canonicalize → buffer → views
-    kinematics           forward kinematics: arm joint angles → base-frame EEF poses
     rotations            quaternion / rotation-matrix / rot6d conversions (one convention)
     history              time-indexed ring buffer of CanonicalObs
     views                builders for ActView, Gr00tView and classifier inputs

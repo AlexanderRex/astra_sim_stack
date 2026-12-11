@@ -1,0 +1,4 @@
+policy_name: stage1_rgb_push:LidPushPolicy
+checkpoint: /workspace/src/unused
+test_num: 1
+instruction: Open the chamber lid with a push
