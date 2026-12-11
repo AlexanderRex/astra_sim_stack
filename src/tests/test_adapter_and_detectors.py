@@ -11,7 +11,7 @@ from robofinals.distributed.chamber_schema import JOINT_DEFAULT_POS
 
 from astra.adapter.observation_adapter import ObservationAdapter
 from astra.orchestrator.event_detectors import EventDetectors
-from astra.types import CanonicalObs, PolicySource, SimAction, Stage
+from astra.types import STATE_DIM, STATE_DIM_RECORDED, CanonicalObs, PolicySource, SimAction, Stage
 
 from conftest import REPO
 
@@ -23,20 +23,55 @@ def adapter(schema, **cfg):
     return a
 
 
+# Recorded rows of galbot_gr00t_v21_val (episode 3, frames 0 / 1500 / 3000): arm joints (state 0:14)
+# and the converter's left_eef_base | right_eef_base (state 34:52, FK with the torso at its default).
+DATASET_ARM_Q = [
+    [1.1386082, -1.3135401, -0.5218228, -1.5672433, 0.0001816, -0.0006013, 0.0002736,
+     -1.1410707, 1.3095028, 0.5229158, 1.5660673, -0.0009395, 7.45e-05, -7.36e-05],
+    [1.5367577, -1.1725225, -1.4636102, -2.371799, -0.4606081, 0.2904836, 0.5846974,
+     -1.6176343, -1.4275308, 1.0561678, 1.9974866, 1.7105881, -0.7353981, -0.0552996],
+    [1.3762023, -1.4084984, -1.3967797, -2.3690763, -0.2039604, 0.2304383, 0.8891382,
+     -2.305167, -1.0996799, 0.9416196, 1.5218197, 1.4160323, -0.3826835, -0.4527248],
+]
+DATASET_EEF_BASE = [
+    [0.3476619, 0.2971868, 0.9858044, -0.9964064, 0.0227499, -0.081589, 0.0012314, 0.9670436, 0.2546076,
+     0.3467579, -0.299048, 0.9850437, -0.9960799, -0.0224776, -0.0855542, 0.0004716, 0.9658133, -0.2592382],
+    [0.1448954, 0.4304193, 1.2804524, -0.9764434, 0.0878371, 0.197086, 0.1603279, 0.9066381, 0.3902592,
+     0.3740259, -0.0724337, 1.3923984, -0.4777155, -0.8676631, -0.137654, 0.1880956, 0.0520373, -0.9807712],
+    [0.1509889, 0.4133534, 1.2463791, -0.9585661, 0.1808833, 0.2200731, 0.2584454, 0.87714, 0.4047608,
+     0.4942321, -0.2452217, 1.1671439, -0.0036134, -0.9494736, -0.3138261, -0.1369707, 0.3113402, -0.9403756],
+]
+
+
 def test_state_matches_the_dataset_converter(schema, rng):
     spec = importlib.util.spec_from_file_location("cd", REPO / "scripts" / "convert_dataset.py")
     cd = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(cd)
     raw = make_raw_obs(rng)
     obs = adapter(schema).process(raw)
+    assert obs.state.shape == (STATE_DIM,)
     jp = raw["policy"]["joint_pos"].numpy()[0] + np.asarray(JOINT_DEFAULT_POS)
     want = cd.build_state(raw["policy"]["eef_pos"].numpy()[0], raw["policy"]["eef_quat"].numpy()[0], jp)[0]
-    np.testing.assert_allclose(obs.state, want, atol=1e-6)
+    np.testing.assert_allclose(obs.state[:STATE_DIM_RECORDED], want, atol=1e-6)  # the recorded 34
     np.testing.assert_allclose(obs.state[0:7], jp[LEFT_ARM], atol=1e-6)
     np.testing.assert_allclose(obs.state[7:14], jp[RIGHT_ARM], atol=1e-6)
     assert obs.valid and obs.tick == 0
     assert set(obs.images) == {"head", "left_wrist", "right_wrist"}
     assert obs.images["head"].shape == (480, 640, 3) and obs.images["head"].dtype == np.uint8
+
+
+@pytest.mark.parametrize("row", range(len(DATASET_ARM_Q)))
+def test_fk_state_groups_match_the_dataset(schema, rng, row):
+    """*_eef_base: FK of the arm joints with the torso at its default, as galbot_gr00t_v21 holds it."""
+    jp = np.asarray(JOINT_DEFAULT_POS, dtype=np.float64).copy()
+    jp[LEFT_ARM], jp[RIGHT_ARM] = DATASET_ARM_Q[row][:7], DATASET_ARM_Q[row][7:]
+    obs = adapter(schema).process(make_raw_obs(rng, joint_pos=jp))
+    np.testing.assert_allclose(obs.state[34:52], DATASET_EEF_BASE[row], atol=2e-6)
+    # the torso is held at its default for the state, not for the measured base-frame EEF pose
+    jp[0] += 0.05
+    obs2 = adapter(schema).process(make_raw_obs(rng, joint_pos=jp))
+    np.testing.assert_allclose(obs2.state[34:52], obs.state[34:52], atol=1e-7)
+    assert np.abs(obs2.eef_base_pos - obs.eef_base_pos).max() > 1e-3
 
 
 def test_float_images_and_absolute_joint_pos(schema, rng):
@@ -77,6 +112,10 @@ def test_views(schema, rng):
     g = a.groot_view(obs, "wipe")
     assert g.video["head"].shape == (1, 1, 480, 640, 3)
     assert g.state["gripper"].shape == (1, 1, 2) and g.state["left_eef_world"].shape == (1, 1, 9)
+    assert list(g.state) == ["left_arm_q", "right_arm_q", "gripper", "left_eef_world", "right_eef_world",
+                             "left_eef_base", "right_eef_base"]
+    np.testing.assert_array_equal(g.state["right_eef_base"][0, 0], obs.state[43:52])
+    assert act.state.shape == (STATE_DIM_RECORDED,)
     assert g.language == {"task": [["wipe"]]}
     c = a.classifier_input()
     assert c["state"].shape == (15, 34) and c["images.left_wrist"].shape == (15, 3, 112, 112)
@@ -94,7 +133,7 @@ def test_history_pads_after_reset(schema, rng):
 # ---------------------------------------------------------------- detectors
 def det_obs(tick, grip, pos=((0.5, 0.2, 1.0), (0.5, -0.2, 1.0)), rot=None):
     return CanonicalObs(
-        tick=tick, t=tick / 50, images={}, state=np.zeros(34, np.float32), joint_pos=np.zeros(77, np.float32),
+        tick=tick, t=tick / 50, images={}, state=np.zeros(52, np.float32), joint_pos=np.zeros(77, np.float32),
         joint_vel=np.zeros(77, np.float32), gripper_raw=np.asarray(grip, np.float32),
         eef_base_pos=np.asarray(pos, float),
         eef_base_rotmat=np.tile(np.eye(3), (2, 1, 1)) if rot is None else rot,

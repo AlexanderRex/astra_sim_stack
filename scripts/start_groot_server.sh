@@ -16,7 +16,7 @@ usage() {
 Usage: scripts/start_groot_server.sh [CHECKPOINT_DIR]
 
 Starts Isaac-GR00T's inference server (gr00t/eval/run_gr00t_server.py) on 127.0.0.1:${port}
-(GROOT_PORT) for CHECKPOINT_DIR (default: src/astra/checkpoints/checkpoint-30000), in the
+(GROOT_PORT) for CHECKPOINT_DIR (default: src/astra/checkpoints/checkpoint-25000), in the
 foreground; Ctrl-C stops it. The policy reaches it with runtime.yaml groot.server: 127.0.0.1:${port}.
 
 Isaac-GR00T cannot share the policy image's Python environment, so the model runs here, in
@@ -31,7 +31,7 @@ case "${1:-}" in
 esac
 (($# <= 1)) || { usage >&2; exit 2; }
 
-checkpoint="$(realpath "${1:-${repo_root}/src/astra/checkpoints/checkpoint-30000}")"
+checkpoint="$(realpath "${1:-${repo_root}/src/astra/checkpoints/checkpoint-25000}")"
 gr00t_prepare "${checkpoint}"
 
 if docker ps --quiet --filter "name=^${container}$" | grep -q .; then

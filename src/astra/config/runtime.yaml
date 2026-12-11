@@ -47,6 +47,14 @@ orchestrator:
   lid_disagree_s: 1.0                # ... sustained this long → trust vision
   retract_m: 0.10                    # stages 3-5: hand must move this far from where it released
   extract_lift_m: 0.10               # stage 2: part lifted this far since the grasp
+  # GR00T prompts in WIPE_CHAMBER (orchestrator/wipe_steps.py). enabled: the sub-step prompts of the
+  # 13-instruction training labels ("Pick up the sponge", "Wipe <face>" x5, "Put the sponge down"),
+  # for checkpoint-25000 and later. false: one prompt, "Wipe the chamber" (checkpoint-30000).
+  wipe_steps:
+    enabled: true
+    face_order: [Wipe right wall, Wipe floor, Wipe left wall, Wipe far wall, Wipe near wall]
+    pickup_timeout_s: 15.0           # a step this long counts as done (demos: p90 4.8 s)
+    face_timeout_s: 25.0             # (demos: p90 10.5-24.6 s per face)
   # TEMPORARY test aid, never in a submission: advance on the sim's own stage flags, read from the
   # evaluation service's live events.jsonl (orchestrator/sim_stage_oracle.py).
   sim_stage_oracle:

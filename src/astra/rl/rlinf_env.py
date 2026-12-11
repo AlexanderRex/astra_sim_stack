@@ -7,7 +7,7 @@ Data path, kept identical to evaluation:
     Isaac subprocess (astra.rl.stage_env.StageTaskEnv): env obs {"policy": ...}, 19-D env actions
         ^ step(19-D)                         | obs
     AstraStageEnv (env worker, this module): per env, Astra's ObservationAdapter -> Gr00tView
-        (the images and the 34-D state GR00T gets at eval), SafetyFilter + ActionCodec on each
+        (the images and the 52-D state GR00T gets at eval), SafetyFilter + ActionCodec on each
         23-D model action -> 19-D env action
         ^ (B, chunk, 23)                     | main_images, extra_view_images, states, task_descriptions
     GR00T N1.7 in RLinf (rollout / actor workers): convert_obs ("astra") -> processor -> model ->
@@ -48,24 +48,44 @@ def pack_state(state):
     return torch.cat([hi, s - hi], dim=-1)
 
 
+def split_packed_state(packed):
+    """[hi, lo], [hi, lo, time], or [hi, lo, privileged]: (the [hi, lo] part, tail or None).
+    The tail is either 1 value (elapsed episode fraction, non-privileged, for eval) or
+    PRIVILEGED_DIM values (for a training-only critic in astra.rl.residual); GR00T never sees it."""
+    from astra.rl.stage_env import PRIVILEGED_DIM
+    from astra.types import STATE_DIM
+
+    base = 2 * STATE_DIM
+    if packed.shape[-1] in (base + 1, base + PRIVILEGED_DIM):
+        return packed[..., :base], packed[..., base:]
+    return packed, None
+
+
 def unpack_state(packed) -> np.ndarray:
     a = packed.detach().cpu().float().numpy() if hasattr(packed, "detach") else np.asarray(packed, np.float32)
+    a, _priv = split_packed_state(a)
     d = a.shape[-1] // 2
     return (a[..., :d].astype(np.float64) + a[..., d:].astype(np.float64)).astype(np.float32)
 
 
 # ----------------------------------------------------------------------------- converters
 def state_slices() -> dict[str, slice]:
+    """Every state group the adapter builds. The GR00T processor reads only the checkpoint's own keys
+    (checkpoint-30000: the first five; checkpoint-25000 adds the base-frame EEF poses its relative
+    actions are decoded against)."""
     from astra.types import (
         STATE_GRIPPER,
         STATE_LEFT_ARM_Q,
+        STATE_LEFT_EEF_BASE,
         STATE_LEFT_EEF_WORLD,
         STATE_RIGHT_ARM_Q,
+        STATE_RIGHT_EEF_BASE,
         STATE_RIGHT_EEF_WORLD,
     )
 
     return {"left_arm_q": STATE_LEFT_ARM_Q, "right_arm_q": STATE_RIGHT_ARM_Q, "gripper": STATE_GRIPPER,
-            "left_eef_world": STATE_LEFT_EEF_WORLD, "right_eef_world": STATE_RIGHT_EEF_WORLD}
+            "left_eef_world": STATE_LEFT_EEF_WORLD, "right_eef_world": STATE_RIGHT_EEF_WORLD,
+            "left_eef_base": STATE_LEFT_EEF_BASE, "right_eef_base": STATE_RIGHT_EEF_BASE}
 
 
 def convert_obs(env_obs: dict[str, Any]) -> dict[str, Any]:
@@ -75,7 +95,7 @@ def convert_obs(env_obs: dict[str, Any]) -> dict[str, Any]:
 
     main = np_u8(env_obs["main_images"])            # (B, H, W, 3)
     extra = np_u8(env_obs["extra_view_images"])     # (B, 2, h, w, 3)
-    state = unpack_state(env_obs["states"])         # (B, 34)
+    state = unpack_state(env_obs["states"])         # (B, 52)
     out = {f"video.{VIDEO_KEYS[0]}": np.ascontiguousarray(main[:, None], dtype=np.uint8)}
     for i, key in enumerate(VIDEO_KEYS[1:]):
         out[f"video.{key}"] = np.ascontiguousarray(extra[:, i, None], dtype=np.uint8)
@@ -125,17 +145,33 @@ def _make_astra_stage_env_class():
             self.stage_cfg = _stage_cfg(cfg)
             self._astra = None
             self._last_raw_info = None
+            self._prev_chunk = None  # last planned chunk (num_envs, T, 23), for blend_ticks
+            self._priv = None        # StageEnvConfig.privileged_obs values of the last sim step
             super().__init__(cfg, num_envs, seed_offset, total_num_processes, worker_info)
             # RLinf drops the sim env's info dict; keep it so _record_metrics can show in_box / part_z
             # on the eval video (video_cfg.extra_info_on_video).
             sim_step = self.env.step
+            sim_reset = self.env.reset
 
             def tapped_step(action):
                 result = sim_step(action)
+                self._take_privileged(result[4])
                 self._last_raw_info = result[4]
                 return result
 
+            def tapped_reset(*args, **kwargs):
+                result = sim_reset(*args, **kwargs)
+                self._take_privileged(result[1])
+                return result
+
             self.env.step = tapped_step
+            self.env.reset = tapped_reset
+
+        def _take_privileged(self, info) -> None:
+            """StageEnvConfig.privileged_obs: keep the sim's privileged values out of RLinf's info
+            (it would log them) and for the next observation."""
+            if isinstance(info, dict) and "astra_priv" in info:
+                self._priv = info.pop("astra_priv")
 
         # -- sim side, in RLinf's Isaac subprocess
         def _make_env_function(self):
@@ -190,6 +226,7 @@ def _make_astra_stage_env_class():
                 c["adapters"][i].reset()
                 c["codecs"][i].reset()
                 c["fresh"][i] = True
+            self._prev_chunk = None
             return super().reset(seed=seed, env_ids=None)
 
         def _wrap_obs(self, obs):
@@ -207,10 +244,22 @@ def _make_astra_stage_env_class():
                 heads.append(view.video[VIDEO_KEYS[0]][0, 0])
                 wrists.append(np.stack([view.video[k][0, 0] for k in VIDEO_KEYS[1:]]))
                 states.append(np.asarray(canon.state, np.float32))
+            packed = pack_state(torch.from_numpy(np.stack(states)))
+            if self.stage_cfg.privileged_obs:
+                from astra.rl.stage_env import PRIVILEGED_DIM
+
+                priv = self._priv
+                if priv is None or tuple(priv.shape) != (self.num_envs, PRIVILEGED_DIM):
+                    priv = torch.zeros(self.num_envs, PRIVILEGED_DIM)
+                packed = torch.cat([packed, torch.as_tensor(priv, dtype=packed.dtype)], dim=-1)
+            elif self.stage_cfg.include_time_obs:
+                denom = max(1, int(self.stage_cfg.episode_steps))
+                frac = np.array([[min(1.0, c["canon"][i].tick / denom)] for i in range(self.num_envs)], np.float32)
+                packed = torch.cat([packed, torch.from_numpy(frac).to(dtype=packed.dtype)], dim=-1)
             return {
                 "main_images": torch.from_numpy(np.stack(heads)),
                 "extra_view_images": torch.from_numpy(np.stack(wrists)),
-                "states": pack_state(torch.from_numpy(np.stack(states))),
+                "states": packed,
                 "task_descriptions": [c["prompt"]] * self.num_envs,
             }
 
@@ -227,6 +276,35 @@ def _make_astra_stage_env_class():
                 model_a, grip, _clamped = c["safeties"][i].apply(model_a, canon)
                 env_actions[i] = c["codecs"][i].decode(model_a, grip)
             return super().step(torch.from_numpy(env_actions), auto_reset=auto_reset)
+
+        def chunk_step(self, chunk_actions):
+            k = int(self.stage_cfg.blend_ticks)
+            if k > 0:
+                chunk_actions = self._blend(chunk_actions, k)
+            return super().chunk_step(chunk_actions)
+
+        def _blend(self, chunk_actions, k):
+            """Crossfade the first k ticks of a new chunk with the previous chunk, as the runtime's
+            ChunkExecutor does (continuous dims; weight (t + 1) / (k + 1) on the new chunk; grippers
+            not blended), before the safety filter as at run time.
+
+            The runtime blends with the previous chunk's own steps 20 onward; the env only receives
+            the executed steps, so their continuation is extrapolated linearly from the last two.
+            """
+            from astra.postprocess.chunk_executor import _CONTINUOUS
+
+            a = (chunk_actions.detach().float().cpu().numpy() if hasattr(chunk_actions, "detach")
+                 else np.asarray(chunk_actions, np.float32))
+            out = a.copy()
+            prev = self._prev_chunk
+            if prev is not None and prev.shape[1] >= 2:
+                last, slope = prev[:, -1], prev[:, -1] - prev[:, -2]
+                for t in range(min(k, a.shape[1])):
+                    w = (t + 1) / (k + 1)
+                    old = last + (t + 1) * slope
+                    out[:, t, _CONTINUOUS] = w * a[:, t, _CONTINUOUS] + (1 - w) * old[:, _CONTINUOUS]
+            self._prev_chunk = a  # the planned chunk, which the next one blends against
+            return torch.from_numpy(out)
 
         def _record_metrics(self, step_reward, terminations, infos):
             self.returns += step_reward
@@ -294,8 +372,166 @@ def patch_gr00t_batched_views() -> None:
     cls.process_observation = process_observation
 
 
+# ----------------------------------------------------------------------------- GR00T initial noise
+def patch_zero_initial_noise() -> None:
+    """Start GR00T's samplers at x_T = 0 when actor.model.rl_head_config.zero_initial_noise.
+
+    Both samplers draw the initial noise with one torch.randn call before their denoising loop:
+    RLinf's get_rl_action (training rollouts; the SDE step noise comes from sample_noise,
+    torch.normal) and GR00T's own get_action_with_features (RLinf's eval mode, and the sampler the
+    runtime's GR00T server runs: 4 deterministic Euler steps). x_T is not in the PPO log-prob, so
+    with it fixed the only randomness in a training rollout is the credited step noise, and an eval
+    rollout is deterministic given its observations. This zeroes that one draw (the RNG stream is
+    consumed as before) and leaves everything else to RLinf's and GR00T's code.
+    """
+    import torch
+    from rlinf.models.embodiment.gr00t.gr00t_n1d7 import gr00t_action_model as GM
+
+    cls = GM.FlowMatchingActionHeadForRLActionPrediction
+    for name in ("get_rl_action", "get_action_with_features"):
+        original = getattr(cls, name)
+        if getattr(original, "_astra_zero_initial_noise", False):
+            continue
+
+        def wrapper(self, *args, _original=original, _name=name, **kwargs):
+            if not self.rl_config.get("zero_initial_noise", False):
+                return _original(self, *args, **kwargs)
+            randn = torch.randn
+            zeroed = []
+
+            def zero_x_T(*a, **k):
+                x = randn(*a, **k)
+                if x.dim() == 3 and tuple(x.shape[1:]) == (self.action_horizon, self.model_action_dim):
+                    torch.randn = randn
+                    zeroed.append(tuple(x.shape))
+                    return x.zero_()
+                return x
+
+            torch.randn = zero_x_T
+            try:
+                return _original(self, *args, **kwargs)
+            finally:
+                torch.randn = randn
+                if _name not in _ZERO_X_T_LOGGED:
+                    _ZERO_X_T_LOGGED.add(_name)
+                    if zeroed:
+                        log.info("GR00T %s starts at x_T = 0: zeroed its %s draw (pid %d)",
+                                 _name, zeroed[0], os.getpid())
+                    else:
+                        log.warning("GR00T %s: zero_initial_noise set but no x_T draw of shape "
+                                    "(B, %d, %d) seen (pid %d)", _name, self.action_horizon,
+                                    self.model_action_dim, os.getpid())
+
+        wrapper._astra_zero_initial_noise = True
+        setattr(cls, name, wrapper)
+
+
+_ZERO_X_T_LOGGED: set[str] = set()
+
+
+# ----------------------------------------------------------------------------- GR00T step noise
+def patch_step_noise() -> None:
+    """Where RLinf's flow-SDE sampler injects noise, from actor.model.rl_head_config:
+
+      noise_step: k     the denoising index that gets the SDE noise in every training rollout
+                        (RLinf draws it uniformly from 0..num_steps-1 per call). Absent or -1: RLinf's.
+      noise_dims: [..]  the model action dims that get it, within the first noise_horizon steps
+      noise_horizon: H  (default: the executed chunk, num_action_chunks); everything else follows
+                        the deterministic transition. Absent: all dims, all steps.
+
+    The mask multiplies the SDE std of every train-mode transition (sample_mean_var_val), so it
+    acts the same in the rollout (get_rl_action) and in the actor's log-prob (forward): RLinf's
+    get_logprob_norm gives coordinates with zero std zero log-prob, so the PPO ratio covers exactly
+    the noised entries. The mean is left alone: with x_T = 0 and noise_step 0 the train-mode
+    mean's extra term (on x0_pred = x_T) is zero, so the masked-out dims follow the deterministic
+    transition exactly; otherwise they keep that small term.
+    """
+    import torch
+    from rlinf.models.embodiment.gr00t.gr00t_n1d7 import gr00t_action_model as GM
+
+    cls = GM.FlowMatchingActionHeadForRLActionPrediction
+    if getattr(cls.sample_mean_var_val, "_astra_step_noise", False):
+        return
+    sample_mean_var_val, get_rl_action = cls.sample_mean_var_val, cls.get_rl_action
+
+    def noise_mask(self, like):
+        dims = self.rl_config.get("noise_dims", None)
+        if dims is None:
+            return None
+        key = (tuple(int(d) for d in dims), like.shape[-2], like.shape[-1], like.device, like.dtype)
+        cache = self.__dict__.setdefault("_astra_noise_mask", {})
+        if key not in cache:
+            h = int(self.rl_config.get("noise_horizon", 0) or getattr(self, "output_action_chunks", 0) or like.shape[-2])
+            m = torch.zeros(like.shape[-2], like.shape[-1], device=like.device, dtype=like.dtype)
+            m[:h, list(key[0])] = 1
+            cache[key] = m
+            log.info("GR00T step noise on dims %s of the first %d of %d steps (pid %d)",
+                     list(key[0]), h, like.shape[-2], os.getpid())
+        return cache[key]
+
+    def masked_sample_mean_var_val(self, *args, **kwargs):
+        mean, std = sample_mean_var_val(self, *args, **kwargs)
+        m = noise_mask(self, std)
+        return (mean, std) if m is None else (mean, std * m)
+
+    def fixed_step_get_rl_action(self, *args, **kwargs):
+        k = self.rl_config.get("noise_step", None)
+        if k is None or int(k) < 0:
+            return get_rl_action(self, *args, **kwargs)
+        k = int(k)
+        if not 0 <= k < self.num_inference_timesteps:
+            raise ValueError(f"noise_step {k} outside 0..{self.num_inference_timesteps - 1}")
+        if "_astra_noise_step_logged" not in self.__dict__:
+            self._astra_noise_step_logged = True
+            log.info("GR00T step noise at denoising index %d only (pid %d)", k, os.getpid())
+        rnd = GM.random
+
+        class _Fixed:
+            @staticmethod
+            def randint(_a, _b):
+                return k
+
+            def __getattr__(self, name):
+                return getattr(rnd, name)
+
+        GM.random = _Fixed()
+        try:
+            return get_rl_action(self, *args, **kwargs)
+        finally:
+            GM.random = rnd
+
+    masked_sample_mean_var_val._astra_step_noise = True
+    fixed_step_get_rl_action._astra_step_noise = True
+    # keep patch_zero_initial_noise idempotent over this outer wrapper
+    fixed_step_get_rl_action._astra_zero_initial_noise = getattr(get_rl_action, "_astra_zero_initial_noise", False)
+    cls.sample_mean_var_val = masked_sample_mean_var_val
+    cls.get_rl_action = fixed_step_get_rl_action
+
+
 # ----------------------------------------------------------------------------- registration
 _registered = False
+
+
+def register_residual_builder() -> None:
+    """actor.model.model_type gr00t_n1d7 with actor.model.residual set builds astra.rl.residual's
+    policy around the GR00T that RLinf's own builder makes; without it, RLinf's builder unchanged.
+    Keeping the model type lets RLinf's rollout and actor take their GR00T code paths (eval/train
+    mode, prev_logprobs pass-through)."""
+    from rlinf.models import _MODEL_REGISTRY, register_model
+
+    original = _MODEL_REGISTRY["gr00t_n1d7"]
+    if getattr(original, "_astra_residual", False):
+        return
+
+    def build(cfg, torch_dtype):
+        if not cfg.get("residual", None):
+            return original(cfg, torch_dtype)
+        from astra.rl.residual import build_residual
+
+        return build_residual(cfg, torch_dtype, original)
+
+    build._astra_residual = True
+    register_model("gr00t_n1d7", build, category="embodied", force=True)
 
 
 def register() -> None:
@@ -307,6 +543,9 @@ def register() -> None:
     from rlinf.models.embodiment.gr00t import simulation_io
 
     patch_gr00t_batched_views()
+    patch_zero_initial_noise()
+    patch_step_noise()
+    register_residual_builder()
     simulation_io.OBS_CONVERSION[CONVERTER] = convert_obs
     for name in ("ACTION_CONVERSION_N1D5", "ACTION_CONVERSION_N1D6", "ACTION_CONVERSION_N1D7"):
         getattr(simulation_io, name)[CONVERTER] = convert_action

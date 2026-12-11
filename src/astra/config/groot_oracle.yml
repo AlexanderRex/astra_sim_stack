@@ -2,7 +2,7 @@
 # the simulator's own stage flags say a stage is complete (sim_stage_oracle reads the evaluation
 # service's live events.jsonl). Shows how GR00T performs when the stage prompts switch on time.
 #
-#   scripts/start_groot_server.sh                                  # terminal 1: GR00T server (checkpoint-30000)
+#   scripts/start_groot_server.sh                                  # terminal 1: GR00T server (checkpoint-25000)
 #   scripts/run_headless.sh src/astra/config/groot_oracle.yml      # terminal 2: service + this policy
 policy_name: astra.policy:AstraPolicy
 astra_schema: /workspace/src/astra/config/schema.yaml

@@ -48,6 +48,18 @@ step: the service's action checks and normalisation, one env step, then the trai
     penalty and one release term, paid once at the counted release (below): over the box
     +release_score * sigmoid((release_score_mid - d_xy) / release_score_width), outside it
     -release_score_outside;
+  - reward_version 6 (from the c25k traces: v5 pays nothing for carrying the part, so for a weak
+    policy drops outweigh every success, and holding costs less than releasing outside): version 1's
+    potential (dense approach to the point box_target_above_rim over the box centre), the success
+    reward, and at the counted release over the box
+    +release_score6 * exp(-d_xy / release_scale6) - release_height_penalty * clip(z / release_height_scale, 0, 1)
+    (z above the rim), outside it -release_score_outside; -no_release_cost at the episode's last step
+    if the part was never released, and the drop penalty. Inside the box footprint the part counts as
+    no lower than footprint_floor_below_rim below the rim, for the potential and the drop check
+    (parts that fall through the box rest on the floor inside the footprint, and the task credits
+    them). Replayed on the c25k traces (data/rl/diag/c25k/v6_replay.py), the class means order as
+    intended: success 2.2 > released over the box 1.2 > held over it 0.7 ~ released outside 0.5 >
+    dropped -0.1;
   - -drop_penalty once if the part is lost: below drop_z (env-local, m, off the table), further than
     max_part_dist from the shaping target (a physics blow-up flings it away), or not finite. Shaping
     stops once the part is lost, and its distance is capped at max_part_dist.
@@ -85,6 +97,9 @@ RELEASE_ERR_CAP_M = 0.25
 RELEASE_CENTRED_M = 0.06
 P_SUCCESS_KNOTS_CM = (0.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 25.0)
 P_SUCCESS_VALUES = (0.93, 0.93, 0.86, 0.48, 0.33, 0.29, 0.04, 0.05)
+
+
+PRIVILEGED_DIM = 5  # StageEnvConfig.privileged_obs: dx, dy, z above the rim, gripper open, time
 
 
 @dataclass
@@ -141,11 +156,58 @@ class StageEnvConfig:
     release_score_mid: float = 0.075     # m from the box centre where the score is half of release_score
     release_score_width: float = 0.015   # m, the sigmoid's width
     release_score_outside: float = 0.2   # paid (negative) instead when released outside the box footprint
+    # Version 6 (see the module docstring); the potential is version 1's, the drop penalty drop_penalty.
+    release_score6: float = 0.5          # over the box: release_score6 * exp(-d_xy / release_scale6) ...
+    release_scale6: float = 0.12         # m
+    release_height_penalty: float = 0.2  # ... - release_height_penalty * clip(z / release_height_scale, 0, 1),
+    release_height_scale: float = 0.08   # m; z the part's height above the rim at the release
+    no_release_cost: float = 0.3         # at the episode's last step (episode_steps) if never released
+    # Inside the box footprint, depth below the rim beyond this (m) neither lowers the potential nor
+    # counts as a drop: parts that fall through the box (no continuous collision detection) rest on
+    # the floor inside the footprint, and the task credits them.
+    footprint_floor_below_rim: float = 0.01
+    # Same-start groups (GRPO): consecutive envs, in groups of this size, start from the same state.
+    start_group_size: int = 1
+    # Post-outcome masking: once a drop happens, or outcome_after_release_s after the counted
+    # release, every later step is truncated (latched), so RLinf masks the later chunks (with
+    # env.ignore_terminations False; a success already terminates). Release to success takes up to
+    # 2.6 s in the traces, so 1.5 s would cut a fifth of the successes.
+    outcome_truncate: bool = False
+    outcome_after_release_s: float = 3.0
     # Release tracking, every version: how much further (m) from the nearest gripper body than at the
     # start the part must be to count as released (Stage3Trace's release_step uses the same 5 cm).
     release_sep_margin: float = 0.05
     # Skip starts whose robot base is tilted more than this from upright (degrees; 0 keeps all).
     max_start_robot_tilt_deg: float = 0.0
+    # Execution, matched to the runtime when set:
+    # the task env's base-velocity smoothing per tick (0.1: the service's for 19-value actions; 1.0:
+    # none, as the runtime's 20-value wheel actions get), and the crossfade (ticks) of each new chunk
+    # with the previous one (runtime.yaml executor.blend_ticks; 0: none, read by astra.rl.rlinf_env).
+    wheel_smoothing_alpha: float = 0.1
+    blend_ticks: int = 0
+    # Stage 3, test only: an oracle on the carrying gripper from privileged sim state, to measure what
+    # release timing alone is worth (never in training or the runtime). The gripper is held closed until
+    # the part is within oracle_gate_radius (m, horizontal) of the box centre and at most
+    # oracle_gate_max_z (m) above the rim. Then "trigger" opens it at once, and "veto" lets only the
+    # policy's own opening through. Once open, it stays open for the rest of the episode. "": off.
+    oracle_release_gate: str = ""
+    oracle_gate_radius: float = 0.06
+    oracle_gate_max_z: float = 0.08
+    # Training only (astra.rl.residual's critic): each step's info carries "astra_priv", per env the
+    # part's dx, dy from the box centre and z above the rim (m), whether the carrying gripper is
+    # commanded open, and the episode's elapsed fraction; astra.rl.rlinf_env appends them to the
+    # packed state, where GR00T never reads them.
+    privileged_obs: bool = False
+    # Non-privileged elapsed episode fraction (tick / episode_steps) appended to packed states for
+    # residual policies when privileged_obs is False (e.g. eval); GR00T never reads it.
+    include_time_obs: bool = False
+    # Starts whose case appears in this trace file (Stage3Trace jsonl, e.g. the evaluation's own
+    # starts) are never drawn, so an evaluation on those starts measures unseen ones.
+    exclude_cases_from: str = ""
+
+    def __post_init__(self) -> None:
+        if self.oracle_release_gate not in ("", "trigger", "veto"):
+            raise ValueError(f"oracle_release_gate must be '', 'trigger' or 'veto', not {self.oracle_release_gate!r}")
 
 
 def start_robot_tilt_deg(root_pose: np.ndarray) -> np.ndarray:
@@ -180,7 +242,8 @@ class StageTaskEnv:
         from astra.rl.task_env import make_task_env
 
         self.cfg = cfg
-        self.env, self.env_cfg = make_task_env(num_envs=num_envs, seed=seed)
+        self.env, self.env_cfg = make_task_env(num_envs=num_envs, seed=seed,
+                                               wheel_smoothing_alpha=cfg.wheel_smoothing_alpha)
         self.unwrapped = self.env.unwrapped
         self.num_envs = int(num_envs)
         self.device = self.unwrapped.device
@@ -195,9 +258,19 @@ class StageTaskEnv:
             keep |= np.isclose(frac, f, atol=1e-3)
         if cfg.max_start_robot_tilt_deg > 0:
             keep &= start_robot_tilt_deg(data["state/articulation/robot/root_pose"]) <= cfg.max_start_robot_tilt_deg
+        if cfg.exclude_cases_from:
+            import json
+
+            with open(cfg.exclude_cases_from) as f:
+                excluded = {json.loads(line)["case"] for line in f if line.strip()}
+            before = int(keep.sum())
+            keep &= ~np.isin(data["case"].astype(str), sorted(excluded))
+            print(f"astra: stage {cfg.stage} starts: {int(keep.sum())} of {before} after excluding the "
+                  f"{len(excluded)} cases in {cfg.exclude_cases_from}", flush=True)
         if not keep.any():
             raise ValueError(f"no start in {cfg.starts_path} has a fraction in {cfg.fractions}"
-                             f" and robot tilt <= {cfg.max_start_robot_tilt_deg} deg")
+                             f" and robot tilt <= {cfg.max_start_robot_tilt_deg} deg"
+                             + (f" outside the cases of {cfg.exclude_cases_from}" if cfg.exclude_cases_from else ""))
         self.start_ids = np.flatnonzero(keep)
         self.states = {k[len("state/"):]: data[k] for k in data.files if k.startswith("state/")}
         self.hold = data["hold_action"].astype(np.float32)
@@ -215,6 +288,7 @@ class StageTaskEnv:
         self.arm = np.ones(n, dtype=np.int64)
         self.cmd0 = np.zeros(n)
         self.released = np.zeros(n, dtype=bool)
+        self.gate_open = np.zeros(n, dtype=bool)  # oracle_release_gate has opened the carrying gripper
         self.t_ep = 0  # steps since the last reset (v4 late-hold window)
         self._grip_ids: list[int] | None = None  # robot bodies named *gripper* (release tracking)
         self.trace = Stage3Trace(self, cfg.diag_path) if cfg.diag_path and cfg.stage == 3 else None
@@ -228,7 +302,7 @@ class StageTaskEnv:
             self.rng = np.random.default_rng(seed)
         if self.trace is not None:
             self.trace.flush()
-        self.chosen =self.rng.choice(self.start_ids, size=self.num_envs, replace=True)
+        self.chosen = self._choose_starts()
         state = nest_state({k: torch.as_tensor(v[self.chosen], device=self.device)
                             for k, v in self.states.items()})
         self.env.reset_to(state, None, is_relative=True)
@@ -241,6 +315,7 @@ class StageTaskEnv:
         self.dropped[:] = False
         self.t_ep = 0
         self._find_carrying_arm(obs)
+        self.gate_open[:] = False
         if self.cfg.stage == 3:
             self._reset_release_tracking()
         self.prev_phi = self._potential()
@@ -248,6 +323,8 @@ class StageTaskEnv:
             self.trace.start(obs)
         info = {"start_case": [str(c) for c in self.case[self.chosen]],
                 "start_step": self.start_step[self.chosen].tolist()}
+        if self.cfg.privileged_obs:
+            info["astra_priv"] = self._privileged()
         return obs, info
 
     def step(self, action: Any) -> tuple[dict[str, Any], Any, Any, Any, dict[str, Any]]:
@@ -256,6 +333,8 @@ class StageTaskEnv:
         torch = self._torch
         a = action.detach().cpu().numpy() if hasattr(action, "detach") else np.asarray(action)
         a = torch.as_tensor(normalize_action(a), device=self.device)
+        if self.cfg.oracle_release_gate and self.cfg.stage == 3:
+            a = self._oracle_gate(a)
         obs, _r, _term, _trunc, _info = self.env.step(a)
         self.t_ep += 1
 
@@ -269,8 +348,10 @@ class StageTaskEnv:
             reward += self.cfg.shaping_scale * (phi - self.prev_phi) * shaping.float()
             self.prev_phi = phi
             part = self._part_local()
-            lost = ((part[:, 2] < self.cfg.drop_z) | (self._dist(part) >= self.cfg.max_part_dist)
-                    | ~torch.isfinite(part).all(dim=1))
+            low = part[:, 2] < self.cfg.drop_z
+            if self.cfg.reward_version >= 6:
+                low &= ~self._in_footprint(part)
+            lost = low | (self._dist(part) >= self.cfg.max_part_dist) | ~torch.isfinite(part).all(dim=1)
             fell = lost & ~self.dropped & open_
             reward -= self.cfg.drop_penalty * fell.float()
             self.dropped |= fell
@@ -279,8 +360,13 @@ class StageTaskEnv:
             if self.cfg.reward_version == 4:
                 reward -= self._late_hold_cost(part, open_ & ~self.dropped)
             counted = self._track_release(a.detach().cpu().numpy(), part, (~self.dropped).numpy(), newly.numpy())
-            if self.cfg.reward_version >= 5:
+            if self.cfg.reward_version == 5:
                 reward += self._release_score(counted)
+            if self.cfg.reward_version >= 6:
+                reward += self._release_score6(counted)
+                if self.t_ep == self.cfg.episode_steps:
+                    never = ~self.rel_counted & ~(self.done | newly).numpy() & ~self.dropped.numpy()
+                    reward -= self.cfg.no_release_cost * torch.as_tensor(never, dtype=torch.float32)
         self.done |= stage_flags
         if self.trace is not None:
             self.trace.step(a.detach().cpu().numpy(), obs)
@@ -292,8 +378,14 @@ class StageTaskEnv:
             out_info["in_box"] = in_box.detach().cpu().clone()
             out_info["part_z"] = self._part_local()[:, 2].clone()
             out_info.update(self._release_metrics())
+            if self.cfg.privileged_obs:
+                out_info["astra_priv"] = self._privileged()
         terminated = self.done.clone()
         truncated = torch.zeros(self.num_envs, dtype=torch.bool)
+        if self.cfg.stage == 3 and self.cfg.outcome_truncate:
+            window = int(round(self.cfg.outcome_after_release_s / float(self.unwrapped.step_dt)))
+            settled = self.rel_counted & (self.t_ep - self.rel_t >= window)
+            truncated = self.dropped.clone() | torch.as_tensor(settled)
         return obs, reward, terminated, truncated, out_info
 
     def close(self) -> None:
@@ -302,6 +394,14 @@ class StageTaskEnv:
         self.env.close()
 
     # ------------------------------------------------------------------ helpers
+    def _choose_starts(self) -> np.ndarray:
+        """One start per env, at random among the allowed ones; consecutive envs in groups of
+        start_group_size share theirs (with 1, the same draws as before groups existed)."""
+        g = max(1, int(self.cfg.start_group_size))
+        if self.num_envs % g:
+            raise ValueError(f"start_group_size {g} does not divide num_envs {self.num_envs}")
+        return np.repeat(self.rng.choice(self.start_ids, size=self.num_envs // g, replace=True), g)
+
     def _part_local(self):
         u = self.unwrapped
         pos = self.task._asset_pos_w(u, PART) - u.scene.env_origins.to(dtype=self._torch.float32)
@@ -313,7 +413,9 @@ class StageTaskEnv:
             return torch.zeros(self.num_envs)
         if self.cfg.reward_version < 2:
             return -self._dist(self._part_local()).clamp(max=self.cfg.max_part_dist)
-        if self.cfg.reward_version >= 5:
+        if self.cfg.reward_version >= 6:
+            return -self._dist(self._part_local(), footprint_floor=True).clamp(max=self.cfg.max_part_dist)
+        if self.cfg.reward_version == 5:
             return torch.zeros(self.num_envs)  # no per-step shaping
         c = self.cfg
         part = self._part_local()
@@ -347,6 +449,37 @@ class StageTaskEnv:
         self.arm = np.linalg.norm(pos - part[:, None, :], axis=2).argmin(axis=1)
         self.cmd0 = self.hold[self.chosen, 14 + self.arm].astype(np.float64)
         self.released[:] = False
+
+    def _privileged(self):
+        """privileged_obs (StageEnvConfig): (num_envs, PRIVILEGED_DIM) float32."""
+        torch = self._torch
+        p = self._part_local().numpy().astype(np.float64)
+        cx, cy, _half, rim = self.task._box_geometry()
+        rel = np.stack([p[:, 0] - cx, p[:, 1] - cy, p[:, 2] - rim], axis=1)
+        rel = np.clip(np.nan_to_num(rel, nan=3.0, posinf=3.0, neginf=-3.0), -3.0, 3.0)
+        opened = np.asarray(getattr(self, "rel_open", np.zeros(self.num_envs, bool)), np.float64)
+        frac = np.full(self.num_envs, self.t_ep / max(1, int(self.cfg.episode_steps)), np.float64)
+        return torch.as_tensor(np.concatenate([rel, opened[:, None], frac[:, None]], axis=1), dtype=torch.float32)
+
+    def _oracle_gate(self, a):
+        """oracle_release_gate (StageEnvConfig): the carrying gripper's command in the (num_envs, 19)
+        env action, overwritten from the part's position relative to the box. The release tracking,
+        reward and trace then see the command the sim executed."""
+        torch, c = self._torch, self.cfg
+        part = self._part_local().numpy().astype(np.float64)
+        cx, cy, _half, rim = self.task._box_geometry()
+        inside = ((np.hypot(part[:, 0] - cx, part[:, 1] - cy) <= c.oracle_gate_radius)
+                  & (part[:, 2] - rim <= c.oracle_gate_max_z))  # NaN positions compare False
+        rows = torch.arange(self.num_envs, device=a.device)
+        cols = torch.as_tensor(14 + self.arm, device=a.device)
+        cmd = a[rows, cols].detach().cpu().numpy().astype(np.float64)
+        wants_open = np.abs(cmd - self.cmd0) > 0.5
+        self.gate_open |= inside if c.oracle_release_gate == "trigger" else inside & wants_open
+        # open is GRIPPER_OPEN (+1); until then the start command (the gripper closed on the part)
+        new = np.where(self.gate_open, 1.0, self.cmd0)
+        a = a.clone()
+        a[rows, cols] = torch.as_tensor(new, dtype=a.dtype, device=a.device)
+        return a
 
     def _release_reward(self, action: np.ndarray, part, active):
         """Once per episode, when the carrying arm's gripper command first flips: centring and height."""
@@ -405,7 +538,9 @@ class StageTaskEnv:
         self.rel_point = np.full((n, 3), np.nan)       # part position when it was last commanded open
         self.rel_counted = np.zeros(n, dtype=bool)
         self.rel_d = np.full(n, np.nan)                # horizontal distance to the box centre at the release
+        self.rel_z = np.full(n, np.nan)                # height above the rim at the release
         self.rel_over = np.zeros(n, dtype=bool)        # released over the box footprint
+        self.rel_t = np.zeros(n, dtype=np.int64)       # t_ep when the release counted
         self.grip_d0 = self._grip_dist(self._part_local()).numpy().astype(np.float64)
 
     def _track_release(self, action: np.ndarray, part, active: np.ndarray, credited: np.ndarray) -> np.ndarray:
@@ -422,12 +557,24 @@ class StageTaskEnv:
         now = ~self.rel_counted & active & ((opened & separated) | credited)
         if now.any():
             point = np.where(opened[:, None], self.rel_point, p)
-            cx, cy, half, _rim = self.task._box_geometry()
+            cx, cy, half, rim = self.task._box_geometry()
             dx, dy = point[:, 0] - cx, point[:, 1] - cy
             self.rel_d = np.where(now, np.hypot(dx, dy), self.rel_d)
+            self.rel_z = np.where(now, point[:, 2] - rim, self.rel_z)
             self.rel_over = np.where(now, np.maximum(np.abs(dx), np.abs(dy)) <= half, self.rel_over)
+            self.rel_t = np.where(now, self.t_ep, self.rel_t)
             self.rel_counted |= now
         return now
+
+    def _release_score6(self, counted: np.ndarray):
+        """v6, at the counted release: over the box a broad centring score less a mild height cost,
+        outside it -release_score_outside."""
+        c = self.cfg
+        d = np.nan_to_num(self.rel_d, nan=RELEASE_ERR_CAP_M)
+        high = np.clip(np.nan_to_num(self.rel_z, nan=0.0) / c.release_height_scale, 0.0, 1.0)
+        over = c.release_score6 * np.exp(-d / c.release_scale6) - c.release_height_penalty * high
+        r = np.where(self.rel_over, over, -c.release_score_outside)
+        return self._torch.as_tensor(np.where(counted, r, 0.0), dtype=self._torch.float32)
 
     def _release_score(self, counted: np.ndarray):
         """v5, at the counted release: over the box the centring score, outside it -release_score_outside."""
@@ -447,13 +594,26 @@ class StageTaskEnv:
         return {k: torch.as_tensor(np.asarray(v, dtype=np.float32))
                 for k, v in (("release_err_cm", err_cm), ("release_centred", centred), ("p_success_hat", p_hat))}
 
-    def _dist(self, part):
-        """Distance (m) from the part to the shaping target; non-finite positions count as max_part_dist."""
+    def _dist(self, part, footprint_floor: bool = False):
+        """Distance (m) from the part to the shaping target; non-finite positions count as max_part_dist.
+
+        footprint_floor (v6): inside the box footprint, the part counts as no lower than
+        footprint_floor_below_rim below the rim (see StageEnvConfig).
+        """
         torch = self._torch
         cx, cy, _half, rim_z = self.task._box_geometry()
         target = torch.tensor([cx, cy, rim_z + self.cfg.box_target_above_rim])
+        if footprint_floor:
+            floor = rim_z - self.cfg.footprint_floor_below_rim
+            z = torch.where(self._in_footprint(part), part[:, 2].clamp(min=floor), part[:, 2])
+            part = torch.cat([part[:, :2], z[:, None]], dim=1)
         d = torch.linalg.vector_norm(part - target, dim=1)
         return torch.where(torch.isfinite(d), d, torch.full_like(d, self.cfg.max_part_dist))
+
+    def _in_footprint(self, part):
+        """Per env, the part centre is inside the box footprint (any height)."""
+        cx, cy, half, _rim = self.task._box_geometry()
+        return (part[:, :2] - self._torch.tensor([cx, cy])).abs().max(dim=1).values <= half
 
     def _mark_earlier_stages_done(self) -> None:
         """Credit every point of the stages before cfg.stage, as if this episode had done them."""
@@ -595,7 +755,7 @@ class Stage3Trace:
             "success_step": None, "first_over_step": None, "first_in_step": None, "in_box_steps": 0,
             "best_still_run_s": 0.0, "_run": 0, "min_xy_excess": 1e9, "min_box_dx": None, "min_box_dy": None,
             "max_z_above_rim": -1e9, "grip_dist_start": float(g[i]), "grip_dist_max": float(g[i]),
-            "release_step": None, "rel_cmd_step": None,
+            "release_step": None, "rel_cmd_step": None, "drop_step": None,
             "base_dx": round(float(bx[i]), 4), "base_dy": round(float(by[i]), 4), "base_yaw_deg": round(float(byaw[i]), 2),
         } for i in range(e.num_envs)]
 
@@ -655,6 +815,8 @@ class Stage3Trace:
                      final_grip_dist=g[i], steps=self.t, dropped=bool(e.dropped[i]),
                      final_part_tilt_deg=self._tilt(rot[i]), final_base_dx=float(bx[i]), final_base_dy=float(by[i]),
                      final_base_yaw_deg=float(byaw[i]))
+            if r["dropped"] and r["drop_step"] is None:
+                r["drop_step"] = self.t  # so a trace can be classified at an earlier cut
         if e.cfg.diag_episode_steps and self.t >= e.cfg.diag_episode_steps:
             self.flush()
 

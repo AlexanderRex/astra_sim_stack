@@ -8,7 +8,9 @@ the same environment directly, without gRPC, so this module reuses the service's
   compatibility layer, ``EnvironmentFactory`` from the JSON config, the lifecycle wrapper and the
   rendering warm-up. Importing the module parses its command line, so ``sys.argv`` is swapped while
   it is imported.
-- ``ROBOFINALS_GALBOT_WHEEL_SMOOTHING_ALPHA=0.1``, which the service sets in gRPC mode.
+- ``ROBOFINALS_GALBOT_WHEEL_SMOOTHING_ALPHA=0.1``, which the service sets in gRPC mode for 19-value
+  (velocity) actions. ``wheel_smoothing_alpha=1.0`` turns that smoothing off, which is what the
+  runtime's 20-value (wheel) actions get.
 - ``normalize_action``: the service's numerical checks and quaternion normalisation on every action.
 
 Only ``num_envs`` and ``seed`` may differ from the evaluator's config (more envs per process for
@@ -46,7 +48,8 @@ def _import_env_server(eval_config: Path) -> Any:
 
 
 def make_task_env(num_envs: int | None = None, seed: int | None = None,
-                  eval_config: Path = EVAL_CONFIG) -> tuple[Any, dict[str, Any]]:
+                  eval_config: Path = EVAL_CONFIG,
+                  wheel_smoothing_alpha: float = 0.1) -> tuple[Any, dict[str, Any]]:
     """Start Kit and build the environment; return (env, the config used).
 
     ``env`` is the task repo's ``RolloutApplication`` (gym-style ``reset``, ``step``, ``reset_to``,
@@ -60,7 +63,8 @@ def make_task_env(num_envs: int | None = None, seed: int | None = None,
         cfg.num_envs = int(num_envs)
     if seed is not None:
         cfg.seed = int(seed)
-    os.environ["ROBOFINALS_GALBOT_WHEEL_SMOOTHING_ALPHA"] = "0.1"
+    os.environ["ROBOFINALS_GALBOT_WHEEL_SMOOTHING_ALPHA"] = str(float(wheel_smoothing_alpha))
+    print(f"[astra] base velocity smoothing alpha {float(wheel_smoothing_alpha)}", flush=True)
     if cfg.num_envs > 1:
         _hook_world_joint_fix(env_server)
     env = env_server.make_env(cfg, env_server.app_launcher_args)

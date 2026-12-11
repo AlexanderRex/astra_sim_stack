@@ -68,6 +68,8 @@ class MasterAdamW(torch.optim.Optimizer):
                 loss = closure()
         for group in self.param_groups:
             lr, (b1, b2) = float(group["lr"]), group["betas"]
+            if lr == 0.0:
+                continue
             eps, wd = float(group["eps"]), float(group["weight_decay"])
             for p in group["params"]:
                 if p.grad is None:

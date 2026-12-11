@@ -18,11 +18,7 @@ import numpy as np
 from astra.schema import Schema
 from astra.types import (
     CAMERA_NAMES,
-    STATE_GRIPPER,
-    STATE_LEFT_ARM_Q,
-    STATE_LEFT_EEF_WORLD,
-    STATE_RIGHT_ARM_Q,
-    STATE_RIGHT_EEF_WORLD,
+    STATE_DIM_RECORDED,
     ActView,
     CanonicalObs,
     Gr00tView,
@@ -88,7 +84,8 @@ class ActViewBuilder:
 
         Functionality:
             Resize each image to ``image_hw``, convert HWC uint8 → CHW float32 in [0, 1], pass the
-            34-D state through unchanged, and one-hot encode the stage (6 classes; DONE → zeros).
+            recorded 34-D part of the state (``STATE_DIM_RECORDED``, what ACT is trained on) through
+            unchanged, and one-hot encode the stage (6 classes; DONE → zeros).
 
         Args:
             obs: canonical observation.
@@ -103,7 +100,7 @@ class ActViewBuilder:
         }
         return ActView(
             images=images,
-            state=np.asarray(obs.state, dtype=np.float32).copy(),
+            state=np.asarray(obs.state[:STATE_DIM_RECORDED], dtype=np.float32).copy(),
             stage_one_hot=stage_one_hot(stage, self.use_stage_conditioning),
         )
 
@@ -114,20 +111,16 @@ class Gr00tViewBuilder:
     Attributes:
         schema: resolved schema (camera specs, state group order).
         video_keys: Astra camera name → GR00T video key (must match modality.json ``video``).
-        state_keys: GR00T state group name → slice of the 34-D state, in galbot_config.py order.
+        state_keys: GR00T state group name → slice of the 52-D state: every schema state group, in
+            galbot_config.py order. A checkpoint may use fewer (checkpoint-30000 has no
+            ``*_eef_base``); Gr00tPolicyBackend sends only the groups the checkpoint lists.
         language_key: language modality key (``task`` in the Policy API dict).
     """
 
     def __init__(self, schema: Schema) -> None:
         self.schema = schema
         self.video_keys: dict[str, str] = {name: name for name in schema.cameras}
-        self.state_keys: dict[str, slice] = {
-            "left_arm_q": STATE_LEFT_ARM_Q,
-            "right_arm_q": STATE_RIGHT_ARM_Q,
-            "gripper": STATE_GRIPPER,
-            "left_eef_world": STATE_LEFT_EEF_WORLD,
-            "right_eef_world": STATE_RIGHT_EEF_WORLD,
-        }
+        self.state_keys: dict[str, slice] = dict(schema.state_slices)
         self.language_key = "task"
 
     def build(self, obs: CanonicalObs, prompt: str) -> Gr00tView:
@@ -135,7 +128,7 @@ class Gr00tViewBuilder:
 
         Functionality:
             Images stay HWC uint8 at native resolution (GR00T's processor resizes, keeping the
-            aspect ratio), reshaped to (1, 1, H, W, 3). State groups are sliced from the 34-D state
+            aspect ratio), reshaped to (1, 1, H, W, 3). State groups are sliced from the 52-D state
             and reshaped to (1, 1, D) float32. Prompt goes to ``{"task": [[prompt]]}``.
 
         Args:
@@ -180,7 +173,8 @@ class ClassifierViewBuilder:
             window: list of CanonicalObs from ``HistoryBuffer.window(seconds, rate_hz)``.
 
         Returns:
-            ``{"images.<camera>": (T, 3, H, W) float32, "state": (T, 34) float32}``.
+            ``{"images.<camera>": (T, 3, H, W) float32, "state": (T, 34) float32}`` (the recorded
+            part of the state, ``STATE_DIM_RECORDED``, as the classifier contract specifies).
 
         Raises:
             ValueError: empty window.
@@ -192,5 +186,5 @@ class ClassifierViewBuilder:
             out[f"images.{name}"] = np.stack(
                 [hwc_uint8_to_chw_float(resize_image(o.images[name], hw)) for o in window], axis=0
             )
-        out["state"] = np.stack([np.asarray(o.state, dtype=np.float32) for o in window], axis=0)
+        out["state"] = np.stack([np.asarray(o.state[:STATE_DIM_RECORDED], dtype=np.float32) for o in window], axis=0)
         return out

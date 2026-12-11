@@ -56,7 +56,7 @@ class World:
             fields.update(ev)
             self.det.next = EventState(**fields)
             obs = CanonicalObs(
-                tick=self.tick, t=self.tick / 50, images={}, state=np.zeros(34, np.float32),
+                tick=self.tick, t=self.tick / 50, images={}, state=np.zeros(52, np.float32),
                 joint_pos=np.zeros(77, np.float32), joint_vel=np.zeros(77, np.float32),
                 gripper_raw=np.zeros(2, np.float32), eef_base_pos=np.stack([[0.5, 0.2, 1.0], self.pos]),
                 eef_base_rotmat=np.tile(np.eye(3), (2, 1, 1)), last_action=np.zeros(19, np.float32),

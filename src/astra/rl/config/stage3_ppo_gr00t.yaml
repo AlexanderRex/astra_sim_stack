@@ -111,6 +111,8 @@ env:
       shaping_scale: 1.0
       drop_penalty: 1.0
       reward_version: 3          # release pays only below the rim (astra.rl.stage_env)
+      wheel_smoothing_alpha: 0.1 # base smoothing per tick, the service's for 19-value actions (1.0: none, as at run time)
+      blend_ticks: 0             # crossfade of each new chunk with the previous (runtime.yaml: 5)
   eval:
     <<: *env_train
     is_eval: True
@@ -124,6 +126,8 @@ env:
       shaping_scale: 1.0
       drop_penalty: 1.0
       reward_version: 3
+      wheel_smoothing_alpha: 0.1
+      blend_ticks: 0
     video_cfg:
       save_video: True
       info_on_video: True
@@ -175,6 +179,7 @@ actor:
       noise_params: [0.7, 0.3, 400]
       noise_level: 0.5
       action_noise_scale: 0.0    # RLinf clamps noisy env actions to [-1, 1]: wrong for metric EEF targets
+      zero_initial_noise: False  # astra.rl.rlinf_env: x_T = 0, so the credited step noise is the only randomness
       add_value_head: ${..add_value_head}
       chunk_critic_input: False
       detach_critic_input: True

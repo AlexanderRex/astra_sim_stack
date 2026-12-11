@@ -394,6 +394,7 @@ class AstraPolicy(BasePolicy):
             "t": round(t, 3),
             "event": orch.event.value,
             "stage": orch.stage.name,
+            "prompt": orch.prompt,
             "retries": orch.retries,
             "reason": self.orchestrator.last_reason,
         }

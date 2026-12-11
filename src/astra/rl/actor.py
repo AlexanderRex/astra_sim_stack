@@ -146,8 +146,6 @@ class AstraFSDPActor(EmbodiedFSDPActor):
     def build_optimizer(self, model, enable_critic_warmup: bool = False):
         if not self._master_fp32():
             return super().build_optimizer(model, enable_critic_warmup=enable_critic_warmup)
-        if enable_critic_warmup:
-            raise ValueError("actor.optim.master_weights_fp32 does not support critic warmup")
         from rlinf.utils.utils import warmup_optimizer_state
 
         from astra.rl.optim import MasterAdamW
@@ -158,14 +156,16 @@ class AstraFSDPActor(EmbodiedFSDPActor):
         for name, p in model.named_parameters():
             if p.requires_grad:
                 (critic_params if "value_head" in name else actor_params).append(p)
-        groups = [{"params": actor_params, "lr": optim.lr, "betas": betas}]
+        actor_lr = 0.0 if enable_critic_warmup else optim.lr
+        groups = [{"params": actor_params, "lr": actor_lr, "betas": betas}]
         if critic_params:
             groups.append({"params": critic_params, "lr": optim.value_lr, "betas": betas})
         opt = MasterAdamW(groups, eps=optim.get("adam_eps", 1e-8), weight_decay=optim.get("weight_decay", 1e-2))
         warmup_optimizer_state(opt)  # creates the CPU state (masters, moments) up front, as RLinf does
         n = sum(p.numel() for g in groups for p in g["params"])
         self.log_info(f"astra: MasterAdamW over {n / 1e9:.2f}B parameters, "
-                      f"{n * 12 / 2**30:.1f} GiB of fp32 state on the CPU")
+                      f"{n * 12 / 2**30:.1f} GiB of fp32 state on the CPU"
+                      + (" (critic warmup)" if enable_critic_warmup else ""))
         return opt
 
     def load_optimizer(self, *args, **kwargs) -> None:
@@ -251,17 +251,152 @@ class AstraFSDPActor(EmbodiedFSDPActor):
         if self._keep_weights():
             torch.cuda.empty_cache()
 
+    def _critic_warmup_updates(self) -> int:
+        return max(0, int(self.cfg.actor.optim.get("astra_critic_warmup_updates", 0) or 0))
+
+    def _apply_critic_warmup_lr(self) -> bool:
+        """Hold actor LR at 0 during the first astra_critic_warmup_updates so the critic stabilizes
+        before moving the actor (works cleanly with MasterAdamW without rebuilding optimizer state)."""
+        warmup = self._critic_warmup_updates()
+        if warmup <= 0:
+            return False
+        step = int(getattr(self, "_astra_update_step", 0))
+        if step < warmup:
+            if not getattr(self, "_astra_warmup_active", False):
+                self._astra_saved_actor_lr = float(self.lr_scheduler.base_lrs[0])
+                self._astra_warmup_active = True
+                self.log_info(f"astra: critic warmup active ({step + 1}/{warmup}); actor lr=0.0")
+            self._set_actor_lr(0.0)
+            return True
+        if getattr(self, "_astra_warmup_active", False):
+            lr = float(getattr(self, "_astra_saved_actor_lr", self.cfg.actor.optim.lr))
+            self._set_actor_lr(lr)
+            self._astra_warmup_active = False
+            self.log_info(f"astra: critic warmup complete after {warmup} updates; actor lr restored to {lr:.3g}")
+        return False
+
     def run_training(self):
         if self.cfg.actor.get("logprob_check", False):
             return self._logprob_check()
         if self.cfg.actor.get("recompute_old_logprobs", False):
             self._keep_old_logprobs_fp32()
             self._recompute_old_logprobs()
+        self._drift_reference()
+        warming = self._apply_critic_warmup_lr()
         out = super().run_training()
-        self._adapt_lr(out)
+        self._astra_update_step = int(getattr(self, "_astra_update_step", 0)) + 1
+        if warming:
+            # Restore saved LR right after the last warmup update so checkpoints record real LR
+            self._apply_critic_warmup_lr()
+        else:
+            self._adapt_lr(out)
+        self._log_drift(out)
         self.rollout_batch = None  # nothing reads it after training
         self._release_host_memory("run_training")
         return out
+
+    # ------------------------------------------------------------------ actor.drift_probe
+    # How far each update moves the policy, in the action's own units: the deterministic action
+    # (eval sampler; x_T = 0 with rl_head_config.zero_initial_noise, else a fixed seed) on fixed
+    # stage-3 observations (data/rl/diag/c25k/probe/stage3_obs.npz), before the first update and
+    # after every update. Metrics, averaged over observations and the executed steps:
+    #   actor/drift_eef_mm, actor/drift_eef_total_mm   right EEF target change since the previous
+    #                                                  update / since the start (mm)
+    #   actor/drift_base_mm      change of the base displacement over the chunk (mm)
+    #   actor/drift_grip         mean |change| of the right gripper command (0-1)
+    # KL values do not carry over between samplers (ANALYSIS.md section 10); these do. A failure
+    # disables the probe with a log line, never the training.
+    def _drift_cfg(self):
+        cfg = self.cfg.actor.get("drift_probe", None)
+        return cfg if cfg is not None and cfg.get("obs_path") and not getattr(self, "_drift_failed", False) else None
+
+    def _probe_actions(self):
+        import numpy as np
+
+        from astra.rl.rlinf_env import pack_state
+
+        cfg = self._drift_cfg()
+        if getattr(self, "_drift_obs", None) is None:
+            d = np.load(cfg.obs_path)
+            self._drift_obs = {k: d[k] for k in ("head", "wrists", "state")}
+        o = self._drift_obs
+        n, bs = len(o["state"]), int(cfg.get("batch", 4))
+        prompt = str(cfg.get("prompt", "Pack the old part into the box"))
+        if self.is_weight_offloaded:
+            self.load_param_and_grad(self.device)
+        module = getattr(self.model, "module", self.model)
+        was_training = module.training
+        module.eval()
+        out = []
+        try:
+            with torch.no_grad():
+                for i in range(0, n, bs):
+                    j = min(n, i + bs)
+                    env_obs = {"main_images": torch.from_numpy(o["head"][i:j]),
+                               "extra_view_images": torch.from_numpy(o["wrists"][i:j]),
+                               "states": pack_state(torch.from_numpy(o["state"][i:j])),
+                               "task_descriptions": [prompt] * (j - i)}
+                    torch.manual_seed(int(cfg.get("seed", 0)) + i)
+                    a, _ = module.predict_action_batch(env_obs, mode="eval")
+                    a = a.detach().float().cpu().numpy() if hasattr(a, "detach") else np.asarray(a, np.float32)
+                    out.append(a)
+        finally:
+            module.train(was_training)
+            torch.cuda.empty_cache()
+        return np.concatenate(out)
+
+    def _drift_reference(self) -> None:
+        # The starting policy's actions are saved in the run directory (drift_reference.npy), so a
+        # resumed run keeps measuring drift_eef_total_mm from the start, not from the resume point.
+        import numpy as np
+
+        if self._drift_cfg() is None or getattr(self, "_drift_ref", None) is not None:
+            return
+        try:
+            cur = self._probe_actions()
+            path = os.path.join(str(self.cfg.runner.logger.log_path), "drift_reference.npy")
+            if os.path.exists(path):
+                ref = np.load(path)
+                if ref.shape != cur.shape:
+                    raise ValueError(f"{path} holds actions {ref.shape}, the probe gives {cur.shape}")
+                source = f"loaded from {path}"
+            else:
+                ref = cur
+                if torch.distributed.get_rank() == 0:
+                    np.save(path, ref)
+                source = f"this policy, saved to {path}"
+            self._drift_ref, self._drift_prev = ref, cur
+            self.log_info(f"astra: drift probe on {len(cur)} observations, actions {cur.shape}; reference {source}")
+        except Exception as exc:  # noqa: BLE001 - diagnostics must not stop training
+            self._drift_failed = True
+            self.log_info(f"astra: drift probe disabled: {exc!r}")
+
+    def _log_drift(self, metrics) -> None:
+        import numpy as np
+
+        if self._drift_cfg() is None or getattr(self, "_drift_ref", None) is None or not isinstance(metrics, dict):
+            return
+        try:
+            a = self._probe_actions()
+        except Exception as exc:  # noqa: BLE001
+            self._drift_failed = True
+            self.log_info(f"astra: drift probe disabled: {exc!r}")
+            return
+        prev, ref = self._drift_prev, self._drift_ref
+        dt = 1.0 / 50.0
+
+        def eef_mm(x, y):
+            return float(1000.0 * np.linalg.norm(x[..., 9:12] - y[..., 9:12], axis=-1).mean())
+
+        metrics["actor/drift_eef_mm"] = eef_mm(a, prev)
+        metrics["actor/drift_eef_total_mm"] = eef_mm(a, ref)
+        metrics["actor/drift_base_mm"] = float(1000.0 * dt * np.linalg.norm(
+            (a[..., 20:22] - prev[..., 20:22]).sum(axis=1), axis=-1).mean())
+        metrics["actor/drift_grip"] = float(np.abs(a[..., 19] - prev[..., 19]).mean())
+        self._drift_prev = a
+        self.log_info("astra: drift " + ", ".join(f"{k.split('/')[-1]} {metrics[k]:.2f}" for k in
+                                                  ("actor/drift_eef_mm", "actor/drift_eef_total_mm",
+                                                   "actor/drift_base_mm", "actor/drift_grip")))
 
     @Worker.timer("actor/recv_traj")
     async def recv_rollout_trajectories(self, input_channel) -> None:
@@ -315,25 +450,39 @@ class AstraFSDPActor(EmbodiedFSDPActor):
         metrics["actor/lr_next"] = new_lr
 
     def _save_adaptive_state(self, save_path: str) -> None:
-        if self._adaptive_cfg() is None or torch.distributed.get_rank() != 0:
+        if (self._adaptive_cfg() is None and self._critic_warmup_updates() <= 0) or torch.distributed.get_rank() != 0:
             return
         state = dict(getattr(self, "_adaptive_state", None) or {"kl_ema": None, "n": 0})
-        state["lr"] = float(self.lr_scheduler.base_lrs[0])
+        lr = (
+            float(getattr(self, "_astra_saved_actor_lr", self.cfg.actor.optim.lr))
+            if getattr(self, "_astra_warmup_active", False)
+            else float(self.lr_scheduler.base_lrs[0])
+        )
+        state["lr"] = lr
+        state["update_step"] = int(getattr(self, "_astra_update_step", 0))
         with open(os.path.join(save_path, ADAPTIVE_LR_FILE), "w") as f:
             json.dump(state, f)
 
     def _load_adaptive_state(self, load_path) -> None:
-        if self._adaptive_cfg() is None or not isinstance(load_path, str):
+        if (self._adaptive_cfg() is None and self._critic_warmup_updates() <= 0) or not isinstance(load_path, str):
             return
         path = os.path.join(load_path, ADAPTIVE_LR_FILE)
         if not os.path.isfile(path):
             return
         with open(path) as f:
             state = json.load(f)
-        self._adaptive_state = {"kl_ema": state.get("kl_ema"), "n": int(state.get("n", 0))}
-        if state.get("lr"):
-            self._set_actor_lr(float(state["lr"]))
-        self.log_info(f"astra: adaptive lr resumed at {self.lr_scheduler.base_lrs[0]:.3g} from {path}")
+        if "update_step" in state:
+            self._astra_update_step = int(state["update_step"])
+        if self._adaptive_cfg() is not None:
+            self._adaptive_state = {"kl_ema": state.get("kl_ema"), "n": int(state.get("n", 0))}
+            if state.get("lr") and float(state["lr"]) > 0.0:
+                self._set_actor_lr(float(state["lr"]))
+            self.log_info(
+                f"astra: adaptive lr resumed at {self.lr_scheduler.base_lrs[0]:.3g} "
+                f"(update_step={getattr(self, '_astra_update_step', 0)}) from {path}"
+            )
+        else:
+            self.log_info(f"astra: resumed update_step={getattr(self, '_astra_update_step', 0)} from {path}")
 
     def _keep_old_logprobs_fp32(self) -> None:
         """Return the old log-probs to the PPO loss in fp32, not cast to bf16 by FSDP.

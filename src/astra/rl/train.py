@@ -1,8 +1,9 @@
-"""RLinf PPO training entry for Astra's stage environments (run by scripts/train_rl.sh).
+"""RLinf PPO or GRPO training entry for Astra's stage environments (run by scripts/train_rl.sh).
 
 The PPO (actor-critic) path of RLinf 0f9ea98 examples/embodiment/train_embodied_agent.py, with the
-config directory src/astra/rl/config. RLINF_EXT_MODULE=astra.rl.rlinf_env must be set (the launcher
-does) so every Ray worker registers the Astra environment and converters.
+config directory src/astra/rl/config, plus RLinf's GRPO (algorithm.adv_type grpo, loss_type actor:
+group-relative advantages, no value loss). RLINF_EXT_MODULE=astra.rl.rlinf_env must be set (the
+launcher does) so every Ray worker registers the Astra environment and converters.
 """
 
 from __future__ import annotations
@@ -36,8 +37,14 @@ def main(cfg) -> None:
 
     cfg = validate_cfg(cfg)
     print(json.dumps(OmegaConf.to_container(cfg, resolve=True), indent=2))
-    if cfg.algorithm.loss_type != "actor_critic":
-        raise ValueError("astra.rl.train runs PPO (algorithm.loss_type: actor_critic) only")
+    algo = (cfg.algorithm.loss_type, cfg.algorithm.adv_type)
+    if algo not in {("actor_critic", "gae"), ("actor", "grpo")}:
+        raise ValueError("astra.rl.train runs PPO (algorithm.loss_type actor_critic, adv_type gae) or "
+                         f"GRPO (loss_type actor, adv_type grpo), not {algo}")
+    if not cfg.actor.model.get("add_value_head", False):
+        # GR00T's get_rl_action computes values on every rollout step (compute_values defaults to
+        # True), so the head must exist; under GRPO it is never trained or read.
+        raise ValueError("actor.model.add_value_head must be True (the rollout computes values)")
 
     cluster = Cluster(cluster_cfg=cfg.cluster, distributed_log_dir=cfg.runner.per_worker_log_path)
     placement = HybridComponentPlacement(cfg, cluster)
