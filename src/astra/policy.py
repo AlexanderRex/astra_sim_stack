@@ -56,6 +56,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 
@@ -140,7 +141,8 @@ class AstraPolicy(BasePolicy):
         episode_log: per-episode records (stage transitions, retries, clamps) for analysis.
     """
 
-    def __init__(self, usr_args: dict[str, Any]) -> None:
+    def __init__(self, usr_args: dict[str, Any], *, shared_groot: Gr00tPolicyBackend | None = None) -> None:
+        self._shared_groot = shared_groot
         self.schema: Schema | None = None
         self.runtime_cfg: dict[str, Any] = {}
         self.adapter: ObservationAdapter | None = None
@@ -198,7 +200,7 @@ class AstraPolicy(BasePolicy):
             if ckpt.get("act") else None
         )
         groot_cfg = dict(rt.get("groot") or {})
-        groot = (
+        groot = self._shared_groot or (
             Gr00tPolicyBackend(ckpt["groot"], device=device, strict=bool(groot_cfg.get("strict", False)),
                                fps=schema.data_fps, server=groot_cfg.get("server"),
                                server_timeout_s=float(groot_cfg.get("server_timeout_s", 15.0)),
@@ -233,6 +235,13 @@ class AstraPolicy(BasePolicy):
             log.warning("no ACT or GR00T checkpoint configured: the robot will only hold its pose")
         self.model = self.router
         return self.router
+
+    def for_environment(self, usr_args: dict[str, Any]) -> AstraPolicy:
+        """Create independent episode state, reusing the stateless in-process GR00T model."""
+        assert self.router is not None
+        groot = self.router.backends.get(PolicySource.GROOT)
+        shared = groot if isinstance(groot, Gr00tPolicyBackend) and not groot.server else None
+        return AstraPolicy(usr_args, shared_groot=shared)
 
     def reset_model(self) -> None:
         """Called by the harness before every episode: reset adapter, orchestrator, router,
@@ -271,14 +280,30 @@ class AstraPolicy(BasePolicy):
         Returns:
             True if the orchestrator reached Stage.DONE, else False.
         """
+        sim = SimActionInterface(task_env, usr_args, policy=self)
+        episode = self.episode_actions(observation, usr_args, video_writer)
+        try:
+            action = next(episode)
+            while True:
+                raw_obs, done, _extras = sim.step(action)
+                action = episode.send((raw_obs, done))
+        except StopIteration as finished:
+            return finished.value
+        finally:
+            episode.close()
+
+    def episode_actions(
+        self, observation: dict[str, Any], usr_args: dict[str, Any], video_writer: Any = None,
+        *, evaluator_manages_reset: bool = False,
+    ) -> Generator[SimAction, tuple[dict[str, Any], bool], bool]:
+        """Yield one action per tick and receive the observation and end flag from its driver."""
         assert self.schema and self.adapter and self.orchestrator and self.router
         assert self.executor and self.safety and self.codec
         schema, adapter, orch_, router = self.schema, self.adapter, self.orchestrator, self.router
         executor, safety, codec = self.executor, self.safety, self.codec
 
         check_runtime_rates(schema, usr_args)
-        sim = SimActionInterface(task_env, usr_args, policy=self)
-        sim.reset()
+        sim = SimActionInterface(None, usr_args)
         sim.check_contract(codec.select_format(sim.accepted_action_dims))
         if self.last_action is not None or adapter.tick != 0:
             self.reset_model()  # eval called without reset_model (e.g. a custom loop)
@@ -306,7 +331,7 @@ class AstraPolicy(BasePolicy):
             orch = orch_.update(obs, self.last_action, adapter.classifier_input)
             if orch.event != OrchestratorEvent.NONE:
                 self._log_event(obs.t, orch, stage_times)
-            if orch.stage == Stage.DONE:
+            if orch.stage == Stage.DONE and not evaluator_manages_reset:
                 stop_reason = "all stages done"
                 break
 
@@ -316,7 +341,7 @@ class AstraPolicy(BasePolicy):
             if router.script_finished and router.script is not None:
                 orch_.notify_script_done()
 
-            if adapter.needs_hold:
+            if adapter.needs_hold or orch.stage == Stage.DONE or obs.t >= self.episode_limit_s:
                 executor.flush()
                 model_a = safety.hold_action(obs)
                 source = PolicySource.HOLD
@@ -330,13 +355,13 @@ class AstraPolicy(BasePolicy):
             clamps += int(clamped)
             sim_a = SimAction(codec.decode(model_a, grip), obs.tick, source)
 
-            raw_obs, done, _extras = sim.step(sim_a)
+            raw_obs, done = yield sim_a
             self.last_action = sim_a
             obs = adapter.process(raw_obs)
             if done:
                 stop_reason = "env terminated"
                 break
-            if obs.t >= self.episode_limit_s:
+            if obs.t >= self.episode_limit_s and not evaluator_manages_reset:
                 break
 
         success = orch_.stage == Stage.DONE
