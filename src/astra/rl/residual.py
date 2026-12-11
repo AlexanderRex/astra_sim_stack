@@ -43,12 +43,16 @@ import torch.nn.functional as F
 
 STATE_DIM = 52
 STATE_WORLD_EEF = slice(16, 34)      # left_eef_world + right_eef_world (18 dims)
+LEFT_EEF_BASE_XYZ = slice(34, 37)    # astra.types.STATE_LEFT_EEF_BASE, its position part
 RIGHT_EEF_BASE_XYZ = slice(43, 46)   # astra.types.STATE_RIGHT_EEF_BASE, its position part
+LEFT_XYZ = slice(0, 3)               # astra.types.MODEL_LEFT_EEF, its position part (base frame)
 RIGHT_XYZ = slice(9, 12)             # astra.types.MODEL_RIGHT_EEF, its position part (base frame)
+LEFT_GRIP = 18                       # astra.types.MODEL_GRIPPER, left: p(closed) in [0, 1]
 RIGHT_GRIP = 19                      # astra.types.MODEL_GRIPPER, right: p(closed) in [0, 1]
 BASE_VEL = slice(20, 23)             # astra.types.MODEL_BASE_VEL
-RESIDUAL_DIM = 4
-RESIDUAL_V2_DIM = 7
+RESIDUAL_DIM = 4                     # [right_xyz(3), right_grip(1)]
+RESIDUAL_V2_DIM = 7                  # [right_xyz(3), right_grip(1), base_vel(3)]
+RESIDUAL_BIMANUAL_DIM = 8            # [right_xyz(3), right_grip(1), left_xyz(3), left_grip(1)]
 NUM_CAMERAS = 3
 
 
@@ -59,6 +63,7 @@ def actor_features(
     time_frac: torch.Tensor | None = None,
     use_time: bool = False,
     drop_world_eef: bool = False,
+    include_left: bool = False,
 ) -> torch.Tensor:
     """(B, 52) state and (B, T, 23) base chunk -> (B, F) actor input, fp32."""
     state, chunk = state.float(), chunk.float()
@@ -68,6 +73,9 @@ def actor_features(
     else:
         s_feat = state
     parts = [s_feat, 10.0 * rel.flatten(1), chunk[:, :, RIGHT_GRIP], chunk[:, :, BASE_VEL].flatten(1)]
+    if include_left:
+        rel_l = chunk[:, :, LEFT_XYZ] - state[:, None, LEFT_EEF_BASE_XYZ]
+        parts.extend([10.0 * rel_l.flatten(1), chunk[:, :, LEFT_GRIP]])
     if use_time:
         if time_frac is None:
             tf = torch.zeros(state.shape[0], 1, device=state.device, dtype=torch.float32)
@@ -106,10 +114,10 @@ def apply_residual(
     delta: torch.Tensor,
     offset_m: float,
     grip_bias: float,
-    base_vel_scale: float | list[float] | tuple[float, ...] = 0.0,
+    base_vel_scale: float | Sequence[float] | np.ndarray = 0.0,
     ramp_ticks: int = 1,
 ) -> torch.Tensor:
-    """The base chunk (B, T, 23) with the residual (B, 4 or 7) applied (module docstring)."""
+    """The base chunk (B, T, 23) with the residual (B, 4, 7, or 8) applied (module docstring)."""
     out = chunk.float().clone()
     t = torch.tanh(delta.float())
     T = out.shape[1]
@@ -117,9 +125,16 @@ def apply_residual(
         w = torch.arange(1, T + 1, device=out.device, dtype=torch.float32).div_(float(ramp_ticks)).clamp_(max=1.0)
         out[:, :, RIGHT_XYZ] += offset_m * w[None, :, None] * t[:, None, :3]
     else:
+        w = None
         out[:, :, RIGHT_XYZ] += offset_m * t[:, None, :3]
     out[:, :, RIGHT_GRIP] = (out[:, :, RIGHT_GRIP] + grip_bias * t[:, 3:4]).clamp(0.0, 1.0)
-    if t.shape[-1] >= RESIDUAL_V2_DIM:
+    if t.shape[-1] == RESIDUAL_BIMANUAL_DIM:
+        if w is not None:
+            out[:, :, LEFT_XYZ] += offset_m * w[None, :, None] * t[:, None, 4:7]
+        else:
+            out[:, :, LEFT_XYZ] += offset_m * t[:, None, 4:7]
+        out[:, :, LEFT_GRIP] = (out[:, :, LEFT_GRIP] + grip_bias * t[:, 7:8]).clamp(0.0, 1.0)
+    elif t.shape[-1] == RESIDUAL_V2_DIM:
         scale = _base_vel_scale_tensor(base_vel_scale, out.device, torch.float32)
         if bool((scale != 0).any()):
             out[:, :, BASE_VEL] += scale[None, None, :] * t[:, None, 4:7]
@@ -400,12 +415,19 @@ class Gr00tResidualPolicy(nn.Module, BasePolicy):
 
         init_std = [float(s) for s in rcfg.get("init_std", [0.5, 0.5, 0.5, 0.3])]
         has_base_vel = any(v != 0.0 for v in self.base_vel_scale)
-        self.action_dim = int(rcfg.get("action_dim", RESIDUAL_V2_DIM if (has_base_vel or len(init_std) == RESIDUAL_V2_DIM) else RESIDUAL_DIM))
-        if self.action_dim not in (RESIDUAL_DIM, RESIDUAL_V2_DIM):
-            raise ValueError(f"residual.action_dim must be 4 or 7, got {self.action_dim}")
+        inferred_dim = (
+            RESIDUAL_BIMANUAL_DIM
+            if len(init_std) == RESIDUAL_BIMANUAL_DIM
+            else (RESIDUAL_V2_DIM if (has_base_vel or len(init_std) == RESIDUAL_V2_DIM) else RESIDUAL_DIM)
+        )
+        self.action_dim = int(rcfg.get("action_dim", inferred_dim))
+        if self.action_dim not in (RESIDUAL_DIM, RESIDUAL_V2_DIM, RESIDUAL_BIMANUAL_DIM):
+            raise ValueError(f"residual.action_dim must be 4, 7, or 8, got {self.action_dim}")
+        self.include_left = bool(rcfg.get("include_left", self.action_dim == RESIDUAL_BIMANUAL_DIM))
 
         state_width = STATE_DIM - (STATE_WORLD_EEF.stop - STATE_WORLD_EEF.start) if self.drop_world_eef else STATE_DIM
-        in_dim = state_width + 7 * self.num_action_chunks + (1 if self.use_time else 0)
+        chunk_width = (11 if self.include_left else 7) * self.num_action_chunks
+        in_dim = state_width + chunk_width + (1 if self.use_time else 0)
         hidden = [int(h) for h in rcfg.get("hidden", [256, 256])]
         self.head = ResidualHead(
             in_dim,
@@ -492,6 +514,7 @@ class Gr00tResidualPolicy(nn.Module, BasePolicy):
             time_frac=None if time_frac is None else time_frac.to(dev),
             use_time=self.use_time,
             drop_world_eef=self.drop_world_eef,
+            include_left=self.include_left,
         )
         vis = self._pop_visual_tokens(x.shape[0], dev) if self.use_vision else None
         priv_t = self._priv(priv, x.shape[0], dev)

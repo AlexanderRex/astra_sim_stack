@@ -39,6 +39,9 @@ def main(argv: list[str]) -> int:
     from astra.rl import rlinf_env
     from astra.rl.residual import (
         BASE_VEL,
+        LEFT_GRIP,
+        LEFT_XYZ,
+        RESIDUAL_BIMANUAL_DIM,
         RESIDUAL_V2_DIM,
         RIGHT_GRIP,
         RIGHT_XYZ,
@@ -126,7 +129,13 @@ def main(argv: list[str]) -> int:
         "gripper": slice(state_w + 3 * t_ch, state_w + 4 * t_ch),
         "base vel": slice(state_w + 4 * t_ch, state_w + 7 * t_ch),
     }
-    if model.use_time:
+    if model.include_left:
+        off = state_w + 7 * t_ch
+        parts["10 x planned-now left xyz"] = slice(off, off + 3 * t_ch)
+        parts["left gripper"] = slice(off + 3 * t_ch, off + 4 * t_ch)
+        if model.use_time:
+            parts["time_frac"] = slice(off + 4 * t_ch, off + 4 * t_ch + 1)
+    elif model.use_time:
         parts["time_frac"] = slice(state_w + 7 * t_ch, state_w + 7 * t_ch + 1)
     print("    actor input: " + "; ".join(f"{k} mean|x| {x[:, s].abs().mean():.3f} max {x[:, s].abs().max():.3f}"
                                          for k, s in parts.items()))
@@ -155,8 +164,10 @@ def main(argv: list[str]) -> int:
     lp, val = res["prev_logprobs"], res["prev_values"]
     moved = f32(a_tr) - f32(a_base)
     active_dims = {9, 10, 11, RIGHT_GRIP}
-    if model.action_dim >= RESIDUAL_V2_DIM:
+    if model.action_dim == RESIDUAL_V2_DIM:
         active_dims.update((20, 21, 22))
+    elif model.action_dim == RESIDUAL_BIMANUAL_DIM:
+        active_dims.update((0, 1, 2, LEFT_GRIP))
     other = [i for i in range(23) if i not in active_dims]
     fi = {k: v.to("cuda:0") for k, v in res["forward_inputs"].items()}
     model.train()
@@ -180,7 +191,12 @@ def main(argv: list[str]) -> int:
 
     # 4. a fixed nonzero residual, in eval mode
     last = model.head.actor.layers[-1]
-    b_vals = [1.0, -1.0, 0.5, -2.0] if model.action_dim == 4 else [1.0, -1.0, 0.5, -2.0, 1.0, -0.5, 0.8]
+    if model.action_dim == 4:
+        b_vals = [1.0, -1.0, 0.5, -2.0]
+    elif model.action_dim == RESIDUAL_V2_DIM:
+        b_vals = [1.0, -1.0, 0.5, -2.0, 1.0, -0.5, 0.8]
+    else:
+        b_vals = [1.0, -1.0, 0.5, -2.0, -0.8, 0.6, -0.4, 1.5]
     b = torch.tensor(b_vals)
     with torch.no_grad():
         saved = last.bias.detach().clone()
@@ -195,21 +211,28 @@ def main(argv: list[str]) -> int:
         w = torch.arange(1, t_ch + 1, dtype=torch.float32).div_(float(model.ramp_ticks)).clamp_(max=1.0)
         want_xyz = model.offset_m * w[None, :, None] * torch.tanh(bb[:3])[None, None, :]
     else:
+        w = None
         want_xyz = model.offset_m * torch.tanh(bb[:3])[None, None, :]
     got = f32(a_off) - f32(a_base)
     want_grip = (f32(a_base)[:, :, RIGHT_GRIP] + model.grip_bias * torch.tanh(bb[3])).clamp(0, 1)
     e_xyz = float((got[:, :, RIGHT_XYZ] - want_xyz).abs().max())
     e_grip = float((f32(a_off)[:, :, RIGHT_GRIP] - want_grip).abs().max())
-    e_base = 0.0
-    if model.action_dim >= RESIDUAL_V2_DIM:
+    e_extra = 0.0
+    if model.action_dim == RESIDUAL_V2_DIM:
         scale = _base_vel_scale_tensor(model.base_vel_scale, torch.device("cpu"), torch.float32)
         want_base = scale[None, None, :] * torch.tanh(bb[4:7])[None, None, :]
-        e_base = float((got[:, :, BASE_VEL] - want_base).abs().max())
+        e_extra = float((got[:, :, BASE_VEL] - want_base).abs().max())
+    elif model.action_dim == RESIDUAL_BIMANUAL_DIM:
+        want_lxyz = (model.offset_m * w[None, :, None] * torch.tanh(bb[4:7])[None, None, :]
+                     if w is not None else model.offset_m * torch.tanh(bb[4:7])[None, None, :])
+        want_lgrip = (f32(a_base)[:, :, LEFT_GRIP] + model.grip_bias * torch.tanh(bb[7])).clamp(0, 1)
+        e_extra = max(float((got[:, :, LEFT_XYZ] - want_lxyz).abs().max()),
+                      float((f32(a_off)[:, :, LEFT_GRIP] - want_lgrip).abs().max()))
     checks["nonzero residual"] = (
-        e_xyz < 1e-6 and e_grip < 1e-6 and e_base < 1e-6 and float(got[:, :, other].abs().max()) == 0.0
+        e_xyz < 1e-6 and e_grip < 1e-6 and e_extra < 1e-6 and float(got[:, :, other].abs().max()) == 0.0
     )
     print(f"[4] residual delta {b.tolist()}: xyz offset error {e_xyz:.1e} m, "
-          f"gripper error {e_grip:.1e}, base_vel error {e_base:.1e}, "
+          f"gripper error {e_grip:.1e}, extra dims error {e_extra:.1e}, "
           f"other dims max |diff| {float(got[:, :, other].abs().max())}")
     print(f"[5] peak GPU memory {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB")
 

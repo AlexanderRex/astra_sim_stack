@@ -284,6 +284,9 @@ class StageTaskEnv:
         self.done = torch.zeros(n, dtype=torch.bool)
         self.dropped = torch.zeros(n, dtype=torch.bool)
         self.prev_phi = torch.zeros(n)
+        pf = getattr(self.task, "_point_flags", None)
+        self.prev_points = pf.detach().cpu().clone() if pf is not None else None
+        self._last_obs: dict[str, Any] | None = None
         self.chosen = np.zeros(n, dtype=np.int64)
         self.arm = np.ones(n, dtype=np.int64)
         self.cmd0 = np.zeros(n)
@@ -314,6 +317,9 @@ class StageTaskEnv:
         self.done[:] = False
         self.dropped[:] = False
         self.t_ep = 0
+        self._last_obs = obs
+        pf = getattr(self.task, "_point_flags", None)
+        self.prev_points = pf.detach().cpu().clone() if pf is not None else None
         self._find_carrying_arm(obs)
         self.gate_open[:] = False
         if self.cfg.stage == 3:
@@ -337,8 +343,14 @@ class StageTaskEnv:
             a = self._oracle_gate(a)
         obs, _r, _term, _trunc, _info = self.env.step(a)
         self.t_ep += 1
+        self._last_obs = obs
 
         stage_flags = self.task._stage_flags[:, self.cfg.stage - 1].detach().cpu()
+        if self.cfg.stage == 6 and _term is not None:
+            # Completing stage 6 triggers Isaac Lab's success termination and clears _stage_flags
+            # inside env.step before we read it; credit _term directly so stage-6 RL sees success.
+            env_term = (_term.detach().cpu() if hasattr(_term, "detach") else torch.as_tensor(_term)).bool().reshape(-1)
+            stage_flags = stage_flags | env_term
         newly = stage_flags & ~self.done
         reward = self.cfg.success_reward * newly.float()
         open_ = ~self.done & ~newly
@@ -367,6 +379,23 @@ class StageTaskEnv:
                 if self.t_ep == self.cfg.episode_steps:
                     never = ~self.rel_counted & ~(self.done | newly).numpy() & ~self.dropped.numpy()
                     reward -= self.cfg.no_release_cost * torch.as_tensor(never, dtype=torch.float32)
+        else:
+            if self.cfg.shaping_scale != 0.0:
+                phi = self._potential()
+                shaping = open_ & ~self.dropped
+                reward += self.cfg.shaping_scale * (phi - self.prev_phi) * shaping.float()
+                self.prev_phi = phi
+            reward += self._stage_milestone_bonus(open_ | newly)
+            if self.cfg.stage in (4, 5):
+                asset = "spongebody" if self.cfg.stage == 4 else "Chamber002_01"
+                pos = self._asset_local(asset)
+                lost = (pos[:, 2] < self.cfg.drop_z) | ~torch.isfinite(pos).all(dim=1)
+                fell = lost & ~self.dropped & open_
+                reward -= self.cfg.drop_penalty * fell.float()
+                self.dropped |= fell
+        pf = getattr(self.task, "_point_flags", None)
+        if pf is not None:
+            self.prev_points = pf.detach().cpu().clone()
         self.done |= stage_flags
         if self.trace is not None:
             self.trace.step(a.detach().cpu().numpy(), obs)
@@ -378,8 +407,8 @@ class StageTaskEnv:
             out_info["in_box"] = in_box.detach().cpu().clone()
             out_info["part_z"] = self._part_local()[:, 2].clone()
             out_info.update(self._release_metrics())
-            if self.cfg.privileged_obs:
-                out_info["astra_priv"] = self._privileged()
+        if self.cfg.privileged_obs:
+            out_info["astra_priv"] = self._privileged()
         terminated = self.done.clone()
         truncated = torch.zeros(self.num_envs, dtype=torch.bool)
         if self.cfg.stage == 3 and self.cfg.outcome_truncate:
@@ -402,14 +431,93 @@ class StageTaskEnv:
             raise ValueError(f"start_group_size {g} does not divide num_envs {self.num_envs}")
         return np.repeat(self.rng.choice(self.start_ids, size=self.num_envs // g, replace=True), g)
 
-    def _part_local(self):
+    def _asset_local(self, name: str):
         u = self.unwrapped
-        pos = self.task._asset_pos_w(u, PART) - u.scene.env_origins.to(dtype=self._torch.float32)
+        pos = self.task._asset_pos_w(u, name) - u.scene.env_origins.to(dtype=self._torch.float32)
         return pos.detach().cpu()
+
+    def _ref_local(self):
+        u = self.unwrapped
+        pos = self.task._old_part_ref - u.scene.env_origins.to(device=self.task._old_part_ref.device,
+                                                             dtype=self._torch.float32)
+        return pos.detach().cpu()
+
+    def _right_eef_local(self):
+        torch = self._torch
+        obs = self._last_obs
+        if obs is None or "policy" not in obs or "eef_pos" not in obs["policy"]:
+            return torch.zeros(self.num_envs, 3)
+        pos = obs["policy"]["eef_pos"]
+        pos = pos.detach().cpu().float() if hasattr(pos, "detach") else torch.as_tensor(pos, dtype=torch.float32)
+        return pos.reshape(self.num_envs, 2, 3)[:, 1, :]
+
+    def _part_local(self):
+        return self._asset_local(PART)
+
+    def _stage_milestone_bonus(self, active):
+        """One-time sub-point bonuses for multi-point stages (1, 4, 5)."""
+        torch = self._torch
+        out = torch.zeros(self.num_envs)
+        s = self.cfg.stage
+        if s not in (1, 4, 5):
+            return out
+        cur = getattr(self.task, "_point_flags", None)
+        if cur is None or getattr(self, "prev_points", None) is None:
+            return out
+        cur = cur.detach().cpu()
+        newly_pts = cur & ~self.prev_points & active[:, None]
+        if s == 1:
+            out += 0.3 * newly_pts[:, 0].float()        # 1a_lid_lifted_1cm
+        elif s == 4:
+            out += 0.4 * newly_pts[:, 4].float()        # 4a_sponge_picked_up
+            out += 0.5 * newly_pts[:, 5:10].float().sum(dim=1)  # 5 cavity faces
+        elif s == 5:
+            out += 0.4 * newly_pts[:, 10].float()       # 5a_new_part_lifted_1cm
+        return out
 
     def _potential(self):
         torch = self._torch
-        if self.cfg.stage != 3:
+        s = self.cfg.stage
+        if s == 1:
+            lid_norm, _ = self.task._lid_state(self.unwrapped)
+            lid_norm = lid_norm.detach().cpu().float()
+            hold = self.task._hold_time[:, 0].detach().cpu().float().clamp(0.0, 1.0)
+            return (lid_norm.clamp(0.0, 0.5) / 0.5) + 0.5 * hold
+        if s == 2:
+            part = self._part_local()
+            ref = self._ref_local()
+            eef = self._right_eef_local()
+            d_hand = torch.linalg.vector_norm(eef - part, dim=1)
+            d_hand = torch.where(torch.isfinite(d_hand), d_hand, torch.full_like(d_hand, 1.5)).clamp(max=1.5)
+            lift = (part[:, 2] - ref[:, 2]).clamp(0.0, 0.05)
+            return -0.5 * d_hand + 4.0 * lift
+        if s == 4:
+            sponge = self._asset_local("spongebody")
+            ref = self._ref_local()
+            eef = self._right_eef_local()
+            picked = self.task._point_flags[:, 4].detach().cpu()
+            d_hand = torch.linalg.vector_norm(eef - sponge, dim=1).clamp(max=1.5)
+            d_cav = torch.linalg.vector_norm(sponge - ref, dim=1).clamp(max=1.5)
+            d_hand = torch.where(torch.isfinite(d_hand), d_hand, torch.full_like(d_hand, 1.5))
+            d_cav = torch.where(torch.isfinite(d_cav), d_cav, torch.full_like(d_cav, 1.5))
+            return torch.where(picked, -0.5 * d_cav, -0.5 * d_hand)
+        if s == 5:
+            new_p = self._asset_local("Chamber002_01")
+            ref = self._ref_local()
+            eef = self._right_eef_local()
+            lifted = self.task._point_flags[:, 10].detach().cpu()
+            d_hand = torch.linalg.vector_norm(eef - new_p, dim=1).clamp(max=1.5)
+            d_goal = torch.linalg.vector_norm(new_p - ref, dim=1).clamp(max=2.0)
+            d_hand = torch.where(torch.isfinite(d_hand), d_hand, torch.full_like(d_hand, 1.5))
+            d_goal = torch.where(torch.isfinite(d_goal), d_goal, torch.full_like(d_goal, 2.0))
+            hold = self.task._hold_time[:, 2].detach().cpu().float().clamp(0.0, 1.0)
+            return torch.where(lifted, -d_goal + 0.5 * hold, -0.5 * d_hand - 1.5)
+        if s == 6:
+            lid_norm, _ = self.task._lid_state(self.unwrapped)
+            lid_norm = lid_norm.detach().cpu().float()
+            hold = self.task._hold_time[:, 3].detach().cpu().float().clamp(0.0, 1.0)
+            return -lid_norm.clamp(0.0, 1.0) + 0.5 * hold
+        if s != 3:
             return torch.zeros(self.num_envs)
         if self.cfg.reward_version < 2:
             return -self._dist(self._part_local()).clamp(max=self.cfg.max_part_dist)
@@ -451,15 +559,46 @@ class StageTaskEnv:
         self.released[:] = False
 
     def _privileged(self):
-        """privileged_obs (StageEnvConfig): (num_envs, PRIVILEGED_DIM) float32."""
+        """privileged_obs (StageEnvConfig): (num_envs, PRIVILEGED_DIM) float32 for stages 1-6."""
         torch = self._torch
-        p = self._part_local().numpy().astype(np.float64)
-        cx, cy, _half, rim = self.task._box_geometry()
-        rel = np.stack([p[:, 0] - cx, p[:, 1] - cy, p[:, 2] - rim], axis=1)
-        rel = np.clip(np.nan_to_num(rel, nan=3.0, posinf=3.0, neginf=-3.0), -3.0, 3.0)
-        opened = np.asarray(getattr(self, "rel_open", np.zeros(self.num_envs, bool)), np.float64)
+        s = self.cfg.stage
         frac = np.full(self.num_envs, self.t_ep / max(1, int(self.cfg.episode_steps)), np.float64)
-        return torch.as_tensor(np.concatenate([rel, opened[:, None], frac[:, None]], axis=1), dtype=torch.float32)
+        if s == 3:
+            p = self._part_local().numpy().astype(np.float64)
+            cx, cy, _half, rim = self.task._box_geometry()
+            rel = np.stack([p[:, 0] - cx, p[:, 1] - cy, p[:, 2] - rim], axis=1)
+            rel = np.clip(np.nan_to_num(rel, nan=3.0, posinf=3.0, neginf=-3.0), -3.0, 3.0)
+            opened = np.asarray(getattr(self, "rel_open", np.zeros(self.num_envs, bool)), np.float64)
+            return torch.as_tensor(np.concatenate([rel, opened[:, None], frac[:, None]], axis=1), dtype=torch.float32)
+        if s in (1, 6):
+            lid_norm, lid_ang = self.task._lid_state(self.unwrapped)
+            ln = lid_norm.detach().cpu().numpy().astype(np.float64)
+            la = lid_ang.detach().cpu().numpy().astype(np.float64)
+            hold_idx = 0 if s == 1 else 3
+            ht = self.task._hold_time[:, hold_idx].detach().cpu().numpy().astype(np.float64)
+            pt0 = self.task._point_flags[:, 0].detach().cpu().numpy().astype(np.float64) if s == 1 else np.zeros(self.num_envs)
+            arr = np.stack([ln, la, pt0, np.clip(ht, 0.0, 1.0), frac], axis=1)
+            return torch.as_tensor(np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0), dtype=torch.float32)
+        if s == 2:
+            part = self._part_local().numpy().astype(np.float64)
+            ref = self._ref_local().numpy().astype(np.float64)
+            eef = self._right_eef_local().numpy().astype(np.float64)
+            rel = np.clip(np.nan_to_num(eef - part, nan=1.5), -3.0, 3.0)
+            lift = np.clip(np.nan_to_num(part[:, 2] - ref[:, 2], nan=0.0), -0.5, 0.5)
+            return torch.as_tensor(np.concatenate([rel, lift[:, None], frac[:, None]], axis=1), dtype=torch.float32)
+        if s == 4:
+            sponge = self._asset_local("spongebody").numpy().astype(np.float64)
+            ref = self._ref_local().numpy().astype(np.float64)
+            rel = np.clip(np.nan_to_num(sponge - ref, nan=1.5), -3.0, 3.0)
+            faces = self.task._point_flags[:, 5:10].detach().cpu().numpy().sum(axis=1).astype(np.float64) / 5.0
+            return torch.as_tensor(np.concatenate([rel, faces[:, None], frac[:, None]], axis=1), dtype=torch.float32)
+        if s == 5:
+            new_p = self._asset_local("Chamber002_01").numpy().astype(np.float64)
+            ref = self._ref_local().numpy().astype(np.float64)
+            rel = np.clip(np.nan_to_num(new_p - ref, nan=2.0), -3.0, 3.0)
+            lifted = self.task._point_flags[:, 10].detach().cpu().numpy().astype(np.float64)
+            return torch.as_tensor(np.concatenate([rel, lifted[:, None], frac[:, None]], axis=1), dtype=torch.float32)
+        return torch.as_tensor(np.concatenate([np.zeros((self.num_envs, 4)), frac[:, None]], axis=1), dtype=torch.float32)
 
     def _oracle_gate(self, a):
         """oracle_release_gate (StageEnvConfig): the carrying gripper's command in the (num_envs, 19)

@@ -13,6 +13,7 @@ torch = pytest.importorskip("torch")
 
 from astra.rl.optim import MasterAdamW  # noqa: E402
 from astra.rl.residual import (  # noqa: E402
+    RESIDUAL_BIMANUAL_DIM,
     RESIDUAL_DIM,
     RESIDUAL_V2_DIM,
     Gr00tResidualPolicy,
@@ -383,3 +384,46 @@ def test_master_adamw_skips_zero_lr_group():
     assert p_actor not in opt.state
     assert not torch.equal(p_critic, before_critic)
     assert p_critic in opt.state
+
+
+def test_v2_bimanual_8d_residual():
+    c = fake_chunk()
+    c[:, :, 18] = np.clip(c[:, :, 18], 0.0, 1.0)
+    chunk = torch.as_tensor(c)
+    delta = torch.tensor([[20.0, -20.0, 0.0, -20.0, -20.0, 20.0, 0.0, 20.0]] * B)
+    out = apply_residual(chunk, delta, offset_m=0.10, grip_bias=0.65, ramp_ticks=6)
+    diff = out - chunk
+    expected_w = torch.tensor([min(1.0, (t + 1) / 6.0) for t in range(T)])
+    assert torch.allclose(diff[:, :, 9], 0.10 * expected_w[None, :], atol=1e-6)
+    assert torch.allclose(diff[:, :, 10], -0.10 * expected_w[None, :], atol=1e-6)
+    assert torch.allclose(out[:, :, 19], (chunk[:, :, 19] - 0.65).clamp(0.0, 1.0), atol=1e-6)
+    assert torch.allclose(diff[:, :, 0], -0.10 * expected_w[None, :], atol=1e-6)
+    assert torch.allclose(diff[:, :, 1], 0.10 * expected_w[None, :], atol=1e-6)
+    assert torch.allclose(out[:, :, 18], (chunk[:, :, 18] + 0.65).clamp(0.0, 1.0), atol=1e-6)
+    other = [i for i in range(23) if i not in (0, 1, 2, 9, 10, 11, 18, 19)]
+    assert torch.equal(out[:, :, other], chunk[:, :, other])
+
+    base = FakeVisionBase(c, vis_dim=32)
+    rcfg = {
+        "action_dim": RESIDUAL_BIMANUAL_DIM,
+        "offset_m": 0.10,
+        "ramp_ticks": 6,
+        "grip_bias": 0.65,
+        "use_vision": True,
+        "vis_dim": 32,
+        "vis_tokens": 12,
+        "vis_queries": 4,
+        "vis_attn_dim": 16,
+        "use_time": True,
+        "priv_dim": PRIVILEGED_DIM,
+        "hidden": [32, 32],
+        "init_std": [0.35] * 8,
+    }
+    pol = Gr00tResidualPolicy(base, rcfg, num_action_chunks=T, dtype=torch.bfloat16)
+    obs, _ = env_obs(priv=torch.randn(B, PRIVILEGED_DIM))
+    a_eval, _ = pol.predict_action_batch(obs, mode="eval")
+    assert torch.equal(a_eval, torch.as_tensor(base.chunk))
+    a_tr, res = pol.predict_action_batch(obs, mode="train")
+    assert res["prev_logprobs"].shape == (B, RESIDUAL_BIMANUAL_DIM)
+    assert not torch.equal(a_tr[:, :, 0:3], torch.as_tensor(base.chunk)[:, :, 0:3])
+    assert torch.equal(a_tr[:, :, 20:23], torch.as_tensor(base.chunk)[:, :, 20:23])
