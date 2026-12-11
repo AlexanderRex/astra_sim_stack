@@ -1,0 +1,4 @@
+policy_name: stage2_extract:ExtractPartPolicy
+checkpoint: /workspace/src/unused
+test_num: 1
+instruction: Extract the exposed part from the chamber
