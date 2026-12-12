@@ -194,7 +194,9 @@ def _make_astra_stage_env_class():
         def _components(self):
             if self._astra is None:
                 from astra.adapter.observation_adapter import ObservationAdapter
+                from astra.orchestrator.event_detectors import EventDetectors
                 from astra.orchestrator.stage_specs import STAGE_PROMPTS
+                from astra.orchestrator.wipe_steps import EVAL_FACE_ORDER, WipeSteps
                 from astra.policy import CONFIG_DIR, load_runtime_config
                 from astra.postprocess.action_codec import ActionCodec
                 from astra.postprocess.safety import SafetyFilter
@@ -204,20 +206,47 @@ def _make_astra_stage_env_class():
                 # whatever form the shipped schema sends at run time.
                 schema = dataclasses.replace(load_schema(CONFIG_DIR / "schema.yaml"), sim_action_format="velocity19")
                 rt = load_runtime_config(CONFIG_DIR / "runtime.yaml")
+                wipe_cfg = dict(((rt.get("orchestrator") or {}).get("wipe_steps")) or {})
+                use_wipe = (
+                    self.stage_cfg.stage == 4
+                    and bool(self.stage_cfg.wipe_steps)
+                    and bool(wipe_cfg.get("enabled", True))
+                )
+                det_cfg = dict(rt.get("detectors") or {})
                 adapters, safeties, codecs = [], [], []
+                detectors, wipe_trackers = [], []
                 for _ in range(self.num_envs):
                     a = ObservationAdapter(schema, dict(rt.get("adapter") or {}), use_stage_conditioning=False)
                     a.load()
                     adapters.append(a)
                     safeties.append(SafetyFilter(dict(rt.get("safety") or {})))
                     codecs.append(ActionCodec(schema))
+                    if use_wipe:
+                        detectors.append(EventDetectors(det_cfg, schema.control_hz))
+                        wipe_trackers.append(
+                            WipeSteps(
+                                face_order=wipe_cfg.get("face_order", EVAL_FACE_ORDER),
+                                pickup_timeout_s=float(wipe_cfg.get("pickup_timeout_s", 15.0)),
+                                face_timeout_s=float(wipe_cfg.get("face_timeout_s", 25.0)),
+                                control_hz=schema.control_hz,
+                            )
+                        )
                 fmt = codecs[0].select_format([19])
                 if fmt != 19:
                     raise ValueError(f"codec produces {fmt}-value actions, the env takes 19")
                 for c in codecs[1:]:
                     c.select_format([19])
-                self._astra = {"adapters": adapters, "safeties": safeties, "codecs": codecs, "canon": [None] * self.num_envs,
-                               "fresh": [True] * self.num_envs, "prompt": STAGE_PROMPTS[self.stage_cfg.stage - 1]}
+                self._astra = {
+                    "adapters": adapters,
+                    "safeties": safeties,
+                    "codecs": codecs,
+                    "detectors": detectors if use_wipe else None,
+                    "wipe_steps": wipe_trackers if use_wipe else None,
+                    "last_action": [None] * self.num_envs,
+                    "canon": [None] * self.num_envs,
+                    "fresh": [True] * self.num_envs,
+                    "prompt": STAGE_PROMPTS[self.stage_cfg.stage - 1],
+                }
             return self._astra
 
         def reset(self, seed=None, env_ids=None):
@@ -226,13 +255,18 @@ def _make_astra_stage_env_class():
                 c["adapters"][i].reset()
                 c["codecs"][i].reset()
                 c["fresh"][i] = True
+                c["last_action"][i] = None
+                if c["detectors"] is not None:
+                    c["detectors"][i].reset()
+                    c["detectors"][i].start_wipe_count()
+                    c["wipe_steps"][i].reset(0)
             self._prev_chunk = None
             return super().reset(seed=seed, env_ids=None)
 
         def _wrap_obs(self, obs):
             c = self._components()
             policy = obs["policy"]
-            heads, wrists, states = [], [], []
+            heads, wrists, states, prompts = [], [], [], []
             for i in range(self.num_envs):
                 raw = {"policy": {k: v[i:i + 1] for k, v in policy.items()}, "embodiment_general_obs": {}}
                 canon = c["adapters"][i].process(raw)
@@ -240,7 +274,13 @@ def _make_astra_stage_env_class():
                     c["safeties"][i].reset(canon)
                     c["fresh"][i] = False
                 c["canon"][i] = canon
-                view = c["adapters"][i].groot_view(canon, c["prompt"])
+                if c["wipe_steps"] is not None:
+                    ev = c["detectors"][i].update(canon, c["last_action"][i])
+                    prompt = c["wipe_steps"][i].update(canon.tick, ev)
+                else:
+                    prompt = c["prompt"]
+                prompts.append(prompt)
+                view = c["adapters"][i].groot_view(canon, prompt)
                 heads.append(view.video[VIDEO_KEYS[0]][0, 0])
                 wrists.append(np.stack([view.video[k][0, 0] for k in VIDEO_KEYS[1:]]))
                 states.append(np.asarray(canon.state, np.float32))
@@ -260,10 +300,12 @@ def _make_astra_stage_env_class():
                 "main_images": torch.from_numpy(np.stack(heads)),
                 "extra_view_images": torch.from_numpy(np.stack(wrists)),
                 "states": packed,
-                "task_descriptions": [c["prompt"]] * self.num_envs,
+                "task_descriptions": prompts,
             }
 
         def step(self, actions=None, auto_reset=True):
+            from astra.types import PolicySource, SimAction
+
             c = self._components()
             a = actions.detach().float().cpu().numpy() if hasattr(actions, "detach") else np.asarray(actions, np.float32)
             env_actions = np.zeros((self.num_envs, 19), np.float32)
@@ -275,6 +317,12 @@ def _make_astra_stage_env_class():
                     model_a = a[i]
                 model_a, grip, _clamped = c["safeties"][i].apply(model_a, canon)
                 env_actions[i] = c["codecs"][i].decode(model_a, grip)
+                if c["detectors"] is not None:
+                    c["last_action"][i] = SimAction(
+                        vector=env_actions[i].copy(),
+                        tick=canon.tick,
+                        source=PolicySource.GROOT,
+                    )
             return super().step(torch.from_numpy(env_actions), auto_reset=auto_reset)
 
         def chunk_step(self, chunk_actions):

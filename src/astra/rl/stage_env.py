@@ -201,6 +201,10 @@ class StageEnvConfig:
     # Non-privileged elapsed episode fraction (tick / episode_steps) appended to packed states for
     # residual policies when privileged_obs is False (e.g. eval); GR00T never reads it.
     include_time_obs: bool = False
+    # Stage 4: follow runtime.yaml's orchestrator.wipe_steps sub-step prompts ("Pick up the sponge",
+    # "Wipe <face>" x5, "Put the sponge down") via EventDetectors, matching deployment for 13-label
+    # checkpoints (checkpoint-25000 / checkpoint-50000). Set False for legacy "Wipe the chamber".
+    wipe_steps: bool = True
     # Starts whose case appears in this trace file (Stage3Trace jsonl, e.g. the evaluation's own
     # starts) are never drawn, so an evaluation on those starts measures unseen ones.
     exclude_cases_from: str = ""
