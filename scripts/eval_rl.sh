@@ -24,6 +24,7 @@ config="${1:-stage3_ppo_gr00t}"
 (($# == 0)) || shift
 [[ -f "${repo_root}/src/astra/rl/config/${config}.yaml" ]] || { echo "no src/astra/rl/config/${config}.yaml" >&2; exit 2; }
 
+# shellcheck disable=SC2016  # $0 and $@ are expanded by the container's bash -c, not the host shell
 exec "${repo_root}/scripts/start_train.sh" bash -c '
     set -euo pipefail
     export RLINF_EXT_MODULE=astra.rl.rlinf_env
