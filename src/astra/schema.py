@@ -36,8 +36,10 @@ from astra.types import (
     STATE_DIM,
     STATE_GRIPPER,
     STATE_LEFT_ARM_Q,
+    STATE_LEFT_EEF_BASE,
     STATE_LEFT_EEF_WORLD,
     STATE_RIGHT_ARM_Q,
+    STATE_RIGHT_EEF_BASE,
     STATE_RIGHT_EEF_WORLD,
 )
 
@@ -50,6 +52,8 @@ EXPECTED_STATE_GROUPS: dict[str, slice] = {
     "gripper": STATE_GRIPPER,
     "left_eef_world": STATE_LEFT_EEF_WORLD,
     "right_eef_world": STATE_RIGHT_EEF_WORLD,
+    "left_eef_base": STATE_LEFT_EEF_BASE,
+    "right_eef_base": STATE_RIGHT_EEF_BASE,
 }
 _QUAT_ORDERS = ("xyzw", "wxyz")
 _SIM_FORMATS = ("auto", "velocity19", "wheels20")
@@ -80,8 +84,10 @@ class Schema:
         joint_names: the 77 joint names in ``joint_pos`` order (``chamber_schema.JOINT_NAMES``).
         joint_index: joint name → index into ``joint_pos``.
         state_joint_groups: state group name → index array into ``joint_pos`` (arm q, gripper).
-        state_slices: state group name → slice of the 34-D state, in concatenation order.
+        state_slices: state group name → slice of the 52-D state, in concatenation order.
         eef_world_groups: state group name → arm (0 left, 1 right) for the world-frame EEF groups.
+        eef_base_groups: state group name → arm (0 left, 1 right) for the base-frame EEF groups
+            (forward kinematics of the arm joints).
         cameras: Astra camera name → CameraSpec.
         raw: the parsed YAML, for anything not resolved above.
     """
@@ -97,6 +103,7 @@ class Schema:
     state_joint_groups: dict[str, np.ndarray] = field(default_factory=dict)
     state_slices: dict[str, slice] = field(default_factory=dict)
     eef_world_groups: dict[str, int] = field(default_factory=dict)
+    eef_base_groups: dict[str, int] = field(default_factory=dict)
     cameras: dict[str, CameraSpec] = field(default_factory=dict)
     raw: dict[str, Any] = field(default_factory=dict)
 
@@ -108,8 +115,8 @@ def load_schema(path: str | Path) -> Schema:
         1. Parse YAML (PyYAML, imported lazily).
         2. Build ``joint_index`` from the task repo's ``JOINT_NAMES``.
         3. Turn every ``state`` group with ``joints:`` (names) into an index array; record groups with
-           ``eef:`` in ``eef_world_groups``. Check the concatenated dims add up to ``types.STATE_DIM`` (34)
-           in the documented order. The model action layout lives only in ``astra.types``.
+           ``eef:`` in ``eef_world_groups`` and groups with ``fk:`` in ``eef_base_groups``. Check the
+           concatenated dims add up to ``types.STATE_DIM`` (52) in the documented order. The model action layout lives only in ``astra.types``.
         4. Build ``cameras`` from the ``cameras`` section.
 
     Args:
@@ -164,6 +171,7 @@ def schema_from_dict(raw: dict[str, Any], source: str = "schema") -> Schema:
 
     state_joint_groups: dict[str, np.ndarray] = {}
     eef_world_groups: dict[str, int] = {}
+    eef_base_groups: dict[str, int] = {}
     state_slices: dict[str, slice] = {}
     offset = 0
     for name, group in state_cfg.items():
@@ -189,15 +197,16 @@ def schema_from_dict(raw: dict[str, Any], source: str = "schema") -> Schema:
             if len(set(ids)) != len(ids):
                 raise ValueError(f"{source}: state group {name!r} names a joint twice")
             state_joint_groups[name] = np.asarray(ids, dtype=np.int64)
-        elif "eef" in group:
-            arm = int(group["eef"])
+        elif "eef" in group or "fk" in group:
+            kind = "eef" if "eef" in group else "fk"
+            arm = int(group[kind])
             if arm not in (0, 1):
-                raise ValueError(f"{source}: state group {name!r}: eef must be 0 (left) or 1 (right)")
+                raise ValueError(f"{source}: state group {name!r}: {kind} must be 0 (left) or 1 (right)")
             if dim != 9:
-                raise ValueError(f"{source}: state group {name!r}: an eef group is xyz + rot6d, dim 9")
-            eef_world_groups[name] = arm
+                raise ValueError(f"{source}: state group {name!r}: an {kind} group is xyz + rot6d, dim 9")
+            (eef_world_groups if kind == "eef" else eef_base_groups)[name] = arm
         else:
-            raise ValueError(f"{source}: state group {name!r} needs 'joints' or 'eef'")
+            raise ValueError(f"{source}: state group {name!r} needs 'joints', 'eef' or 'fk'")
     if offset != STATE_DIM:
         raise ValueError(f"{source}: state dims add up to {offset}, expected {STATE_DIM}")
 
@@ -226,6 +235,7 @@ def schema_from_dict(raw: dict[str, Any], source: str = "schema") -> Schema:
         state_joint_groups=state_joint_groups,
         state_slices=state_slices,
         eef_world_groups=eef_world_groups,
+        eef_base_groups=eef_base_groups,
         cameras=cameras,
         raw=raw,
     )

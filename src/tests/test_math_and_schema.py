@@ -23,8 +23,17 @@ def test_schema_resolves_state_layout(schema):
     assert list(schema.state_joint_groups["gripper"]) == [65, 69]
     assert len(schema.joint_names) == 77 and schema.joint_index["left_arm_joint1"] == 50
     assert schema.eef_world_groups == {"left_eef_world": 0, "right_eef_world": 1}
+    assert schema.eef_base_groups == {"left_eef_base": 0, "right_eef_base": 1}
+    assert schema.state_slices["right_eef_base"] == slice(43, 52)
     assert sum(s.stop - s.start for s in schema.state_slices.values()) == STATE_DIM
     assert schema.cameras["head"].hw == (480, 640)
+
+
+def test_rl_state_slices_match_schema(schema):
+    """RL rollouts hand GR00T the same state groups as eval (checkpoint-25000 decodes against *_eef_base)."""
+    from astra.rl.rlinf_env import state_slices
+
+    assert state_slices() == dict(schema.state_slices)
 
 
 def test_schema_rejects_bad_layouts(schema):

@@ -269,8 +269,9 @@ def test_eval_stops_at_the_episode_limit(tmp_path, rng):
     assert len(env.actions) == 50
 
 
-def _groot_with_modality(monkeypatch, tmp_path, video=("head", "left_wrist", "right_wrist")):
-    """Gr00tPolicyBackend around a stub Gr00tPolicy whose modality config matches the Galbot fine-tune."""
+def _groot_with_modality(monkeypatch, tmp_path, video=("head", "left_wrist", "right_wrist"), state=None):
+    """Gr00tPolicyBackend around a stub Gr00tPolicy whose modality config matches the Galbot fine-tune
+    (state: checkpoint-25000's seven groups unless given)."""
     from types import SimpleNamespace
 
     import astra.policies.groot_policy as gp
@@ -278,7 +279,7 @@ def _groot_with_modality(monkeypatch, tmp_path, video=("head", "left_wrist", "ri
     seen = {}
     cfg = {
         "video": SimpleNamespace(modality_keys=list(video), delta_indices=[0]),
-        "state": SimpleNamespace(modality_keys=list(gp.STATE_KEYS), delta_indices=[0]),
+        "state": SimpleNamespace(modality_keys=list(gp.STATE_KEYS if state is None else state), delta_indices=[0]),
         "action": SimpleNamespace(modality_keys=list(gp.GROUP_SLICES), delta_indices=list(range(40))),
         "language": SimpleNamespace(modality_keys=["annotation.human.task_description"], delta_indices=[0]),
     }
@@ -292,6 +293,7 @@ def _groot_with_modality(monkeypatch, tmp_path, video=("head", "left_wrist", "ri
 
         def get_action(self, observation):
             seen["language"] = observation["language"]
+            seen["state"] = observation["state"]
             dims = {k: s.stop - s.start for k, s in gp.GROUP_SLICES.items()}
             return {k: np.zeros((1, 40, d), np.float32) for k, d in dims.items()}, {}
 
@@ -322,6 +324,28 @@ def test_groot_rejects_a_checkpoint_with_other_cameras(monkeypatch, tmp_path):
         backend.load()
 
 
+def test_groot_sends_the_state_groups_of_the_checkpoint(monkeypatch, tmp_path, schema, rng):
+    """checkpoint-30000 reads five state groups, checkpoint-25000 seven; each gets only its own."""
+    from fakes import make_raw_obs
+
+    from astra.adapter.observation_adapter import ObservationAdapter
+
+    a = ObservationAdapter(schema, {"history_seconds": 3.0}, use_stage_conditioning=False)
+    a.load()
+    a.reset()
+    obs = a.process(make_raw_obs(rng))
+    old = ["left_arm_q", "right_arm_q", "gripper", "left_eef_world", "right_eef_world"]
+    for keys in (old, old + ["left_eef_base", "right_eef_base"]):
+        backend, seen = _groot_with_modality(monkeypatch, tmp_path, state=keys)
+        backend.load()
+        backend.predict(obs, a.groot_view(obs, "Pick up the sponge"), orch_out())
+        assert list(seen["state"]) == keys
+    np.testing.assert_array_equal(seen["state"]["left_eef_base"][0, 0], obs.state[34:43])
+    backend, _ = _groot_with_modality(monkeypatch, tmp_path, state=old + ["torso_q"])
+    with pytest.raises(ValueError, match="torso_q"):
+        backend.load()
+
+
 def test_groot_backend_through_a_server(schema, rng):
     """Server mode: the backend talks to a GR00T-protocol server (ZeroMQ REQ/REP, msgpack-numpy)."""
     pytest.importorskip("zmq")
@@ -338,7 +362,12 @@ def test_groot_backend_through_a_server(schema, rng):
     modality = {
         "video": {"modality_keys": list(gp.VIDEO_KEYS), "delta_indices": [0]},
         "state": {"modality_keys": list(gp.STATE_KEYS), "delta_indices": [0]},
-        "action": {"modality_keys": list(gp.GROUP_SLICES), "delta_indices": list(range(40))},
+        "action": {"modality_keys": list(gp.GROUP_SLICES), "delta_indices": list(range(40)),
+                   "action_configs": [  # checkpoint-25000, as the server serialises it
+                       {"rep": "relative", "type": "eef", "format": "xyz+rot6d", "state_key": "left_eef_base"},
+                       {"rep": "relative", "type": "eef", "format": "xyz+rot6d", "state_key": "right_eef_base"},
+                       {"rep": "absolute", "type": "non_eef", "format": "default", "state_key": None},
+                       {"rep": "absolute", "type": "non_eef", "format": "default", "state_key": None}]},
         "language": {"modality_keys": ["annotation.human.task_description"], "delta_indices": [0]},
     }
     dims = {k: s.stop - s.start for k, s in gp.GROUP_SLICES.items()}
@@ -369,6 +398,7 @@ def test_groot_backend_through_a_server(schema, rng):
     backend = gp.Gr00tPolicyBackend(None, server=f"127.0.0.1:{port}", server_wait_s=5)
     backend.load()  # ping + get_modality_config
     assert backend.loaded and backend.language_key == "annotation.human.task_description"
+    assert backend.arm_actions == "relative (left_eef->left_eef_base, right_eef->right_eef_base)"
     a = ObservationAdapter(schema, {"history_seconds": 3.0}, use_stage_conditioning=False)
     a.load()
     a.reset()
@@ -378,6 +408,7 @@ def test_groot_backend_through_a_server(schema, rng):
     assert seen["obs"]["language"] == {"annotation.human.task_description": [["Lift the chamber top"]]}
     assert seen["obs"]["video"]["head"].dtype == np.uint8 and seen["obs"]["video"]["head"].shape == (1, 1, 480, 640, 3)
     assert seen["obs"]["state"]["left_eef_world"].dtype == np.float32
+    assert list(seen["obs"]["state"]) == list(gp.STATE_KEYS)
     backend.reset()
     with pytest.raises(RuntimeError, match="Unknown endpoint"):
         backend.policy.call("nope")

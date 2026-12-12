@@ -210,9 +210,18 @@ class AstraPolicy(BasePolicy):
         wants_script = "script" in [str(s) for s in router_cfg.get("stage_to_source", [])]
         script = ScriptedWipe(dict(rt.get("scripted_wipe") or {}), control_hz=hz) if wants_script else None
         self.router = PolicyRouter(router_cfg, act, groot, script, control_hz=hz)
+        oracle_cfg = dict(orch_cfg.get("sim_stage_oracle") or {})
+        oracle = None
+        if oracle_cfg.get("enabled"):  # TEMPORARY test aid, never in a submission config
+            from astra.orchestrator.sim_stage_oracle import DEFAULT_EPISODES_DIR, SimStageOracle
+
+            oracle = SimStageOracle(oracle_cfg.get("episodes_dir") or DEFAULT_EPISODES_DIR,
+                                    fresh_s=float(oracle_cfg.get("fresh_s", 30.0)))
+            log.warning("orchestrator advances on the sim's stage flags (sim_stage_oracle): TEST ONLY")
         self.orchestrator = TaskOrchestrator(
             orch_cfg, build_stage_specs(orch_cfg), detectors, classifier, control_hz=hz,
             wipe_script=script is not None, wipe_target_count=int(det_cfg.get("wipe_target_count", 6)),
+            oracle=oracle,
         )
         self.executor = ChunkExecutor(dict(rt.get("executor") or {}), control_hz=hz)
         self.safety = SafetyFilter(dict(rt.get("safety") or {}))
@@ -385,6 +394,7 @@ class AstraPolicy(BasePolicy):
             "t": round(t, 3),
             "event": orch.event.value,
             "stage": orch.stage.name,
+            "prompt": orch.prompt,
             "retries": orch.retries,
             "reason": self.orchestrator.last_reason,
         }
