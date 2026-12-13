@@ -39,8 +39,10 @@ Context keys used by the predicates (``ctx``, owned by the orchestrator, reset p
     ticks_since_release      ticks since that release (0 before it)
     lid_pushed_closed        CLOSE_LID: contact proxy fired with the lid estimate near closed
     lid_last_estimate        last lid estimate (carried across stages; the no-vision fallback)
-    released_after_wipes     WIPE_CHAMBER: a release happened once wipe_count reached the target
+    released_after_wipes     WIPE_CHAMBER: a release happened once the wiping counted as done
     wipe_target_count        detectors.wipe_target_count
+    wipe_steps               WIPE_CHAMBER runs the sub-step prompts (orchestrator/wipe_steps.py)
+    wipe_faces_done          ... and every face counts as wiped (scored, counted or timed out)
     wipe_script              the router has a scripted wipe for WIPE_CHAMBER
     enter_prob               classifier threshold
 
@@ -283,7 +285,10 @@ def stage_complete_wipe(ev: EventState, pred: StagePrediction, ctx: dict[str, An
 
 
 def wipes_counted(ev: EventState, ctx: dict[str, Any]) -> bool:
-    """Enough qualified wipe contacts (the detectors' contact proxy)."""
+    """Enough qualified wipe contacts (the detectors' contact proxy); with the wipe sub-step prompts,
+    every face counts as wiped (the prompt has moved on to "Put the sponge down")."""
+    if ctx.get("wipe_steps"):
+        return bool(ctx.get("wipe_faces_done"))
     return ev.wipe_count >= int(ctx.get("wipe_target_count", 6))
 
 
@@ -362,6 +367,9 @@ def stage_failed_close_lid(ev: EventState, pred: StagePrediction, ctx: dict[str,
 # Language prompt per stage, exactly as the GR00T training data labels it (meta/tasks.jsonl of the
 # dataset, written from STAGE_TASKS in scripts/convert_dataset.py). GR00T knows the stage only from
 # this text, so it must match the training labels word for word; tests check it against the converter.
+# The 13-instruction labels (galbot_gr00t_v21, checkpoint-25000) keep these except "Wipe the chamber",
+# which they split into sub-steps: with orchestrator.wipe_steps on, WIPE_CHAMBER sends those instead
+# (orchestrator/wipe_steps.py, TASKS_V2).
 STAGE_PROMPTS: tuple[str, ...] = (
     "Lift the chamber top",
     "Extract the old part from the chamber",

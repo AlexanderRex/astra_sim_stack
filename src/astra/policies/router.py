@@ -149,6 +149,8 @@ class PolicyRouter:
               default if unavailable); switching flushes unless ADVANCE_KEEP_QUEUE and same source.
             - On ENTER_SCRIPT / EXIT_SCRIPT: switch to / from SCRIPT, flush.
             - On RETRY: learned source of the stage (leaves the script), flush, reset the backend.
+            - On NEW_PROMPT (next wipe sub-step): same producer; flush when it is GR00T, whose
+              queued actions were planned for the previous prompt.
             - Otherwise keep ``active_source`` (or follow ``stage_to_source`` mid-stage when
               ``switch_only_at_stage_boundary`` is False).
 
@@ -175,6 +177,8 @@ class PolicyRouter:
         elif ev == OrchestratorEvent.EXIT_SCRIPT:
             self.active_source = self.learned_source(orch.stage)
             flush = True
+        elif ev == OrchestratorEvent.NEW_PROMPT:
+            flush = self.active_source == PolicySource.GROOT
         elif ev == OrchestratorEvent.RETRY:
             self.active_source = self.learned_source(orch.stage)
             backend = self.backends.get(self.active_source)

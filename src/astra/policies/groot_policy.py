@@ -8,16 +8,20 @@ Run a GR00T N1.7 checkpoint fine-tuned with ``EmbodimentTag.NEW_EMBODIMENT`` and
 What the framework does (configured by galbot_config.py / modality.json, saved in the checkpoint)
 -----------------------------------------------------------------------------------------------
 - Processor (Gr00tN1d7Processor): images at native aspect ratio (shortest edge 256), state min-max
-  normalised and padded to 132, prompt tokenised.
+  normalised and padded to 132, prompt tokenised. It reads only the state groups its modality config
+  lists, and this backend sends only those (checkpoint-30000: the first five groups; checkpoint-25000
+  also ``left_eef_base`` / ``right_eef_base``).
 - Cosmos-Reason2-2B (Qwen3-VL) backbone (first 16 LLM layers kept), flow-matching DiT (32 blocks),
   40-step chunk, 4 denoising steps.
-- Un-processor (``decode_action``): slices the used dims per action group and un-normalises. Every
-  group is ABSOLUTE / NON_EEF / DEFAULT: the arm targets are poses in the robot root frame, and the
-  state holds no pose in that frame for them to be relative to.
+- Un-processor (``decode_action``): slices the used dims per action group, un-normalises, and turns
+  RELATIVE groups back into absolute ones with the state it was given. checkpoint-30000: every group
+  ABSOLUTE. checkpoint-25000: ``left_eef`` / ``right_eef`` RELATIVE / EEF / xyz+rot6d to the state's
+  ``left_eef_base`` / ``right_eef_base`` (arm_link7 in the robot root frame, by FK), gripper and base
+  velocity ABSOLUTE. Either way the output arm targets are absolute poses in the robot root frame.
 
 Inputs
 ------
-- ``Gr00tView`` (video (1,1,H,W,3) uint8, state (1,1,D) float32, language [[prompt]]).
+- ``Gr00tView`` (video (1,1,H,W,3) uint8, state (1,1,D) float32 per group, language [[prompt]]).
 
 Outputs
 -------
@@ -57,9 +61,11 @@ from astra.types import (
 log = logging.getLogger(__name__)
 GROUP_SLICES = {"left_eef": MODEL_LEFT_EEF, "right_eef": MODEL_RIGHT_EEF, "gripper": MODEL_GRIPPER,
                 "base_vel": MODEL_BASE_VEL}
-# Keys Gr00tViewBuilder produces; the checkpoint's modality config must list the same ones.
+# Keys Gr00tViewBuilder produces. The checkpoint's video keys must be these; its state keys must be
+# among STATE_KEYS (the schema's state groups), in any number.
 VIDEO_KEYS = ("head", "left_wrist", "right_wrist")
-STATE_KEYS = ("left_arm_q", "right_arm_q", "gripper", "left_eef_world", "right_eef_world")
+STATE_KEYS = ("left_arm_q", "right_arm_q", "gripper", "left_eef_world", "right_eef_world", "left_eef_base",
+              "right_eef_base")
 
 
 def _import_gr00t() -> tuple[Any, Any]:
@@ -67,6 +73,30 @@ def _import_gr00t() -> tuple[Any, Any]:
     from gr00t.policy.gr00t_policy import Gr00tPolicy
 
     return Gr00tPolicy, EmbodimentTag
+
+
+def _describe_arm_actions(action_cfg: Any) -> str:
+    """How the arm actions are represented: "absolute", or "relative (<group>-><state key>, ...)".
+
+    ``action_configs`` holds ActionConfig objects in process and plain dicts through the server;
+    missing (older checkpoints) means every group is absolute.
+    """
+    configs = getattr(action_cfg, "action_configs", None)
+    if configs is None and isinstance(action_cfg, dict):
+        configs = action_cfg.get("action_configs")
+    if not configs:
+        return "absolute"
+    keys = getattr(action_cfg, "modality_keys", None)
+    if keys is None and isinstance(action_cfg, dict):
+        keys = action_cfg.get("modality_keys")
+    keys = list(keys or [])
+    relative = []
+    for key, c in zip(keys, configs):
+        get = c.get if isinstance(c, dict) else (lambda name, c=c: getattr(c, name, None))
+        rep = get("rep")
+        if "relative" in str(getattr(rep, "value", rep)).lower():
+            relative.append(f"{key}->{get('state_key')}")
+    return f"relative ({', '.join(relative)})" if relative else "absolute"
 
 
 class Gr00tPolicyBackend(PolicyBackend):
@@ -85,6 +115,7 @@ class Gr00tPolicyBackend(PolicyBackend):
             server to answer (it loads the model before it listens).
         language_key: language modality key the checkpoint was trained with (read on ``load()``;
             Gr00tPolicy looks the prompt up under it, e.g. ``annotation.human.task_description``).
+        state_keys: state groups the checkpoint reads (read on ``load()``); ``predict`` sends only these.
         strict: pass ``strict=True`` during development to validate shapes/dtypes.
     """
 
@@ -103,6 +134,8 @@ class Gr00tPolicyBackend(PolicyBackend):
         self.action_horizon: int = 40
         self.policy: Any = None
         self.language_key: str | None = None
+        self.state_keys: tuple[str, ...] | None = None
+        self.arm_actions: str = "unknown"
         self.strict = strict
         self.fps = float(fps)
 
@@ -113,8 +146,8 @@ class Gr00tPolicyBackend(PolicyBackend):
             Server mode (``server`` set): wait until the server answers, then use it like a local
             policy; the checkpoint is whatever the server loaded. Otherwise lazy import of ``gr00t``
             and run fully offline (HF_HUB_OFFLINE=1, Cosmos-Reason2-2B cached in the image). Either
-            way, check ``get_modality_config()`` lists the expected video/state/action keys and read
-            the action horizon and language key.
+            way, check ``get_modality_config()`` lists the expected video/action keys and only state
+            groups the view provides, and read the state keys, action horizon and language key.
 
         Raises:
             FileNotFoundError: checkpoint or backbone cache missing (in-process mode).
@@ -130,8 +163,8 @@ class Gr00tPolicyBackend(PolicyBackend):
             self.policy.wait_ready(self.server_wait_s)
             self._check_modality()
             self.loaded = True
-            log.info("GR00T server %s: horizon %d, language key %r", self.server, self.action_horizon,
-                     self.language_key)
+            log.info("GR00T server %s: horizon %d, language key %r, state %s, arms %s", self.server,
+                     self.action_horizon, self.language_key, list(self.state_keys or ()), self.arm_actions)
             return
         if not self.checkpoint or not Path(self.checkpoint).is_dir():
             raise FileNotFoundError(f"GR00T checkpoint directory not found: {self.checkpoint}")
@@ -142,14 +175,22 @@ class Gr00tPolicyBackend(PolicyBackend):
                                   device=self.device, strict=self.strict)
         self._check_modality()
         self.loaded = True
-        log.info("GR00T loaded from %s: horizon %d", self.checkpoint, self.action_horizon)
+        log.info("GR00T loaded from %s: horizon %d, state %s, arms %s", self.checkpoint, self.action_horizon,
+                 list(self.state_keys or ()), self.arm_actions)
 
     def _check_modality(self) -> None:
         cfg = self.policy.get_modality_config()
-        for modality, want in (("video", VIDEO_KEYS), ("state", STATE_KEYS), ("action", self.action_groups)):
+        for modality, want in (("video", VIDEO_KEYS), ("action", self.action_groups)):
             got = list(cfg[modality].modality_keys)
             if got != list(want):
                 raise ValueError(f"GR00T {modality} keys {got}, expected {list(want)}")
+        state_keys = [str(k) for k in cfg["state"].modality_keys]
+        unknown = [k for k in state_keys if k not in STATE_KEYS]
+        if unknown:
+            raise ValueError(f"GR00T state keys {state_keys}: the runtime does not build {unknown} "
+                             f"(it builds {list(STATE_KEYS)})")
+        self.state_keys = tuple(state_keys)
+        self.arm_actions = _describe_arm_actions(cfg["action"])
         lang_keys = list(cfg["language"].modality_keys)
         if len(lang_keys) != 1:
             raise ValueError(f"GR00T checkpoint has {len(lang_keys)} language keys {lang_keys}, expected one")
@@ -182,7 +223,8 @@ class Gr00tPolicyBackend(PolicyBackend):
         language = view.language
         if self.language_key is not None and self.language_key not in language:
             language = {self.language_key: next(iter(language.values()))}  # the view uses a generic key
-        observation = {"video": view.video, "state": view.state, "language": language}
+        state = view.state if self.state_keys is None else {k: view.state[k] for k in self.state_keys}
+        observation = {"video": view.video, "state": state, "language": language}
         action, _info = self.policy.get_action(observation)
         groups: dict[str, np.ndarray] = {}
         for name in self.action_groups:

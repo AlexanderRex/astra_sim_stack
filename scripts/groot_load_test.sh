@@ -12,7 +12,7 @@ usage() {
     cat <<'USAGE'
 Usage: scripts/groot_load_test.sh [CHECKPOINT_DIR]
 
-Loads CHECKPOINT_DIR (default: src/astra/checkpoints/checkpoint-30000) with networking off and
+Loads CHECKPOINT_DIR (default: src/astra/checkpoints/checkpoint-25000) with networking off and
 runs scripts/groot_load_test.py: weights, a prediction through the Astra pipeline, output ranges,
 latency and GPU memory. Prints LOAD TEST PASSED or LOAD TEST FAILED and exits 0 or 1.
 
@@ -30,7 +30,7 @@ case "${1:-}" in
 esac
 (($# <= 1)) || { usage >&2; exit 2; }
 
-checkpoint="$(realpath "${1:-${repo_root}/src/astra/checkpoints/checkpoint-30000}")"
+checkpoint="$(realpath "${1:-${repo_root}/src/astra/checkpoints/checkpoint-25000}")"
 gr00t_prepare "${checkpoint}"
 
 exec docker run --rm --network none "${gr00t_run_args[@]}" \

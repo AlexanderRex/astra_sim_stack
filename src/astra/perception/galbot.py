@@ -73,6 +73,9 @@ class GalbotCalibration:
         }
         self.chains = data["chains"]
         self.optics = data["cameras"]
+        # Joints both arm chains pass through (the torso/leg joints), as joint_pos indices.
+        shared = [j for j in self.chains["left_wrist"] if j in self.chains["right_wrist"]]
+        self.torso_indices = np.asarray([self.joints[j][0] for j in shared], dtype=int)
 
     def _joint_array(self, encoder_positions):
         joints = np.asarray(encoder_positions, dtype=float)
@@ -92,6 +95,16 @@ class GalbotCalibration:
     def arm_transforms(self, encoder_positions):
         """(2, 4, 4) base-frame poses of left and right arm_link7 (the DiffIK command frame)."""
         joints = self._joint_array(encoder_positions)
+        return np.stack([self._chain_pose(joints, name) for name in ("left_wrist", "right_wrist")])
+
+    def arm_transforms_default_torso(self, encoder_positions):
+        """``arm_transforms`` with the torso joints at JOINT_DEFAULT_POS: a function of the arm joints only.
+
+        This is how the dataset converter computes the ``*_eef_base`` state groups (the recordings
+        hold the arm joints, not the torso), so the runtime state matches the training data exactly.
+        """
+        joints = self._joint_array(encoder_positions).copy()
+        joints[self.torso_indices] = np.asarray(JOINT_DEFAULT_POS, dtype=float)[self.torso_indices]
         return np.stack([self._chain_pose(joints, name) for name in ("left_wrist", "right_wrist")])
 
     def arm_poses(self, encoder_positions):

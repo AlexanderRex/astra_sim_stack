@@ -1,6 +1,6 @@
 # First simulator test of the GR00T checkpoint: stage 1 only, "Lift the chamber top".
 #
-#   scripts/start_groot_server.sh                                  # terminal 1: GR00T server (checkpoint-30000)
+#   scripts/start_groot_server.sh                                  # terminal 1: GR00T server (checkpoint-25000)
 #   scripts/run_headless.sh src/astra/config/groot_stage1.yml      # terminal 2: service + this policy
 #
 # The service's own record (score, events, camera videos) lands in

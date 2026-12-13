@@ -246,6 +246,9 @@ def validate(root: Path, check_videos: bool, tol: float, min_stage_frames: int, 
     stage_tasks = codec[0].get("STAGE_TASKS") if codec else None
     if not (isinstance(stage_tasks, list) and stage_tasks):
         stage_tasks = None
+    main_stage = codec[0].get("MAIN_STAGE") if codec else None
+    if not (isinstance(main_stage, (list, tuple)) and len(main_stage) == len(stage_tasks or [])):
+        main_stage = None
 
     single_task = len(tasks) == 1
     n_stage = len(stage_tasks) if stage_tasks else N_STAGES_DEFAULT
@@ -327,7 +330,7 @@ def validate(root: Path, check_videos: bool, tol: float, min_stage_frames: int, 
         check_values(ep, arrays, modality, rep, col_lo, col_hi)
         check_stats(ep, arrays, length, stats_by_ep.get(ep), video_keys, rep)
         used = check_stages(ep, df, e, task_by_index, n_stage, full_index, single_task, min_stage_frames,
-                            conv_map, rep, kinds)
+                            conv_map, rep, kinds, main_stage=main_stage)
         for k in used:
             task_episodes[k] += 1
         for k, c in Counter(df["task_index"].to_numpy().tolist()).items():
@@ -432,7 +435,7 @@ def check_stats(ep, arrays, length, st, video_keys, rep):
 
 
 def check_stages(ep, df, e, task_by_index, n_stage, full_index, single_task, min_stage_frames, conv_map,
-                 rep, kinds):
+                 rep, kinds, main_stage=None):
     """Returns the task indices this episode uses."""
     ti = df["task_index"].to_numpy()
     if ANNOTATION in df.columns:
@@ -456,12 +459,14 @@ def check_stages(ep, df, e, task_by_index, n_stage, full_index, single_task, min
     kinds["stages"] += 1
     if ti[0] != 0:
         rep.err(f"ep {ep}: starts in stage {ti[0] + 1}, not in stage 1 ({task_by_index.get(0)!r})")
-    d = np.diff(ti)
+    seq = np.asarray(main_stage, dtype=np.int64)[ti] if main_stage is not None else ti
+    d = np.diff(seq)
     if (d < 0).any():
         rep.err(f"ep {ep}: goes back a stage {int((d < 0).sum())} time(s), first at frame {int(np.argmax(d < 0)) + 1}")
     if (d > 1).any():
-        rep.err(f"ep {ep}: skips a stage at frame {int(np.argmax(d > 1)) + 1} "
-                f"({ti[int(np.argmax(d > 1))] + 1} -> {ti[int(np.argmax(d > 1)) + 1] + 1})")
+        idx_skip = int(np.argmax(d > 1))
+        rep.err(f"ep {ep}: skips a stage at frame {idx_skip + 1} "
+                f"({seq[idx_skip] + 1} -> {seq[idx_skip + 1] + 1})")
     if ti[-1] != n_stage - 1:
         rep.warn(f"ep {ep}: ends in stage {ti[-1] + 1} of {n_stage}")
     counts = np.bincount(ti, minlength=n_stage)

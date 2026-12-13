@@ -16,7 +16,9 @@ Decision logic per tick
    is exceeded → RETRY (up to ``max_retries_per_stage``; after that keep trying without the
    pre-grasp reset, since skipping gains nothing).
 5. WIPE_CHAMBER stage: emit ENTER_SCRIPT once the sponge is grasped and inside the chamber, EXIT_SCRIPT when
-   the scripted primitive reports done; start/stop the detectors' wipe counter.
+   the scripted primitive reports done; start/stop the detectors' wipe counter. With
+   ``wipe_steps.enabled`` the prompt follows the wipe sub-steps (``WipeSteps``: pick up the sponge,
+   wipe each face, put the sponge down), and each change emits NEW_PROMPT.
 6. LIFT_LID / CLOSE_LID: on entering the stage call ``detectors.enable_lid_tracking(initial)``
    (0.0 for LIFT_LID, the vision ``lid_open`` for CLOSE_LID); on leaving call
    ``disable_lid_tracking()``. Every tick update the lid context keys used by the predicates
@@ -43,8 +45,11 @@ import numpy as np
 from astra.orchestrator.event_detectors import EventDetectors
 from astra.orchestrator.stage_classifier import StageClassifier
 from astra.orchestrator.stage_specs import StageSpec, lid_open_estimate, wipes_counted
+from astra.orchestrator.wipe_steps import EVAL_FACE_ORDER, PUTDOWN_MAX_WAIT_TICKS, RELEASE_MARGIN_TICKS, WipeSteps
 from astra.types import (
     CONTROL_HZ,
+    SIM_LEFT_GRIPPER,
+    SIM_RIGHT_GRIPPER,
     CanonicalObs,
     EventState,
     OrchestratorEvent,
@@ -76,6 +81,8 @@ class TaskOrchestrator:
         max_retries: retries per stage before falling back to plain re-attempts.
         wipe_script: True when the router has a scripted wipe for the WIPE_CHAMBER stage.
         wipe_target_count: qualified contacts needed in WIPE_CHAMBER (``detectors.wipe_target_count``).
+        wipe_steps: sub-step prompt tracker for WIPE_CHAMBER (``cfg["wipe_steps"]["enabled"]``), or
+            None to send the stage prompt "Wipe the chamber".
         stage: current stage.
         phase: current phase estimate.
         stage_start_tick: tick at which the current stage began.
@@ -102,8 +109,12 @@ class TaskOrchestrator:
         control_hz: float = CONTROL_HZ,
         wipe_script: bool = True,
         wipe_target_count: int = 6,
+        oracle: Any = None,
     ) -> None:
         self.cfg = cfg
+        # TEMPORARY test aid (SimStageOracle): advance on the simulator's own stage flags. Not for
+        # submissions, which only see observations.
+        self.oracle = oracle
         self.specs = specs
         self.detectors = detectors
         self.classifier = classifier
@@ -115,6 +126,14 @@ class TaskOrchestrator:
         self.max_retries: int = int(cfg.get("max_retries_per_stage", 3))
         self.wipe_script = wipe_script
         self.wipe_target_count = int(wipe_target_count)
+        ws = dict(cfg.get("wipe_steps") or {})
+        self.wipe_steps: WipeSteps | None = (
+            WipeSteps(face_order=ws.get("face_order") or EVAL_FACE_ORDER,
+                      pickup_timeout_s=float(ws.get("pickup_timeout_s", 15.0)),
+                      face_timeout_s=float(ws.get("face_timeout_s", 25.0)), control_hz=control_hz)
+            if ws.get("enabled") else None
+        )
+        self._wipe_flag: dict[str, Any] | None = None  # sim oracle: label-rule end of WIPE_CHAMBER
         self.stage: Stage = Stage.LIFT_LID
         self.phase: Phase = Phase.APPROACH
         self.stage_start_tick: int = 0
@@ -144,6 +163,11 @@ class TaskOrchestrator:
         """Episode start: stage = LIFT_LID, counters cleared, detectors and classifier reset."""
         self.detectors.reset()
         self.classifier.reset()
+        if self.oracle is not None:
+            self.oracle.reset()
+        if self.wipe_steps is not None:
+            self.wipe_steps.reset()
+        self._wipe_flag = None
         self.stage = Stage.LIFT_LID
         self.phase = Phase.APPROACH
         self.stage_start_tick = 0
@@ -213,7 +237,28 @@ class TaskOrchestrator:
             self._script_exit_pending = False
             self.in_script = False
             self.script_done = True
+            self._update_wipe_steps(tick, ev)  # learned policy resumes with "Put the sponge down"
             return self._emit(OrchestratorEvent.EXIT_SCRIPT, ev, "scripted wipe finished")
+
+        completed = self.oracle.poll() if self.oracle is not None else None
+        new_prompt = self._update_wipe_steps(tick, ev)
+
+        if self.oracle is not None:
+            # TEST ONLY: the sim's stage flag replaces the completion predicate; the detector-based
+            # failure and stall retries are off (they misfire without calibration), budget retries stay.
+            if int(self.stage) in completed:
+                if not self._wipe_steps_active:
+                    return self._emit(self._advance(keep_queue=not spec.ends_with_release), ev, "sim stage flag (oracle)")
+                # Wipe sub-step labels: the stage (with "Put the sponge down") lasts until the sponge is let go.
+                reason = self._wipe_stage_end(tick, last_action, completed)
+                if reason:
+                    return self._emit(self._advance(keep_queue=False), ev, f"sim stage flag (oracle), {reason}")
+                new_prompt = self._update_wipe_steps(tick, ev) or new_prompt
+            if self.retries[int(self.stage)] < self.max_retries and self._budget_left_s(tick) < 0:
+                return self._emit(self._retry("stage budget exceeded"), ev, "stage budget exceeded")
+            if new_prompt:
+                return self._emit(OrchestratorEvent.NEW_PROMPT, ev, f"wipe step: {self.wipe_steps.prompt}")
+            return self._output(OrchestratorEvent.NONE, ev)
 
         # failures → retry (also leaves the script)
         reason = spec.failure(ev, pred, self.context) if spec.failure is not None else None
@@ -240,6 +285,8 @@ class TaskOrchestrator:
                 return self._emit(self._retry("stage budget exceeded"), ev, "stage budget exceeded")
             if self._is_stalled(tick, pred):
                 return self._emit(self._retry("no progress"), ev, "no progress")
+        if new_prompt:
+            return self._emit(OrchestratorEvent.NEW_PROMPT, ev, f"wipe step: {self.wipe_steps.prompt}")
         return self._output(OrchestratorEvent.NONE, ev)
 
     def notify_script_done(self) -> None:
@@ -258,7 +305,7 @@ class TaskOrchestrator:
         return OrchestratorOutput(
             stage=self.stage,
             phase=self.phase,
-            prompt=self.specs[idx].prompt,
+            prompt=self.wipe_steps.prompt if self._wipe_steps_active else self.specs[idx].prompt,
             event=event,
             retries=self.retries[idx],
             active_arm=ev.active_arm,
@@ -280,6 +327,8 @@ class TaskOrchestrator:
             "enter_prob": self.enter_prob,
             "wipe_target_count": self.wipe_target_count,
             "wipe_script": self.wipe_script,
+            "wipe_steps": self.wipe_steps is not None,
+            "wipe_faces_done": self.wipe_steps is not None and self.wipe_steps.all_faces_done,
             "carry_arm": carry_arm,
             "carry_start_z": None,
             "lift_m": 0.0,
@@ -337,6 +386,9 @@ class TaskOrchestrator:
         self.stage = Stage(int(self.stage) + 1)
         self.stage_start_tick = self._tick
         self.attempt_start_tick = self._tick
+        if self.stage == Stage.WIPE_CHAMBER and self.wipe_steps is not None:
+            self.wipe_steps.reset(self._tick)
+            self._wipe_flag = None
         if self.stage == Stage.DONE:
             self.detectors.disable_lid_tracking()
             self.detectors.stop_wipe_count()
@@ -391,6 +443,53 @@ class TaskOrchestrator:
         if arm is None or not ev.holding[arm]:
             return False
         return ev.in_contact
+
+    @property
+    def _wipe_steps_active(self) -> bool:
+        return self.wipe_steps is not None and self.stage == Stage.WIPE_CHAMBER
+
+    def _update_wipe_steps(self, tick: int, ev: EventState) -> bool:
+        """Advance the wipe sub-step (WIPE_CHAMBER with wipe steps on); True when the prompt changed."""
+        if not self._wipe_steps_active:
+            return False
+        ws = self.wipe_steps
+        before = ws.prompt
+        if self.script_done or self._wipe_flag is not None:
+            ws.finish_faces()  # the scripted wipe finished, or the sim flagged the stage: put the sponge down
+        points = self.oracle.points if self.oracle is not None else None
+        ws.update(tick, ev, points)
+        self.context["wipe_faces_done"] = ws.all_faces_done
+        return ws.prompt != before
+
+    def _wipe_stage_end(self, tick: int, last_action: SimAction | None, completed: set[int]) -> str | None:
+        """Sim oracle with wipe steps: does WIPE_CHAMBER end on this tick? (the training-label rule)
+
+        After the sim's wipe flag the labels say "Put the sponge down" until RELEASE_MARGIN ticks
+        after a gripper that was commanded closed at the flag opens (RELEASE_MARGIN ticks after the
+        flag if none was closed), until the next stage's flag, or PUTDOWN_MAX_WAIT ticks after the
+        flag (galbot_action_codec.StageTracker).
+
+        Returns:
+            the reason the stage ends, or None while it continues.
+        """
+        closed = np.zeros(2, dtype=bool)
+        if last_action is not None:
+            vec = np.asarray(last_action.vector, dtype=np.float32)
+            closed = np.asarray([vec[SIM_LEFT_GRIPPER] < 0, vec[SIM_RIGHT_GRIPPER] < 0])
+        flag = self._wipe_flag
+        if flag is None:
+            flag = self._wipe_flag = {"tick": tick, "held": closed.copy(),
+                                      "switch_at": None if closed.any() else tick + RELEASE_MARGIN_TICKS}
+            log.info("tick %d: sim wipe flag; putting the sponge down", tick)
+        if flag["switch_at"] is None and (flag["held"] & ~closed).any():
+            flag["switch_at"] = tick + RELEASE_MARGIN_TICKS
+        if int(self.stage) + 1 in completed:
+            return "next stage flagged"
+        if flag["switch_at"] is not None and tick >= flag["switch_at"]:
+            return "sponge released"
+        if tick >= flag["tick"] + PUTDOWN_MAX_WAIT_TICKS:
+            return "put-down time out"
+        return None
 
     def _update_phase(self, ev: EventState, pred: StagePrediction) -> None:
         if self.vision:

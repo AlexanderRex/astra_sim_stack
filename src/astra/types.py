@@ -33,14 +33,21 @@ Three vector layouts matter:
 2. **Model action (23-D)**, shared by ACT and GR00T (rotation as rot6d to avoid quaternion sign flips):
    ``[left_eef xyz+rot6d 9 | right_eef 9 | gripper L,R 2 | base_vel vx,vy,wz 3]``.
 
-3. **State (34-D)**, built by the observation adapter:
-   ``[left_arm_q 7 | right_arm_q 7 | gripper 2 | left_eef_world 9 | right_eef_world 9]``.
+3. **State (52-D)**, built by the observation adapter:
+   ``[left_arm_q 7 | right_arm_q 7 | gripper 2 | left_eef_world 9 | right_eef_world 9 |
+   left_eef_base 9 | right_eef_base 9]``.
    The arm joint angles say where the hands are relative to the robot. The two world-frame EEF
    poses (xyz + rot6d, straight from the observation) say where they are in the room, which is the
    only hint of where the robot stands; they are their own groups so a model can be trained without
-   them. Nothing in the state needs forward kinematics.
+   them. The two base-frame EEF poses (arm_link7 in the robot root frame, xyz + rot6d) come from
+   forward kinematics of the arm joints with the torso held at its default pose, exactly as the
+   dataset converter computes them: GR00T checkpoints trained on relative EEF actions
+   (``checkpoint-25000`` and later) predict the arm targets relative to them.
+   The first 34 values are the layout the demonstrations were recorded in (``STATE_DIM_RECORDED``);
+   checkpoints trained on it (GR00T ``checkpoint-30000``, ACT) read only those.
 
-``scripts/convert_dataset.py`` writes the training data in the model action and state layouts above.
+The dataset converter writes the training data in the model action and state layouts above
+(``galbot_gr00t_v21``: 52-D state; ``scripts/convert_dataset.py`` still writes the 34-D one).
 """
 
 from __future__ import annotations
@@ -78,13 +85,16 @@ MODEL_RIGHT_EEF = slice(9, 18)
 MODEL_GRIPPER = slice(18, 20)
 MODEL_BASE_VEL = slice(20, 23)
 
-# ----------------------------------------------------------------------------- state (34)
-STATE_DIM: int = 34
+# ----------------------------------------------------------------------------- state (52)
+STATE_DIM: int = 52
+STATE_DIM_RECORDED: int = 34  # the recorded layout: everything before the FK groups
 STATE_LEFT_ARM_Q = slice(0, 7)
 STATE_RIGHT_ARM_Q = slice(7, 14)
 STATE_GRIPPER = slice(14, 16)
 STATE_LEFT_EEF_WORLD = slice(16, 25)
 STATE_RIGHT_EEF_WORLD = slice(25, 34)
+STATE_LEFT_EEF_BASE = slice(34, 43)
+STATE_RIGHT_EEF_BASE = slice(43, 52)
 
 # ----------------------------------------------------------------------------- chamber lid
 # The lid is a hinged revolute joint on the chamber articulation (``Lid001_joint``, range -90°..0°),
@@ -138,6 +148,7 @@ class OrchestratorEvent(str, Enum):
     RETRY = "retry"  # same stage again: flush queues, optional move to pre-grasp pose
     ENTER_SCRIPT = "enter_script"  # hand control to the scripted wiping primitive
     EXIT_SCRIPT = "exit_script"  # hand control back to the learned policy
+    NEW_PROMPT = "new_prompt"  # same stage, next sub-step prompt (wipe steps): flush GR00T's queue
 
 
 @dataclass
@@ -149,13 +160,14 @@ class CanonicalObs:
         t: sim time in seconds since reset (``tick / CONTROL_HZ``).
         images: camera name (``CAMERA_NAMES``) → RGB image, HWC uint8, native resolution
             (head 480×640, wrists 224×224).
-        state: (34,) float32 state vector, layout ``STATE_*``.
+        state: (52,) float32 state vector, layout ``STATE_*``.
         joint_pos: (77,) absolute joint positions as received (see ``ObservationAdapter``), for
             detectors/FK.
         joint_vel: (77,) joint velocities.
         gripper_raw: (2,) measured left/right gripper joint position in rad (0 open, 1.703 closed).
-        eef_base_pos: (2, 3) left/right arm_link7 position in the base frame (from FK).
-        eef_base_rotmat: (2, 3, 3) left/right arm_link7 rotation matrix in the base frame (from FK).
+        eef_base_pos: (2, 3) left/right arm_link7 position in the base frame (from FK with the
+            measured torso joints; the state's ``*_eef_base`` groups hold the torso at its default).
+        eef_base_rotmat: (2, 3, 3) left/right arm_link7 rotation matrix in the base frame (same FK).
         last_action: (19,) the sim action sent on the previous tick (from obs["actions"]); (20,) on
             an env revision without the velocity interface.
         valid: False if validation failed and the observation was replaced by the last valid one.
@@ -183,7 +195,8 @@ class ActView:
     Attributes:
         images: LeRobot feature key (e.g. ``observation.images.first_person_camera_rgb``) →
             float32 CHW in [0, 1], 224×224. No ImageNet normalisation here.
-        state: (34,) float32, raw units; the LeRobot preprocessor applies mean/std.
+        state: (34,) float32 (the recorded layout, ``STATE_DIM_RECORDED``), raw units; the LeRobot
+            preprocessor applies mean/std.
         stage_one_hot: (6,) float32 subtask conditioning (all zeros when stage conditioning is off).
     """
 
@@ -198,8 +211,9 @@ class Gr00tView:
 
     Attributes:
         video: ``{"head": (1,1,480,640,3), "left_wrist": (1,1,224,224,3), ...}`` uint8 (B=1, T=1).
-        state: ``{"left_arm_q": (1,1,7), "right_arm_q": (1,1,7), "gripper": (1,1,2),
-            "left_eef_world": (1,1,9), "right_eef_world": (1,1,9)}`` float32 raw units.
+        state: every state group, ``{"left_arm_q": (1,1,7), "right_arm_q": (1,1,7), "gripper": (1,1,2),
+            "left_eef_world": (1,1,9), ..., "right_eef_base": (1,1,9)}`` float32 raw units;
+            Gr00tPolicyBackend sends the checkpoint only the groups its modality config lists.
         language: ``{"task": [[prompt]]}``; Gr00tPolicyBackend renames the key to the checkpoint's
             language modality key (``annotation.human.task_description`` for the Galbot fine-tune).
     """
@@ -273,7 +287,8 @@ class OrchestratorOutput:
     Attributes:
         stage: current stage.
         phase: current most-likely phase.
-        prompt: fixed language prompt for the stage (GR00T ``language.task``).
+        prompt: language prompt (GR00T ``language.task``): the stage's, or in WIPE_CHAMBER the
+            current wipe sub-step's when ``orchestrator.wipe_step_prompts`` is on.
         event: what changed on this tick (see ``OrchestratorEvent``).
         retries: number of retries already used in this stage.
         active_arm: arm currently holding an object (0 left, 1 right), None when both are free;

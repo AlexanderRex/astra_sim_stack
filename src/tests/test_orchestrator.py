@@ -56,7 +56,7 @@ class World:
             fields.update(ev)
             self.det.next = EventState(**fields)
             obs = CanonicalObs(
-                tick=self.tick, t=self.tick / 50, images={}, state=np.zeros(34, np.float32),
+                tick=self.tick, t=self.tick / 50, images={}, state=np.zeros(52, np.float32),
                 joint_pos=np.zeros(77, np.float32), joint_vel=np.zeros(77, np.float32),
                 gripper_raw=np.zeros(2, np.float32), eef_base_pos=np.stack([[0.5, 0.2, 1.0], self.pos]),
                 eef_base_rotmat=np.tile(np.eye(3), (2, 1, 1)), last_action=np.zeros(19, np.float32),
@@ -224,3 +224,45 @@ def test_stage_prompts_match_the_training_labels():
     specs = build_stage_specs(CFG)
     assert [s.stage for s in specs] == list(Stage)[:6]
     assert [s.prompt for s in specs] == list(cd.STAGE_TASKS)
+
+
+def test_sim_stage_oracle_drives_the_stages(tmp_path):
+    """TEMPORARY test aid: the orchestrator advances on the sim's stage_completed events only."""
+    import json
+
+    from astra.orchestrator.sim_stage_oracle import SimStageOracle
+
+    old = tmp_path / "run0" / "env_0000" / "episode_000000" / "events.jsonl"
+    old.parent.mkdir(parents=True)
+    old.write_text(json.dumps({"type": "episode_started"}) + "\n"
+                   + json.dumps({"type": "stage_completed", "stage": "1. Lift off chamber top"}) + "\n")
+    oracle = SimStageOracle(tmp_path)
+    orch = TaskOrchestrator(CFG, build_stage_specs(CFG), ScriptedDetectors(), StageClassifier(None), 50.0,
+                            wipe_script=False, oracle=oracle)
+    orch.reset()
+    w = World(orch)
+    w.step(5)  # the newest live file is the old one here: it already says stage 1 is done
+    assert orch.stage == Stage.EXTRACT_COMPONENT
+
+    orch.reset()  # next episode: the previous file is skipped
+    live = tmp_path / "run0" / "env_0000" / "episode_000001" / "events.jsonl"
+    live.parent.mkdir(parents=True)
+    with live.open("w") as f:
+        f.write(json.dumps({"type": "episode_started"}) + "\n")
+        f.flush()
+        w.step(5, empty_grasp=(False, True))  # detector failures are ignored in oracle mode
+        assert orch.stage == Stage.LIFT_LID and orch.retries == [0] * 6
+        f.write(json.dumps({"type": "score_point", "point": "1a_lid_lifted_1cm"}) + "\n")
+        f.write(json.dumps({"type": "stage_completed", "stage": "1. Lift off chamber top"}) + "\n")
+        f.write('{"type": "stage_completed", "stage": "2. Extr')  # partial line, not read yet
+        f.flush()
+        w.step(1)
+        assert orch.stage == Stage.EXTRACT_COMPONENT
+        w.step(3)
+        assert orch.stage == Stage.EXTRACT_COMPONENT
+        f.write('act large part"}\n')
+        f.flush()
+        w.step(1)
+    assert orch.stage == Stage.PACK_COMPONENT
+    assert oracle.points == ["1a_lid_lifted_1cm"]
+    assert [e for e, _ in w.events()][-2:] == [OrchestratorEvent.ADVANCE, OrchestratorEvent.ADVANCE_KEEP_QUEUE]

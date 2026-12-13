@@ -109,6 +109,74 @@ docker compose --env-file docker/versions.env -f docker/docker-compose.yml run -
     --entrypoint python policy -m pytest -p no:cacheprovider /workspace/tests
 ```
 
+## RL post-training
+
+PPO on one task stage at a time with [RLinf](https://github.com/RLinf/RLinf), starting from the
+fine-tuned GR00T N1.7 checkpoint. It runs in its own image (`astra/train`: the sim image plus RLinf
+and Isaac-GR00T) on one 32 GB GPU, with the task's environment, scorer and action checks as in the
+evaluation service. Code is in [`src/astra/rl/`](src/astra/rl), the config in
+[`src/astra/rl/config/stage3_ppo_gr00t.yaml`](src/astra/rl/config/stage3_ppo_gr00t.yaml).
+
+Episodes start from scene states recorded in the demonstrations at the moment the stage begins;
+the earlier stages are credited as done, and the episode reward is +1 when the task's scorer
+credits the stage. For stage 3 (pack the part into the box) a shaping term rewards bringing the
+part towards the box, and dropping it costs 0.5.
+
+```bash
+./scripts/build_train.sh                                  # once: astra/train
+python3 scripts/prepare_rl_checkpoint.py                  # checkpoint-30000 -> checkpoint-30000-rlinf
+uv run scripts/build_rl_start_states.py <RAW_DIR> data/rl/stage3_starts.npz --stage 3
+./scripts/train_rl.sh stage3_ppo_gr00t runner.max_epochs=200 runner.save_interval=20 \
+    runner.logger.experiment_name=<EXP>
+```
+
+`<RAW_DIR>` is the folder with the raw demonstration batches (as for `compute_stage_flags.py`).
+`DATA_DIR` (default `data/`) holds the start states and runs; logs and checkpoints go to
+`DATA_DIR/rl/runs/<EXP>/`. One epoch (8 episodes of 8 s, then the update) takes about 2.3 minutes, and
+a checkpoint costs 23 GB (6.9 GB of weights, the rest optimizer state for resuming).
+
+To resume a stopped run, start it again with the same experiment name and
+`runner.resume_dir=/workspace/data/rl/runs/<EXP>/<EXP>/checkpoints/global_step_N`.
+
+Evaluate a checkpoint (or, without `runner.ckpt_path`, the untrained policy) from the stage's real
+starts:
+
+```bash
+./scripts/eval_rl.sh stage3_ppo_gr00t runner.logger.experiment_name=eval/<NAME> \
+    runner.ckpt_path=/workspace/data/rl/runs/<EXP>/<EXP>/checkpoints/global_step_N/actor/model_state_dict/full_weights.pt \
+    algorithm.eval_rollout_epoch=36 env.eval.seed=200 env.eval.video_cfg.save_video=False
+```
+
+Episodes are 4 x `eval_rollout_epoch`; the success rate is `success_once` in
+`DATA_DIR/rl/runs/eval/<NAME>/eval_metrics.json`. Add
+`+env.eval.astra.diag_path=/workspace/data/rl/diag/<NAME>.jsonl +env.eval.astra.diag_episode_steps=400`
+to record per stage-3 episode where the part went (over the box, in it, released, where it came to
+rest).
+
+Stage-3 results after 200 epochs, 144 episodes each on the same starts (eval seed 200):
+
+| Policy | Stage 3 success | Mean return |
+|---|---|---|
+| Untrained (checkpoint-30000) | 16/144 (11.1%) | 0.74 |
+| RL step 100 | 15/144 (10.4%) | 0.65 |
+| RL step 160 | 26/144 (18.1%) | 0.89 |
+| RL step 180 | 26/144 (18.1%) | 0.84 |
+
+Checkpoints swing from one save to the next (on 48 episodes, step 120 scored 3 and step 180 scored 12), so
+pick one by evaluating several. In the failed episodes the part mostly comes to rest in the box with
+its centre just above the rim, which the scorer does not count, or falls to the floor; the shaping
+target 5 cm above the rim does not reward lowering it in.
+
+Notes:
+
+- The PPO update uses old log-probabilities the actor computes itself (`actor.recompute_old_logprobs`).
+  Those from the rollout model differ by bf16 noise that depends on the batch, enough to put about
+  30% of the ratios outside PPO's clip before any update.
+- Host memory peaks at about 52 GB of 60 while saving a checkpoint. `train_rl.sh` raises Ray's
+  out-of-memory kill threshold to 0.985; at the default 0.95 Ray killed a worker and the run hung.
+- In a git worktree, `third_party/task_repo` and `src/astra/checkpoints` can be symlinks to the main
+  checkout; `start_train.sh` mounts their targets. Do not commit the symlinks.
+
 ## CPU pinning
 
 The env server keeps 9 to 16 cores busy with spinning worker threads, and that slows its own

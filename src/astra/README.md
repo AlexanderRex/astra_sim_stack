@@ -16,8 +16,9 @@ See [camera localization](../../docs/camera-localization.md) for the sensor cont
 
 **Status: GR00T completes stages 1 and 2 in the sim; ACT not loaded yet.** Every layer is
 implemented and covered by unit tests and fake-env episodes (`src/tests`). The fine-tuned GR00T N1.7
-checkpoint (`checkpoint-30000`) loads offline and drives the robot through the full stack in the
-simulator, scoring up to 3 of 13 points (see [GR00T](#gr00t)). The ACT wrapper is written against LeRobot 0.5.1 but no ACT checkpoint has been
+checkpoint `checkpoint-30000` loads offline and drives the robot through the full stack in the
+simulator, scoring up to 3 of 13 points (see [GR00T](#gr00t)). Its successor `checkpoint-25000`
+(relative EEF actions, wipe sub-step prompts) is the default now; it loads and runs the same way. The ACT wrapper is written against LeRobot 0.5.1 but no ACT checkpoint has been
 loaded. There is no stage classifier yet, so the orchestrator cannot confirm a stage and move on.
 
 ## Data flow (one 50 Hz control tick)
@@ -26,7 +27,7 @@ loaded. There is no stage classifier yet, so the orchestrator cannot confirm a s
 env server (layer 1, provided)
   │ raw obs: joint_pos (77), joint_vel, eef pose (world frame), 3 RGB cameras, last action
   ▼
-adapter/        2  raw obs → CanonicalObs (34-D state: arm joints, grippers, world EEF) → ACT / GR00T views
+adapter/        2  raw obs → CanonicalObs (52-D state: arm joints, grippers, world EEF, base EEF by FK) → ACT / GR00T views
   ▼
 orchestrator/   3  stage 0-5, phase, prompt, event (advance / retry / script)
   ▼
@@ -68,10 +69,13 @@ harness loads. `eval()` runs the loop above, and its docstring has the full per-
 |---|---|
 | Sim action (19) | `[L EEF pose 7 (xyz + quat, base frame, absolute) \| R EEF pose 7 \| L grip \| R grip \| base vx, vy, wz]` |
 | Model action (23) | `[left_eef 9 (xyz + rot6d) \| right_eef 9 \| gripper 2 (0 open, 1 closed) \| base_vel 3]` |
-| State (34) | `[left_arm_q 7 \| right_arm_q 7 \| gripper 2 \| left_eef_world 9 \| right_eef_world 9]` |
+| State (52) | `[left_arm_q 7 \| right_arm_q 7 \| gripper 2 \| left_eef_world 9 \| right_eef_world 9 \| left_eef_base 9 \| right_eef_base 9]` |
 
-`scripts/convert_dataset.py` writes the training data in exactly these two model layouts, and its
-`--self-test` compares them with `types.py`.
+The model action layout and the state layout are the training data's. `*_eef_base` is arm_link7 in
+the robot root frame by forward kinematics of the arm joints, with the torso held at its default pose
+exactly as the converter of `galbot_gr00t_v21` computes it. The first 34 values are the recorded
+layout (`STATE_DIM_RECORDED`) that `scripts/convert_dataset.py` writes (its `--self-test` compares it
+with `types.py`), and ACT and the stage classifier read only those.
 
 ACT and GR00T both use the model action space. `postprocess/action_codec.py` is the only place that
 maps it onto the sim action. The env also takes the legacy 20-value form of the older demos (four
@@ -180,10 +184,22 @@ scripts/run_headless.sh src/astra/config/groot_stage1.yml    # terminal 2: stage
 docker stop astra-groot-server                               # frees ~6 GB of GPU memory
 ```
 
-`CHECKPOINT_DIR` defaults to `src/astra/checkpoints/checkpoint-30000` (gitignored). Unpack the
-checkpoint archive there, for example
-`tar --zstd -xf checkpoint-30000.tar.zst -C src/astra/checkpoints/`. The first start builds the
+`CHECKPOINT_DIR` defaults to `src/astra/checkpoints/checkpoint-25000` (gitignored; earlier
+checkpoints are kept in `src/astra/checkpoints/old/`). Unpack a checkpoint archive there, for example
+`tar --zstd -xf checkpoint-25000.tar.zst -C src/astra/checkpoints/`. The first start builds the
 image and clones Isaac-GR00T into `third_party/isaac_gr00t` (gitignored).
+
+Checkpoints:
+
+| Checkpoint | Data | State groups | Arm actions | Wipe prompts (`orchestrator.wipe_steps.enabled`) |
+|---|---|---|---|---|
+| `checkpoint-25000` (galbot_run2, default) | `galbot_gr00t_v21`, 13 instructions, batches 1-4 | the 7 of the 52-D state | relative to `*_eef_base` (xyz+rot6d) | sub-steps (`true`, the default) |
+| `old/checkpoint-30000` (galbot_run1) | 6 instructions, batches 1-3 | the first 5 (34 values) | absolute, root frame | "Wipe the chamber" (`false`) |
+
+The backend reads the state groups and the arm action representation from the checkpoint and logs
+them on load; GR00T turns relative arm actions back into absolute root-frame targets itself, so the
+rest of the stack is the same for both. The prompts are not in the checkpoint: set
+`orchestrator.wipe_steps.enabled: false` (in `astra_runtime_overrides`) to run `checkpoint-30000`.
 
 What it needs:
 
@@ -195,18 +211,50 @@ What it needs:
 - **Offline loading.** `scripts/gr00t_common.sh` sets it up: `HF_HUB_OFFLINE`, a `refs/main` for the
   pinned snapshot, `GROOT_PATCH_MISTRAL=1` (transformers otherwise calls the Hub from the tokenizer
   loader) and `NO_ALBUMENTATIONS_UPDATE=1`.
-- **The trained prompts.** GR00T is conditioned on the exact per-stage task strings of the training
-  data, `STAGE_PROMPTS` in `orchestrator/stage_specs.py` (a test keeps them equal to
-  `scripts/convert_dataset.py`). The language key is read from the checkpoint's modality config
-  (`annotation.human.task_description`), and the backend checks the served video and state keys
-  on load.
+- **The trained prompts.** GR00T is conditioned on the exact task strings of the training data,
+  `STAGE_PROMPTS` in `orchestrator/stage_specs.py` (a test keeps them equal to
+  `scripts/convert_dataset.py`). With `wipe_steps` on, WIPE_CHAMBER sends the 13-instruction labels'
+  sub-steps instead of "Wipe the chamber" (`orchestrator/wipe_steps.py`): "Pick up the sponge", then
+  "Wipe right wall", "Wipe floor", "Wipe left wall", "Wipe far wall", "Wipe near wall" (the
+  converter's evaluation order), then "Put the sponge down". A step ends on its sim score point
+  under the sim stage oracle, otherwise on a proxy (a gripper holding something; a new qualified
+  wipe contact), or after `pickup_timeout_s` / `face_timeout_s`. Each change emits `new_prompt`,
+  which drops GR00T's queued actions, as the converter's evaluation recipe says. Under the oracle the
+  stage ends as the labels do: 15 ticks after the sponge gripper opens, or 20 s after the sim's
+  wipe flag. "Done" is never sent: the control loop stops when all stages are done. The language
+  key is read from the checkpoint's modality config (`annotation.human.task_description`), and
+  the backend checks the served video and state keys on load.
 
 `scripts/groot_load_test.sh [CHECKPOINT_DIR]` checks a checkpoint against this runtime in the same
 image with networking off: weights, a prediction through `ObservationAdapter` and
 `Gr00tPolicyBackend`, output ranges, latency and GPU memory. Its images are synthetic, so it proves
-loading and interfaces, not task performance. `checkpoint-30000` and `checkpoint-27500` both pass:
-all weights match, about 50 ms per 40-step chunk, about 6 GiB of GPU memory. Through the server the
+loading and interfaces, not task performance. `checkpoint-25000`, `checkpoint-30000` and
+`checkpoint-27500` all pass: all weights match, about 50-60 ms per 40-step chunk, about 6 GiB of
+GPU memory. Through the server the
 round trip is also about 50 ms; the env steps in lockstep, so this costs no sim time.
+
+**`checkpoint-25000` (2026-12-09).** Open loop on the 25 held-out batch-4 episodes of
+`galbot_gr00t_v21_val` (802 frames, 40-step chunks; neither checkpoint trained on them), through
+`ObservationAdapter` and `Gr00tPolicyBackend` with each frame's training prompt. The runtime-built
+state matches the recorded one to 2.4e-7. Medians, right (working) arm, against the recorded targets:
+
+| | chunk start | chunk mean | start rotation | jump at a 20-step re-plan |
+|---|---|---|---|---|
+| `checkpoint-25000` | 30 mm | 64 mm | 6.4° | 51 mm |
+| `checkpoint-30000` | 48 mm | 76 mm | 10.1° | 59 mm |
+| stay at the measured pose | 35 mm | 73 mm | | |
+
+The new checkpoint is better on each of these in 22-25 of the 25 episodes; the idle left arm's start
+error halves (18 → 9 mm). The re-plan jump is still about ten times a normal step (4.6 mm). In the
+sim (`groot_stage1.yml`, 90 s, one run) it scored 3 / 13: `1b_lid_stable_open` at 8.7 s and
+`2_part_lifted_1cm` at 15.0 s, still on the stage-1 prompt.
+
+In the stage-3 test (20 episodes from the recorded stage-3 starts, 30 s each; RLinf harness, run
+`data/rl/stage_tests/2026-12-09_ckpt25000_s3`), `checkpoint-25000` succeeded in 1 of 20.
+`checkpoint-30000` succeeded in 5 of 20 from the same starts. Paired, 4 starts were solved only by
+30000 and none only by 25000 (p = 0.125), and 17 of the 19 starts are in 25000's training data. It
+carries the part to the box but releases it tilted or on the rim, then turns back to the chamber. Lower
+open-loop error has not turned into stage-3 success.
 
 **First sim results (2026-11-27, `checkpoint-30000`, stage 1 only, 90 s).** The robot drives to the
 chamber and brings both hands to the front of the lid, scoring `1a_lid_lifted_1cm` (at 4 s in one

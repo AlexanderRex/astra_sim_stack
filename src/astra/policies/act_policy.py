@@ -55,7 +55,7 @@ from astra.types import (
     DATA_FPS,
     MODEL_ACTION_DIM,
     MODEL_GRIPPER,
-    STATE_DIM,
+    STATE_DIM_RECORDED,
     ActionChunk,
     ActView,
     CanonicalObs,
@@ -129,8 +129,8 @@ class ActPolicy(PolicyBackend):
         cfg = policy.config
         inputs = {k: tuple(getattr(v, "shape", ())) for k, v in cfg.input_features.items()}
         outputs = {k: tuple(getattr(v, "shape", ())) for k, v in cfg.output_features.items()}
-        if inputs.get(STATE_FEATURE) != (STATE_DIM,):
-            raise ValueError(f"ACT checkpoint state feature {inputs.get(STATE_FEATURE)}, expected ({STATE_DIM},)")
+        if inputs.get(STATE_FEATURE) != (STATE_DIM_RECORDED,):
+            raise ValueError(f"ACT checkpoint state feature {inputs.get(STATE_FEATURE)}, expected ({STATE_DIM_RECORDED},)")
         if outputs.get("action") != (MODEL_ACTION_DIM,):
             raise ValueError(f"ACT checkpoint action feature {outputs.get('action')}, expected ({MODEL_ACTION_DIM},)")
         self.image_keys = sorted(k for k in inputs if k.startswith("observation.images."))

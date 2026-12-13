@@ -30,7 +30,7 @@ def model_action(pos_l=(0.5, 0.2, 1.0), pos_r=(0.5, -0.2, 1.0), rv=(0, 0, 0), gr
 
 def canon(pos=((0.5, 0.2, 1.0), (0.5, -0.2, 1.0)), grip=(0.0, 0.0)):
     return CanonicalObs(
-        tick=0, t=0.0, images={}, state=np.zeros(34, np.float32), joint_pos=np.zeros(77, np.float32),
+        tick=0, t=0.0, images={}, state=np.zeros(52, np.float32), joint_pos=np.zeros(77, np.float32),
         joint_vel=np.zeros(77, np.float32), gripper_raw=np.asarray(grip, np.float32),
         eef_base_pos=np.asarray(pos, float), eef_base_rotmat=np.tile(np.eye(3), (2, 1, 1)),
         last_action=np.zeros(19, np.float32),

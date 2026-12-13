@@ -26,7 +26,7 @@ cameras:                 # Astra name → env observation key, native (H, W)
   left_wrist:  { key: left_hand_camera_rgb,    hw: [224, 224] }
   right_wrist: { key: right_hand_camera_rgb,   hw: [224, 224] }
 
-state:                   # concatenation order = state vector layout (34); joints by name (chamber_schema.JOINT_NAMES)
+state:                   # concatenation order = state vector layout (52); joints by name (chamber_schema.JOINT_NAMES)
   left_arm_q:      { joints: [left_arm_joint1, left_arm_joint2, left_arm_joint3, left_arm_joint4,
                               left_arm_joint5, left_arm_joint6, left_arm_joint7], dim: 7 }
   right_arm_q:     { joints: [right_arm_joint1, right_arm_joint2, right_arm_joint3, right_arm_joint4,
@@ -34,3 +34,7 @@ state:                   # concatenation order = state vector layout (34); joint
   gripper:         { joints: [left_gripper_joint, right_gripper_joint], dim: 2 }  # 0 open ... 1.703 closed
   left_eef_world:  { eef: 0, dim: 9 }                    # eef_pos[0] + rot6d of eef_quat[0], world frame
   right_eef_world: { eef: 1, dim: 9 }
+  # arm_link7 in the robot root frame, xyz + rot6d, by forward kinematics of the arm joints with the
+  # torso at its default pose (as the dataset converter computes it); relative EEF actions refer to it
+  left_eef_base:   { fk: 0, dim: 9 }
+  right_eef_base:  { fk: 1, dim: 9 }

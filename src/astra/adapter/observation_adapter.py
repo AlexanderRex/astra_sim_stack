@@ -11,11 +11,14 @@ Pipeline per tick
    turn the relative joint positions into absolute ones.
 2. **Validate**: NaN/Inf, joint ranges, blank or constant images (renderer warm-up after reset),
    image shape/dtype. On failure reuse the last valid observation and count invalid ticks.
-3. **Canonicalize**: build the 34-D state from joint angles and the observed EEF poses:
-   ``[left_arm_q | right_arm_q | gripper | left_eef_world | right_eef_world]``. Gripper positions
-   are read from ``joint_pos`` by index (``gripper_pos`` holds the same two joints). Forward
-   kinematics (``GalbotCalibration.arm_transforms``) is not needed for the state; it fills the
-   base-frame EEF fields of ``CanonicalObs`` for the detectors and the hold action.
+3. **Canonicalize**: build the 52-D state from joint angles, the observed EEF poses and forward
+   kinematics: ``[left_arm_q | right_arm_q | gripper | left_eef_world | right_eef_world |
+   left_eef_base | right_eef_base]``. Gripper positions are read from ``joint_pos`` by index
+   (``gripper_pos`` holds the same two joints). The ``*_eef_base`` groups are arm_link7 in the robot
+   root frame by FK with the torso at its default pose
+   (``GalbotCalibration.arm_transforms_default_torso``), as the dataset converter computes them.
+   FK with the measured torso (``arm_transforms``) fills the base-frame EEF fields of
+   ``CanonicalObs`` for the detectors and the hold action.
 4. **Buffer**: push into the history buffer (sim-time indexed).
 5. **Views**: ACT view, GR00T view, classifier window on request.
 
@@ -262,12 +265,13 @@ class ObservationAdapter:
         return issues
 
     def canonicalize(self, flat: dict[str, Any]) -> CanonicalObs:
-        """Build the CanonicalObs (34-D state, base-frame EEF from FK, images by Astra camera name).
+        """Build the CanonicalObs (52-D state, base-frame EEF from FK, images by Astra camera name).
 
         Functionality:
             - arm q / gripper: ``joint_pos[schema.state_joint_groups[...]]``;
             - world EEF groups: ``eef_pos`` + rot6d (rows) of ``eef_quat`` read in
               ``schema.obs_quat_order``;
+            - base EEF groups: position + rot6d (rows) of ``fk.arm_transforms_default_torso(joint_pos)``;
             - ``eef_base_*``: ``fk.arm_transforms(joint_pos)`` (arm_link7 in the base frame, the
               DiffIK command frame), for the detectors and the hold action;
             - images: rename env keys to "head", "left_wrist", "right_wrist";
@@ -288,6 +292,12 @@ class ObservationAdapter:
         for name, arm in self.schema.eef_world_groups.items():
             rot6d = matrix_to_rot6d(quat_to_matrix(eef_quat[arm], self.schema.obs_quat_order))
             state[self.schema.state_slices[name]] = np.concatenate([eef_pos[arm], rot6d])
+
+        if self.schema.eef_base_groups:
+            base_fixed_torso = self.fk.arm_transforms_default_torso(jp)
+            for name, arm in self.schema.eef_base_groups.items():
+                pose = base_fixed_torso[arm]
+                state[self.schema.state_slices[name]] = np.concatenate([pose[:3, 3], matrix_to_rot6d(pose[:3, :3])])
 
         last_action = np.asarray(flat["actions"], dtype=np.float32).copy()
         gripper_ids = self.schema.state_joint_groups.get("gripper")
