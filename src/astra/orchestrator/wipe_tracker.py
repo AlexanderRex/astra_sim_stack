@@ -39,7 +39,7 @@ from astra.types import (
 
 log = logging.getLogger(__name__)
 
-SUBSTEPS: tuple[str, ...] = WIPE_STEPS[1:]            # sponge_pickup, then the five faces
+SUBSTEPS: tuple[str, ...] = ("sponge_pickup_table", *WIPE_FACES)  # initial table pickup, then the five faces
 SPONGE_IN_HAND = OBJECT_STATE_CLASSES["sponge"].index("in_hand")
 DEFAULTS: dict[str, float] = {
     "wipe_step_prob": 0.7,
@@ -110,13 +110,13 @@ class WipeTracker:
         return self.update_probs(int(events.tick), events.wipe_step_probs, in_hand)
 
     def update_probs(self, tick: int, wipe_step_probs: Any, sponge_in_hand: float) -> list[str]:
-        """``update`` on plain values: sub-step probabilities (7,) and P(sponge in hand) at ``tick``."""
+        """``update`` on plain values: sub-step probabilities (9,) and P(sponge in hand) at ``tick``."""
         self.last_tick = tick
         p = wipe_step_probs
         new: list[str] = []
         self.pickup_run = self.pickup_run + 1 if sponge_in_hand >= self.pickup_prob else 0
         if self.pickup_run >= self.pickup_frames:
-            self._mark("sponge_pickup", tick, new)
+            self._mark("sponge_pickup_table", tick, new)
         for face in WIPE_FACES:
             if float(p[WIPE_STEPS.index(face)]) < self.step_prob:
                 self.run_start[face] = None
@@ -125,7 +125,7 @@ class WipeTracker:
             if start is None:
                 start = self.run_start[face] = tick
             if (tick - start) / self.control_hz + self.frame_s >= self.face_dwell_s - 1e-9:
-                self._mark("sponge_pickup", tick, new)
+                self._mark("sponge_pickup_table", tick, new)
                 self._mark(face, tick, new)
         new.sort(key=SUBSTEPS.index)
         for step in new:

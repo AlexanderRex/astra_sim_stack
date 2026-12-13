@@ -68,7 +68,7 @@ CAMERAS: tuple[str, ...] = tuple(VISION_IMAGE_HW)
 # the labels have them) and wipe_done, which only the evaluation uses (the WipeTracker reference).
 LABEL_KEYS: tuple[str, ...] = ("stage", "phase", "progress", "outcome_ok", "lid_angle", "lid_shut", "object_state",
                                "grasped", "contact", "wipe_step", "wipe_done", "object_xyz", "xyz_mask", "visible",
-                               "visible_mask")
+                               "visible_mask", "aux_valid")
 # LeRobot video key of each camera when meta/modality.json lacks it (convert_dataset.py CAMERAS).
 DEFAULT_VIDEO_KEYS: dict[str, str] = {
     "head": "observation.images.first_person_camera_rgb",
@@ -441,7 +441,8 @@ def camera_video_keys(dataset: Path) -> dict[str, str]:
 
 
 def episode_jobs(dataset: Path, labels: Path, work_dir: Path | None = None,
-                 episodes: Iterable[int] | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict]:
+                 episodes: Iterable[int] | None = None,
+                 batch_override: str | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict]:
     """One job per converted episode that has labels → (jobs, skipped episodes, meta/info.json)."""
     info = json.loads((dataset / "meta" / "info.json").read_text(encoding="utf-8"))
     conv = json.loads((dataset / "meta" / "conversion.json").read_text(encoding="utf-8"))
@@ -451,16 +452,19 @@ def episode_jobs(dataset: Path, labels: Path, work_dir: Path | None = None,
     chunks = int(info.get("chunks_size", 1000))
     jobs, skipped = [], []
     for m in conv["episodes_map"]:
-        ep, batch, case = int(m["episode_index"]), str(m["batch"]), str(m["case"])
+        ep, src_batch, case = int(m["episode_index"]), str(m["batch"]), str(m["case"])
+        batch = batch_override or src_batch
         if only is not None and ep not in only:
             continue
         lab = labels / batch / f"{case}.npz"
+        if not lab.is_file() and batch_override:
+            lab = labels / src_batch / f"{case}.npz"
         if not lab.is_file():
             skipped.append({"episode": ep, "batch": batch, "case": case, "reason": "no label file"})
             continue
-        cj = labels / batch / f"{case}.json"
+        cj = lab.with_suffix(".json")
         xyz_frame = json.loads(cj.read_text(encoding="utf-8")).get("xyz_frame", "unknown") if cj.is_file() else "unknown"
-        steps_file = work / "cases" / batch / case / "source_steps.npy"
+        steps_file = work / "cases" / src_batch / case / "source_steps.npy"
         videos = {cam: str(dataset / info["video_path"].format(episode_chunk=ep // chunks, video_key=lk,
                                                               episode_index=ep))
                   for cam, lk in video_keys.items()}
@@ -514,10 +518,16 @@ def prepare_episode(job: dict[str, Any], out_root: str, opts_d: dict[str, Any]) 
         n_rows = len(lab["stage"])
         if "proprio" not in lab or lab["proprio"].shape[1:] != (VISION_PROPRIO_DIM,):
             raise ValueError(f"label file has no ({VISION_PROPRIO_DIM},) proprio rows")
-        if job.get("hdf5_steps") is not None and int(job["hdf5_steps"]) != n_rows:
+        if job.get("hdf5_steps") is not None and int(job["hdf5_steps"]) != n_rows and job["frames"] != n_rows:
             raise ValueError(f"labels have {n_rows} rows, the converter read {job['hdf5_steps']} HDF5 steps "
                              "(labels and dataset from different recordings?)")
-        steps, source = frame_steps(job)
+        if job["frames"] == n_rows and not job.get("steps_file") and (
+            job.get("first") is None or job.get("last") is None
+            or int(job["last"]) - int(job["first"]) + 1 != job["frames"]
+        ):
+            steps, source = np.arange(job["frames"], dtype=np.int64), "dataset_frames"
+        else:
+            steps, source = frame_steps(job)
         if steps[0] < 0 or steps[-1] >= n_rows:
             raise ValueError(f"source steps {steps[0]}..{steps[-1]} outside the {n_rows} label rows")
         keep = {o: np.flatnonzero(steps % opts.stride == o % opts.stride) for o in opts.offsets}
@@ -564,7 +574,7 @@ def prepare_episode(job: dict[str, Any], out_root: str, opts_d: dict[str, Any]) 
 
 def prepare_cache(dataset: str | Path, labels: str | Path, out: str | Path, opts: PrepareOptions | None = None,
                   work_dir: str | Path | None = None, workers: int = 4, episodes: Iterable[int] | None = None,
-                  progress: Callable[[str], None] = print) -> dict[str, Any]:
+                  progress: Callable[[str], None] = print, batch_override: str | None = None) -> dict[str, Any]:
     """Build or extend a frame cache; returns the run summary (also in ``prepare_report.json``).
 
     Incremental: sequences already in ``out`` are kept (``opts.overwrite`` rebuilds them), so the cache can
@@ -573,7 +583,8 @@ def prepare_cache(dataset: str | Path, labels: str | Path, out: str | Path, opts
     dataset, labels, out = Path(dataset), Path(labels), Path(out)
     label_meta = json.loads((labels / "meta.json").read_text(encoding="utf-8"))
     check_vocab(label_meta, f"labels {labels}")
-    jobs, skipped, info = episode_jobs(dataset, labels, Path(work_dir) if work_dir else None, episodes)
+    jobs, skipped, info = episode_jobs(dataset, labels, Path(work_dir) if work_dir else None, episodes,
+                                       batch_override=batch_override)
     opts = PrepareOptions(**{**asdict(opts or PrepareOptions()), "fps": float(info["fps"])})
     if float(label_meta.get("fps", opts.fps)) != opts.fps:
         raise ValueError(f"labels at {label_meta.get('fps')} fps, dataset at {opts.fps} fps")

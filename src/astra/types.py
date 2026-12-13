@@ -115,14 +115,23 @@ OUTCOME_CHECKS: tuple[str, ...] = (
     "lid_open", "part_out", "part_in_box", "chamber_wiped", "replacement_seated", "lid_shut",
 )
 CONTACT_NAMES: tuple[str, ...] = ("sponge_chamber", "left_hand_lid_handle", "right_hand_lid_handle")
-# Sub-steps of WIPE_CHAMBER (task scoring points 4a and 4b): pick up the sponge, then wipe the four walls and
-# the floor of the chamber in any order. Faces are named in the env frame, in the task's own order
-# (compute_stage_flags.WIPE_FACE_NAMES). The classifier predicts which one is happening now ("none" between
-# them); the orchestrator's WipeTracker remembers which are done.
+# Sub-steps of WIPE_CHAMBER matching the 14-instruction dataset (label_version 4): pick up the sponge
+# on the table, wipe the four walls and floor (any order), recover the sponge if dropped in the
+# chamber, and put the sponge down. Faces follow compute_stage_flags.WIPE_FACE_NAMES order. The
+# classifier predicts which sub-step is happening now ("none" outside WIPE_CHAMBER); WipeTracker
+# remembers which of the task-scored sub-steps are done.
 WIPE_STEPS: tuple[str, ...] = (
-    "none", "sponge_pickup", "wall_x_neg", "wall_x_pos", "wall_y_neg", "wall_y_pos", "floor",
+    "none",
+    "sponge_pickup_table",
+    "wall_x_neg",
+    "wall_x_pos",
+    "wall_y_neg",
+    "wall_y_pos",
+    "floor",
+    "sponge_pickup_chamber",
+    "put_sponge_down",
 )
-WIPE_FACES: tuple[str, ...] = WIPE_STEPS[2:]
+WIPE_FACES: tuple[str, ...] = WIPE_STEPS[2:7]
 # Proprio input of the vision classifier: 34-D state + gripper commands (2, 1 = close) + base velocity (3).
 VISION_PROPRIO_DIM: int = STATE_DIM + 2 + 3
 
@@ -323,7 +332,7 @@ class VisionEvents:
         contact_probs: (3,) contact probabilities (``CONTACT_NAMES`` order).
         checks: (6,) debounced three-way result of each outcome check (``OUTCOME_CHECKS`` order).
         tick: control tick of the newest frame the prediction used.
-        wipe_step_probs: (7,) probabilities of the current WIPE_CHAMBER sub-step (``WIPE_STEPS`` order).
+        wipe_step_probs: (9,) probabilities of the current WIPE_CHAMBER sub-step (``WIPE_STEPS`` order).
     """
 
     object_state_probs: dict[str, np.ndarray]

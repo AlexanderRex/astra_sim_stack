@@ -485,55 +485,72 @@ def compute_metrics(res: EvalResult, rate_hz: float) -> dict[str, Any]:
     if "progress" in lab:
         m["progress"] = {"mae": float(np.mean(np.abs(pr["progress"] - lab["progress"])))}
     if "outcome_ok" in lab:
-        out = {}
-        for c, name in enumerate(OUTCOME_CHECKS):
-            y = lab["outcome_ok"][:, c].astype(bool)
-            d = res.checks[:, c]
-            r = _binary(pr["outcome"][:, c], y)
-            r.update({
-                "false_success_rate": float(np.mean(d[~y] == 1)) if (~y).any() else None,
-                "success_precision": float(np.mean(y[d == 1])) if (d == 1).any() else None,
-                "success_recall": float(np.mean(d[y] == 1)) if y.any() else None,
-                "failure_on_true_rate": float(np.mean(d[y] == -1)) if y.any() else None,
-                "unknown_rate": float(np.mean(d == 0)),
-                "latency": _latency(y, d, res.bounds, rate_hz),
-            })
-            out[name] = r
-        m["outcome"] = out
+        aux = lab["aux_valid"].astype(bool) if "aux_valid" in lab else np.ones(n, dtype=bool)
+        if aux.any():
+            out = {}
+            for c, name in enumerate(OUTCOME_CHECKS):
+                y = lab["outcome_ok"][:, c].astype(bool)
+                d = res.checks[:, c]
+                r = _binary(pr["outcome"][aux, c], y[aux])
+                ya, da = y[aux], d[aux]
+                r.update({
+                    "false_success_rate": float(np.mean(da[~ya] == 1)) if (~ya).any() else None,
+                    "success_precision": float(np.mean(ya[da == 1])) if (da == 1).any() else None,
+                    "success_recall": float(np.mean(da[ya] == 1)) if ya.any() else None,
+                    "failure_on_true_rate": float(np.mean(da[ya] == -1)) if ya.any() else None,
+                    "unknown_rate": float(np.mean(da == 0)),
+                    "latency": _latency(y, d, res.bounds, rate_hz),
+                })
+                out[name] = r
+            m["outcome"] = out
     if "lid_angle" in lab:
-        err = np.abs(pr["lid_angle"] - lab["lid_angle"])
-        m["lid"] = {"mae": float(err.mean()), "mae_deg": float(err.mean() * 90.0),
-                    "rmse": float(np.sqrt(np.mean(err ** 2))),
-                    "within_1sigma": float(np.mean(err <= pr["lid_sigma"])),
-                    "within_2sigma": float(np.mean(err <= 2 * pr["lid_sigma"]))}
-        if "lid_shut" in lab:
-            m["lid"]["shut"] = _binary(pr["lid_shut"], lab["lid_shut"])
+        aux = lab["aux_valid"].astype(bool) if "aux_valid" in lab else np.ones(n, dtype=bool)
+        if aux.any():
+            err = np.abs(pr["lid_angle"][aux] - lab["lid_angle"][aux])
+            m["lid"] = {"mae": float(err.mean()), "mae_deg": float(err.mean() * 90.0),
+                        "rmse": float(np.sqrt(np.mean(err ** 2))),
+                        "within_1sigma": float(np.mean(err <= pr["lid_sigma"][aux])),
+                        "within_2sigma": float(np.mean(err <= 2 * pr["lid_sigma"][aux]))}
+            if "lid_shut" in lab:
+                m["lid"]["shut"] = _binary(pr["lid_shut"][aux], lab["lid_shut"][aux])
     if "object_state" in lab:
-        m["object_state"] = {name: _multiclass(pr["object_state"][:, i], lab["object_state"][:, i], list(classes))
-                             for i, (name, classes) in enumerate(OBJECT_STATE_CLASSES.items())}
+        aux = lab["aux_valid"].astype(bool) if "aux_valid" in lab else np.ones(n, dtype=bool)
+        if aux.any():
+            m["object_state"] = {
+                name: _multiclass(pr["object_state"][aux, i], lab["object_state"][aux, i], list(classes))
+                for i, (name, classes) in enumerate(OBJECT_STATE_CLASSES.items())
+            }
     if "object_xyz" in lab:
+        aux = lab["aux_valid"].astype(bool) if "aux_valid" in lab else np.ones(n, dtype=bool)
         dist = np.linalg.norm(pr["object_xyz"] - lab["object_xyz"], axis=-1)
-        mask = lab.get("xyz_mask", np.ones(dist.shape, bool)).astype(bool)
-        per = {name: (float(dist[mask[:, i], i].mean()) if mask[:, i].any() else None)
-               for i, name in enumerate(VISION_OBJECTS)}
-        m["object_xyz"] = {"mean_m": float(dist[mask].mean()) if mask.any() else None, "per_object_m": per,
-                           "frames_with_positions": int(mask.any(1).sum())}
+        mask = (lab.get("xyz_mask", np.ones(dist.shape, bool)).astype(bool)) & aux[:, None]
+        if mask.any():
+            per = {name: (float(dist[mask[:, i], i].mean()) if mask[:, i].any() else None)
+                   for i, name in enumerate(VISION_OBJECTS)}
+            m["object_xyz"] = {"mean_m": float(dist[mask].mean()), "per_object_m": per,
+                               "frames_with_positions": int(mask.any(1).sum())}
     if "visible" in lab:
-        mask = lab.get("visible_mask", np.ones(lab["visible"].shape, bool)).astype(bool)
-        m["visible"] = _binary(pr["visible"][mask], lab["visible"][mask])
+        aux = lab["aux_valid"].astype(bool) if "aux_valid" in lab else np.ones(n, dtype=bool)
+        mask = (lab.get("visible_mask", np.ones(lab["visible"].shape, bool)).astype(bool)) & aux[:, None]
+        if mask.any():
+            m["visible"] = _binary(pr["visible"][mask], lab["visible"][mask])
     if "grasped" in lab:
-        names = ["none", *VISION_OBJECTS]
-        g = {}
-        for h, hand in enumerate(("left", "right")):
-            y = lab["grasped"][:, h].astype(np.int64)
-            pred = pr["grasped"][:, h].argmax(-1)
-            r = _multiclass(pr["grasped"][:, h], y, names)
-            r["acc_holding"] = _acc(y[y > 0], pred[y > 0]) if (y > 0).any() else None
-            r["false_grasp_rate"] = float(np.mean(pred[y == 0] > 0)) if (y == 0).any() else None
-            g[hand] = r
-        m["grasped"] = g
+        aux = lab["aux_valid"].astype(bool) if "aux_valid" in lab else np.ones(n, dtype=bool)
+        if aux.any():
+            names = ["none", *VISION_OBJECTS]
+            g = {}
+            for h, hand in enumerate(("left", "right")):
+                y = lab["grasped"][aux, h].astype(np.int64)
+                pred = pr["grasped"][aux, h].argmax(-1)
+                r = _multiclass(pr["grasped"][aux, h], y, names)
+                r["acc_holding"] = _acc(y[y > 0], pred[y > 0]) if (y > 0).any() else None
+                r["false_grasp_rate"] = float(np.mean(pred[y == 0] > 0)) if (y == 0).any() else None
+                g[hand] = r
+            m["grasped"] = g
     if "contact" in lab:
-        m["contact"] = {name: _binary(pr["contact"][:, c], lab["contact"][:, c]) for c, name in enumerate(CONTACT_NAMES)}
+        aux = lab["aux_valid"].astype(bool) if "aux_valid" in lab else np.ones(n, dtype=bool)
+        if aux.any():
+            m["contact"] = {name: _binary(pr["contact"][aux, c], lab["contact"][aux, c]) for c, name in enumerate(CONTACT_NAMES)}
     if "wipe_step" in lab and "wipe_step" in pr and "stage" in lab:
         w = lab["stage"] == int(Stage.WIPE_CHAMBER)
         if w.any():
@@ -541,7 +558,45 @@ def compute_metrics(res: EvalResult, rate_hz: float) -> dict[str, Any]:
             m["wipe_step"]["acc_all_frames"] = _acc(lab["wipe_step"].astype(np.int64), pr["wipe_step"].argmax(-1))
             if "wipe_done" in lab and "object_state" in pr:
                 m["wipe_tracker"] = wipe_tracker_metrics(res, rate_hz)
+        # Combined 14-class instruction metrics (0..13) when using the 9-class WIPE_STEPS vocabulary
+        if len(WIPE_STEPS) == 9:
+            m["task_14"] = _task14_metrics(pr["stage"], pr["wipe_step"], lab["stage"], lab["wipe_step"])
     return m
+
+
+def _task14_metrics(stage_probs: np.ndarray, wipe_probs: np.ndarray, stage_true: np.ndarray,
+                    wipe_true: np.ndarray) -> dict[str, Any]:
+    """Combined 14-class instruction accuracy/F1 (0..13) from (stage_probs, wipe_step_probs)."""
+    names = [
+        "0_lift_lid", "1_extract", "2_pack", "3_pick_table",
+        "4_wipe_left", "5_wipe_right", "6_wipe_floor", "7_wipe_near", "8_wipe_far",
+        "9_pick_chamber", "10_put_down", "11_unbox_place", "12_close_lid", "13_done",
+    ]
+    # WIPE_STEPS indices 1..8 -> dataset task_index:
+    # 1:pickup_table->3, 2:x_neg(left)->4, 3:x_pos(right)->5, 4:y_neg(near)->7,
+    # 5:y_pos(far)->8, 6:floor->6, 7:pickup_chamber->9, 8:put_down->10
+    wipe_to_task = {1: 3, 2: 4, 3: 5, 4: 7, 5: 8, 6: 6, 7: 9, 8: 10}
+    n = len(stage_true)
+    p14 = np.zeros((n, 14), dtype=np.float64)
+    p14[:, 0:3] = stage_probs[:, 0:3]
+    p14[:, 11:14] = stage_probs[:, 4:7]
+    pw_sub = wipe_probs[:, 1:9].astype(np.float64)
+    pw_norm = pw_sub / np.maximum(pw_sub.sum(axis=1, keepdims=True), 1e-12)
+    p_wipe = stage_probs[:, 3:4].astype(np.float64)
+    for wi, ti in wipe_to_task.items():
+        p14[:, ti] = p_wipe[:, 0] * pw_norm[:, wi - 1]
+
+    y14 = np.full(n, -1, dtype=np.int64)
+    s = stage_true.astype(np.int64)
+    w = wipe_true.astype(np.int64)
+    for st, ti in ((0, 0), (1, 1), (2, 2), (4, 11), (5, 12), (6, 13)):
+        y14[s == st] = ti
+    for wi, ti in wipe_to_task.items():
+        y14[(s == 3) & (w == wi)] = ti
+    valid = y14 >= 0
+    if not valid.any():
+        return {}
+    return _multiclass(p14[valid], y14[valid], names)
 
 
 def _mean(xs: list[Any]) -> float | None:
@@ -577,6 +632,8 @@ def summarize(m: dict[str, Any]) -> dict[str, float | None]:
         s["contact_f1"] = _mean([r["f1"] for r in m["contact"].values()])
     if "wipe_step" in m:
         s["wipe_step_acc"], s["wipe_step_f1"] = m["wipe_step"]["acc"], m["wipe_step"]["macro_f1"]
+    if "task_14" in m and m["task_14"]:
+        s["task14_acc"], s["task14_f1"] = m["task_14"]["acc"], m["task_14"]["macro_f1"]
     if "wipe_tracker" in m:
         t = m["wipe_tracker"]
         s["wipe_early"] = float(sum(t[k]["early"] for k in SUBSTEPS))
@@ -625,6 +682,10 @@ def format_report(m: dict[str, Any]) -> str:
     if "wipe_step" in m:
         r = m["wipe_step"]
         L.append(f"wipe     acc {_f(r['acc'])}  macro-F1 {_f(r['macro_f1'])}  ECE {_f(r['ece'])} (WIPE_CHAMBER frames)")
+        L.append("         recall " + "  ".join(f"{c}={_f(v, 2)}" for c, v in r["recall"].items()))
+    if "task_14" in m and m["task_14"]:
+        r = m["task_14"]
+        L.append(f"task_14  acc {_f(r['acc'])}  macro-F1 {_f(r['macro_f1'])}  ECE {_f(r['ece'])} (all 14 instructions)")
         L.append("         recall " + "  ".join(f"{c}={_f(v, 2)}" for c, v in r["recall"].items()))
     if "wipe_tracker" in m:
         t = m["wipe_tracker"]

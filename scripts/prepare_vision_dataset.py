@@ -44,6 +44,7 @@ def main() -> None:
     ap.add_argument("--image-format", choices=("jpg", "raw"), default="jpg")
     ap.add_argument("--jpeg-quality", type=int, default=95)
     ap.add_argument("--episodes", type=int, nargs="*", default=None, help="only these episode indices")
+    ap.add_argument("--batch-override", default=None, help="store sequences under this batch name (e.g. val_batch4)")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--overwrite", action="store_true", help="rebuild sequences already in the cache")
     ap.add_argument("--refresh-labels", action="store_true", help="only rewrite the label rows of the cache")
@@ -56,7 +57,8 @@ def main() -> None:
         ap.error("--dataset is required (unless --refresh-labels)")
     opts = PrepareOptions(rate_hz=a.rate_hz, offsets=tuple(a.offsets), image_format=a.image_format,
                           jpeg_quality=a.jpeg_quality, overwrite=a.overwrite)
-    s = prepare_cache(a.dataset, a.labels, a.out, opts, work_dir=a.work_dir, workers=a.workers, episodes=a.episodes)
+    s = prepare_cache(a.dataset, a.labels, a.out, opts, work_dir=a.work_dir, workers=a.workers, episodes=a.episodes,
+                      batch_override=a.batch_override)
     print(f"{s['ok']} episodes written, {s['exists']} already cached, {s['failed']} failed, "
           f"{len(s['skipped'])} without labels; cache: {s['sequences_in_cache']} sequences, "
           f"{s['frames_in_cache']} frames ({s['env_frame_xyz_masked']} with object positions masked: not in the "

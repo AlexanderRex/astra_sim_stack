@@ -50,9 +50,9 @@ STAGE_COLORS = [(178, 114, 0), (0, 159, 230), (115, 158, 0), (66, 228, 240), (16
                 (160, 160, 160)]
 PHASE_COLORS = [(178, 114, 0), (66, 228, 240), (115, 158, 0), (0, 94, 213), (167, 121, 204)]
 WIPE_COLORS = [(70, 70, 70), (66, 228, 240), (178, 114, 0), (233, 180, 86), (115, 158, 0), (167, 121, 204),
-               (0, 94, 213)]
-SHORT = {"sponge_pickup": "pickup", "wall_x_neg": "x-", "wall_x_pos": "x+", "wall_y_neg": "y-",
-         "wall_y_pos": "y+", "floor": "floor"}
+               (0, 94, 213), (30, 70, 245), (40, 160, 240)]
+SHORT = {"sponge_pickup_table": "pick_tbl", "wall_x_neg": "x-", "wall_x_pos": "x+", "wall_y_neg": "y-",
+         "wall_y_pos": "y+", "floor": "floor", "sponge_pickup_chamber": "pick_ch", "put_sponge_down": "putdown"}
 OK, BAD, TEXT, DIM = (90, 200, 90), (70, 70, 230), (235, 235, 235), (150, 150, 150)
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 

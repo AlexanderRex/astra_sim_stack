@@ -33,7 +33,7 @@ def test_face_needs_continuous_dwell():
     tr = WipeTracker(CFG, HZ)                         # dwell 0.6 s = 3 results at 5 Hz
     assert feed(tr, ["floor", "floor", "none", "floor", "floor"]) == []
     assert not tr.done["floor"]
-    assert feed(tr, ["floor"], start=50) == ["sponge_pickup", "floor"]     # third in a row; implies the pickup
+    assert feed(tr, ["floor"], start=50) == ["sponge_pickup_table", "floor"]     # third in a row; implies the pickup
     assert tr.done_tick["floor"] == 50
     assert feed(tr, ["none", "none"], start=60) == [] and tr.done["floor"]   # latched
 
@@ -46,11 +46,11 @@ def test_low_probability_does_not_count():
 
 def test_pickup_from_sponge_in_hand_or_implied_by_a_face():
     tr = WipeTracker(CFG, HZ)
-    feed(tr, ["sponge_pickup"] * 2, in_hand=0.95)
-    assert not tr.done["sponge_pickup"]
-    assert feed(tr, ["sponge_pickup"], start=20, in_hand=0.95) == ["sponge_pickup"]
+    feed(tr, ["sponge_pickup_table"] * 2, in_hand=0.95)
+    assert not tr.done["sponge_pickup_table"]
+    assert feed(tr, ["sponge_pickup_table"], start=20, in_hand=0.95) == ["sponge_pickup_table"]
     tr2 = WipeTracker(CFG, HZ)
-    assert feed(tr2, ["wall_y_pos"] * 3) == ["sponge_pickup", "wall_y_pos"]
+    assert feed(tr2, ["wall_y_pos"] * 3) == ["sponge_pickup_table", "wall_y_pos"]
 
 
 def test_all_done_in_any_order_and_remaining():
@@ -75,4 +75,4 @@ def test_each_result_counts_once_and_old_checkpoints_are_ignored():
 
 def test_faces_follow_the_task_order():
     assert WIPE_FACES == ("wall_x_neg", "wall_x_pos", "wall_y_neg", "wall_y_pos", "floor")
-    assert SUBSTEPS == ("sponge_pickup", *WIPE_FACES)
+    assert SUBSTEPS == ("sponge_pickup_table", *WIPE_FACES)

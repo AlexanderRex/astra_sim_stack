@@ -29,14 +29,15 @@ A directory with three files:
 
 ``meta.json``::
 
-    {"format": "astra-vision-events/2", "window": 16, "rate_hz": 5.0, "d_model": 256,
+    {"format": "astra-vision-events/3", "window": 16, "rate_hz": 5.0, "d_model": 256,
      "image_hw": {"head": [224, 308], "left_wrist": [224, 224], "right_wrist": [224, 224]},
      "proprio_dim": 39, "objects": [...VISION_OBJECTS], "outcome_checks": [...OUTCOME_CHECKS],
      "object_state_classes": {...OBJECT_STATE_CLASSES}, "contacts": [...CONTACT_NAMES],
      "wipe_steps": [...WIPE_STEPS],
      "temperatures": {"stage_logits": 1.0, ...}}          # temperatures optional, default 1.0
 
-Format 2 added the wipe sub-step head; format-1 checkpoints are rejected.
+Format 3 expanded ``wipe_steps`` to 9 classes (matching the 14-instruction dataset:
+``sponge_pickup_table``, 5 faces, ``sponge_pickup_chamber``, ``put_sponge_down``).
 
 ``frame_encoder.pt`` (TorchScript): ``forward(images: Dict[str, Tensor], proprio: Tensor)
 -> Dict[str, Tensor]`` with ``images[camera]`` (1, 3, H, W) float32 in [0, 1] (the module applies
@@ -51,7 +52,7 @@ Frames are oldest first; missing frames at the start of an episode are zero-padd
     stage_logits (1, 7) · phase_logits (1, 5) · progress (1,) in [0, 1] · outcome_logits (1, 6)
     lid_angle (1,) in [0, 1] · lid_log_var (1,) · lid_shut_logit (1,)
     object_state_logits (1, 3, 4) · object_xyz (1, 8, 3) base frame · visible_logits (1, 8)
-    grasped_logits (1, 2, 9) · contact_logits (1, 3) · wipe_step_logits (1, 7)
+    grasped_logits (1, 2, 9) · contact_logits (1, 3) · wipe_step_logits (1, 9)
 """
 
 from __future__ import annotations
@@ -86,7 +87,7 @@ from astra.types import (
 
 log = logging.getLogger(__name__)
 
-FORMAT = "astra-vision-events/2"
+FORMAT = "astra-vision-events/3"
 N_OBJECTS = len(VISION_OBJECTS)
 N_STATE_OBJECTS = len(OBJECT_STATE_CLASSES)
 N_STATE_CLASSES = 4

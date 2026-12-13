@@ -306,6 +306,10 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--val-frac", type=float, default=0.1, help="share of cases held out (hash of the case)")
     g.add_argument("--val-batches", nargs="*", default=[], help="hold out these whole batches as well")
     g.add_argument("--val-every", type=int, default=1, help="validate every N epochs (and after the last)")
+    g.add_argument("--patience", type=int, default=0,
+                   help="stop early after N consecutive val checks without improving best metric (0 = off)")
+    g.add_argument("--select-metric", default="loss", choices=("loss", "task14_acc"),
+                   help="validation metric for best.pt selection and --patience [loss]")
     g.add_argument("--val-max-sequences", type=int, default=0, help="validate on at most N sequences (0 = all)")
     g.add_argument("--check-low", type=float, default=CHECK_LOW)
     g.add_argument("--check-high", type=float, default=CHECK_HIGH)
@@ -316,6 +320,8 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--log-every", type=int, default=20, help="steps between train log records")
     g = ap.add_argument_group("resume and export")
     g.add_argument("--resume", action="store_true", help="continue from RUN/last.pt (model and split from it)")
+    g.add_argument("--init-from", type=Path, default=None,
+                   help="initialize trainable weights from a checkpoint (e.g. best.pt) with a fresh optimizer/LR schedule")
     g.add_argument("--export-only", action="store_true", help="only calibrate and export (RUN/best.pt)")
     g.add_argument("--no-export", action="store_true", help="do not export after training")
     g.add_argument("--export-dir", type=Path, default=None, help="[RUN/export]")
@@ -390,6 +396,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     if resume:
         encoder.load_state_dict(resume["encoder"], strict=False)
         temporal.load_state_dict(resume["temporal"])
+    elif args.init_from is not None:
+        init_ckpt = torch.load(str(args.init_from), map_location="cpu", weights_only=False)
+        encoder.load_state_dict(init_ckpt["encoder"], strict=False)
+        temporal.load_state_dict(init_ckpt["temporal"])
+        log.info("initialized weights from %s (fresh optimizer & LR schedule)", args.init_from)
     else:
         mean, std = proprio_stats(train_seqs)
         encoder.set_proprio_stats(torch.from_numpy(mean), torch.from_numpy(std))
@@ -478,12 +489,22 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             jlog.write({"kind": "val", "epoch": state["epoch"], "step": state["step"], "loss": v["loss"],
                         "terms": v["terms"], "summary": v["summary"]})
             log.info("val epoch %d: loss %.4f\n%s", state["epoch"], v["loss"], format_report(v["metrics"]))
-            if state["best_val"] is None or v["loss"] < state["best_val"]:
-                state.update(best_val=v["loss"], best_epoch=state["epoch"])
+            score = v["loss"] if args.select_metric == "loss" else -float(v["summary"].get("task14_acc") or 0.0)
+            best_key = "best_val" if args.select_metric == "loss" else "best_select"
+            prev_best = state.get(best_key)
+            if prev_best is None or score < prev_best:
+                state.update(best_val=v["loss"], best_epoch=state["epoch"], no_improve=0)
+                state[best_key] = score
                 save_checkpoint(run / "best.pt", encoder, temporal, {**info, "state": dict(state)})
                 (run / "val_best.json").write_text(json.dumps(
                     {"epoch": state["epoch"], "step": state["step"], "loss": v["loss"], "terms": v["terms"],
                      "summary": v["summary"], "metrics": v["metrics"]}, indent=1), encoding="utf-8")
+            else:
+                state["no_improve"] = int(state.get("no_improve", 0)) + 1
+                if args.patience > 0 and state["no_improve"] >= args.patience:
+                    log.info("early stopping at epoch %d: no %s improvement for %d checks (best %.4f at ep %s)",
+                             state["epoch"], args.select_metric, state["no_improve"], prev_best, state["best_epoch"])
+                    done = True
         elif not val_seqs:
             save_checkpoint(run / "best.pt", encoder, temporal, {**info, "state": dict(state)})
         save_checkpoint(run / "last.pt", encoder, temporal, {**info, "state": dict(state)}, optimizer, scheduler,

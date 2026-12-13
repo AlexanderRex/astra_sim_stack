@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["h5py", "numpy"]
+# dependencies = ["h5py", "numpy", "pyarrow"]
 # ///
 """Per-step training labels for the vision event classifier, from each case's HDF5 (no simulator).
 
@@ -63,7 +63,7 @@ from pathlib import Path
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
-LABEL_VERSION = "2"
+LABEL_VERSION = "3"
 
 # Must match src/astra/types.py (the self-test compares them when the package is importable).
 VISION_OBJECTS = ("chamber", "lid_handle", "old_part", "empty_box", "full_box", "sponge", "replacement_part", "table")
@@ -75,8 +75,22 @@ OBJECT_STATE_CLASSES = {
 OUTCOME_CHECKS = ("lid_open", "part_out", "part_in_box", "chamber_wiped", "replacement_seated", "lid_shut")
 CONTACT_NAMES = ("sponge_chamber", "left_hand_lid_handle", "right_hand_lid_handle")
 PHASES = ("APPROACH", "GRASP", "TRANSPORT", "PLACE", "RETRACT")
-WIPE_STEPS = ("none", "sponge_pickup", "wall_x_neg", "wall_x_pos", "wall_y_neg", "wall_y_pos", "floor")
+WIPE_STEPS = (
+    "none",
+    "sponge_pickup_table",
+    "wall_x_neg",
+    "wall_x_pos",
+    "wall_y_neg",
+    "wall_y_pos",
+    "floor",
+    "sponge_pickup_chamber",
+    "put_sponge_down",
+)
+WIPE_SUBSTEPS = ("sponge_pickup_table", "wall_x_neg", "wall_x_pos", "wall_y_neg", "wall_y_pos", "floor")
 WIPE_STAGE = 3             # Stage.WIPE_CHAMBER
+# 14-instruction dataset task_index -> (main Stage 0..6, WIPE_STEPS index 0..8)
+TASK14_TO_STAGE = (0, 1, 2, 3, 3, 3, 3, 3, 3, 3, 3, 4, 5, 6)
+TASK14_TO_WIPE = (0, 0, 0, 1, 2, 3, 6, 4, 5, 7, 8, 0, 0, 0)
 OBJ = {name: i for i, name in enumerate(VISION_OBJECTS)}
 ROBOT_ROOT_KEY = "states/articulation/robot/root_pose"
 
@@ -266,7 +280,7 @@ def wipe_labels(rel: np.ndarray, ref_z: float, packed: np.ndarray, stage: np.nda
             touch[t] = face
         done[t, 0], done[t, 1:] = lifted, latched
     step = np.zeros(T, dtype=np.int8)
-    step[(np.asarray(stage) == WIPE_STAGE) & ~done[:, 0]] = WIPE_STEPS.index("sponge_pickup")
+    step[(np.asarray(stage) == WIPE_STAGE) & ~done[:, 0]] = WIPE_STEPS.index("sponge_pickup_table")
     on = touch >= 0
     step[on] = 2 + touch[on]
     return step, done
@@ -401,7 +415,7 @@ def load_case(h5: Path, lid_joint: int) -> dict:
 
 
 def wipe_first_steps(done: np.ndarray) -> dict:
-    return {n: (int(np.argmax(done[:, i])) if done[:, i].any() else None) for i, n in enumerate(WIPE_STEPS[1:])}
+    return {n: (int(np.argmax(done[:, i])) if done[:, i].any() else None) for i, n in enumerate(WIPE_SUBSTEPS)}
 
 
 def summarize(lab: dict) -> dict:
@@ -507,8 +521,8 @@ def self_test(converter_path: Path) -> None:
     np.testing.assert_array_equal(lab["wipe_done"], lab["_points"][:, 4:10])
     ws, wi = lab["wipe_step"], WIPE_STEPS.index
     first_wipe = int(np.argmax(st == WIPE_STAGE))
-    assert ws[first_wipe] == wi("sponge_pickup") and ws[100] == wi("none") and ws[1400] == wi("none")
-    for k, face in enumerate(WIPE_STEPS[2:]):
+    assert ws[first_wipe] == wi("sponge_pickup_table") and ws[100] == wi("none") and ws[1400] == wi("none")
+    for k, face in enumerate(WIPE_STEPS[2:7]):
         assert ws[830 + 60 * k] == wi(face), (face, ws[830 + 60 * k])
     # upgrade path: env-frame wipe labels back from base-frame positions, with a tilted, turning base
     ang = np.linspace(0, 0.6, T)
@@ -659,6 +673,162 @@ def upgrade(out_dir: Path, workers: int) -> None:
           f"faces vs stored chamber_wiped: {sum(m > 0 for m in mism)} cases differ, at most {max(mism)} steps")
 
 
+# =========================================================================== build from 14-label LeRobot dataset
+def _dataset_episode_worker(args: tuple[str, str, str, str, int, str, str | None]) -> dict:
+    import pyarrow.parquet as pq
+
+    pq_path_s, out_dir_s, dst_batch, src_batch, ep, cid, aux_dir_s = args
+    t0 = time.time()
+    rec: dict = {"batch": dst_batch, "case": cid, "episode": ep, "status": "failed"}
+    try:
+        table = pq.read_table(pq_path_s, columns=["observation.state", "action", "task_index"])
+        state = np.asarray(table["observation.state"].to_pylist(), dtype=np.float32)
+        action = np.asarray(table["action"].to_pylist(), dtype=np.float32)
+        ti = table["task_index"].to_numpy(zero_copy_only=False).astype(np.int64)
+        T = len(ti)
+        if ti.min() < 0 or ti.max() >= len(TASK14_TO_STAGE):
+            raise ValueError(f"task_index out of 0..13 range: [{ti.min()}, {ti.max()}]")
+
+        stage_lut = np.asarray(TASK14_TO_STAGE, dtype=np.int8)
+        wipe_lut = np.asarray(TASK14_TO_WIPE, dtype=np.int8)
+        stage = stage_lut[ti]
+        wipe_step = wipe_lut[ti]
+
+        # Recompute stage progress on the updated last-time stage boundaries
+        progress = np.ones(T, dtype=np.float32)
+        for s_idx in range(6):
+            idx = np.flatnonzero(stage == s_idx)
+            if idx.size:
+                a, b = int(idx[0]), int(idx[-1]) + 1
+                progress[a:b] = (np.arange(b - a) / max(b - a - 1, 1)).astype(np.float32)
+
+        closed = action[:, 18:20] > 0.5
+        phase = phase_labels(stage, closed, csf.FPS)
+
+        # Exact 39-D runtime proprio: 34-D state | previous step's gripper commands (2) + base_vel (3)
+        prev = np.zeros((T, 5), dtype=np.float32)
+        if T > 1:
+            prev[1:] = action[:-1, 18:23]
+        proprio = np.concatenate([state[:, :34], prev], axis=1).astype(np.float32)
+
+        # Latched wipe_done (6,): [sponge_pickup_table, wall_x_neg, wall_x_pos, wall_y_neg, wall_y_pos, floor]
+        wipe_done = np.zeros((T, 6), dtype=bool)
+        if (stage >= WIPE_STAGE).any():
+            # Pickup done once wipe leaves sponge_pickup_table (or stage > WIPE_STAGE)
+            picked = ((stage == WIPE_STAGE) & (wipe_step >= 2)) | (stage > WIPE_STAGE)
+            wipe_done[:, 0] = np.maximum.accumulate(picked)
+            for fi, wi in enumerate((2, 3, 4, 5, 6)):
+                # Face credited after 0.5 s (25 steps) of continuous wiping on that face (or after put_sponge_down)
+                on = wipe_step == wi
+                run = 0
+                latched = False
+                for t in range(T):
+                    if on[t]:
+                        run += 1
+                        if run >= int(round(csf.SPONGE_CHAMBER_CONTACT_DURATION_S * csf.FPS)):
+                            latched = True
+                    else:
+                        run = 0
+                    wipe_done[t, 1 + fi] = latched
+
+        # Merge full HDF5 auxiliary labels when available (e.g. data/vision_labels_b4/batch4/<case>.npz)
+        aux_npz = (Path(aux_dir_s) / src_batch / f"{cid}.npz") if aux_dir_s else None
+        aux_json = aux_npz.with_suffix(".json") if aux_npz else None
+        has_aux = bool(aux_npz and aux_npz.is_file())
+        xyz_frame = "none"
+        old_part_ref = None
+        if has_aux:
+            with np.load(aux_npz) as z:
+                aux = {k: z[k] for k in z.files}
+            if len(aux["lid_angle"]) != T:
+                has_aux = False
+        if has_aux:
+            outcome_ok = aux["outcome_ok"].astype(bool).copy()
+            # Keep chamber_wiped check aligned with updated last-time wipe completion (put_sponge_down / stage >= 4)
+            outcome_ok[:, OUTCOME_CHECKS.index("chamber_wiped")] = (
+                ((stage == WIPE_STAGE) & (wipe_step == WIPE_STEPS.index("put_sponge_down"))) | (stage > WIPE_STAGE)
+            )
+            lid_angle = aux["lid_angle"].astype(np.float32)
+            lid_shut = aux["lid_shut"].astype(bool)
+            object_state = aux["object_state"].astype(np.int8)
+            grasped = aux["grasped"].astype(np.int8)
+            contact = aux["contact"].astype(bool)
+            object_xyz = aux["object_xyz"].astype(np.float32)
+            xyz_mask = aux["xyz_mask"].astype(bool)
+            task_flags = aux["task_flags"].astype(bool)
+            aux_valid = np.ones(T, dtype=bool)
+            if aux_json and aux_json.is_file():
+                aj = json.loads(aux_json.read_text())
+                xyz_frame = aj.get("xyz_frame", "base")
+                old_part_ref = aj.get("old_part_ref")
+                if "old_part_ref" in aj and "object_xyz" in aux:
+                    # Use exact HDF5 wipe_done from upgrade_arrays for WipeTracker ground-truth reference
+                    _, hdf5_done, _ = upgrade_arrays(
+                        {"object_xyz": aux["object_xyz"], "task_flags": aux["task_flags"], "stage": stage}, aj
+                    )
+                    wipe_done = hdf5_done
+        else:
+            outcome_ok = np.zeros((T, len(OUTCOME_CHECKS)), dtype=bool)
+            lid_angle = np.zeros(T, dtype=np.float32)
+            lid_shut = np.zeros(T, dtype=bool)
+            object_state = np.zeros((T, len(OBJECT_STATE_CLASSES)), dtype=np.int8)
+            grasped = np.zeros((T, 2), dtype=np.int8)
+            contact = np.zeros((T, len(CONTACT_NAMES)), dtype=bool)
+            object_xyz = np.zeros((T, len(VISION_OBJECTS), 3), dtype=np.float32)
+            xyz_mask = np.zeros((T, len(VISION_OBJECTS)), dtype=bool)
+            task_flags = np.zeros((T, 6), dtype=bool)
+            aux_valid = np.zeros(T, dtype=bool)
+
+        lab = dict(
+            stage=stage, progress=progress, phase=phase, outcome_ok=outcome_ok,
+            lid_angle=lid_angle, lid_shut=lid_shut, object_state=object_state,
+            grasped=grasped, contact=contact, wipe_step=wipe_step, wipe_done=wipe_done,
+            object_xyz=object_xyz, xyz_mask=xyz_mask, proprio=proprio,
+            task_flags=task_flags, aux_valid=aux_valid,
+            _info={"xyz_frame": xyz_frame, "old_part_ref": old_part_ref},
+        )
+        out = Path(out_dir_s) / dst_batch
+        out.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(out / f"{cid}.npz", **{k: v for k, v in lab.items() if not k.startswith("_")})
+        rec.update(status="ok", has_aux=has_aux, **summarize(lab))
+        (out / f"{cid}.json").write_text(json.dumps(rec, indent=1))
+    except Exception as exc:  # noqa: BLE001
+        rec["error"] = f"{type(exc).__name__}: {exc}"
+        rec["traceback"] = traceback.format_exc(limit=3)
+    rec["seconds"] = round(time.time() - t0, 1)
+    return rec
+
+
+def build_from_dataset(dataset: Path, out_dir: Path, aux_labels: Path | None, workers: int,
+                       batch_override: str | None = None) -> None:
+    info = json.loads((dataset / "meta" / "info.json").read_text())
+    conv = json.loads((dataset / "meta" / "conversion.json").read_text())
+    if int(info["total_tasks"]) != 14:
+        raise SystemExit(f"{dataset}: expected 14 tasks (v4 relabeled dataset), got {info['total_tasks']}")
+    chunks = int(info.get("chunks_size", 1000))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "meta.json").write_text(json.dumps(meta(), indent=1))
+    jobs = []
+    for em in conv["episodes_map"]:
+        ep, src_batch, cid = int(em["episode_index"]), str(em["batch"]), str(em["case"])
+        dst_batch = batch_override or src_batch
+        pq_path = dataset / info["data_path"].format(episode_chunk=ep // chunks, episode_index=ep)
+        jobs.append((str(pq_path), str(out_dir), dst_batch, src_batch, ep, cid,
+                     str(aux_labels) if aux_labels else None))
+    recs = []
+    with ProcessPoolExecutor(max_workers=workers) as ex:
+        for i, r in enumerate(ex.map(_dataset_episode_worker, jobs), 1):
+            recs.append(r)
+            if r["status"] != "ok" or i % 100 == 0 or i == len(jobs):
+                print(f"[{i}/{len(jobs)}] {r['batch']}/{r['case']}: {r['status']} aux={r.get('has_aux')} {r.get('error', '')}",
+                      flush=True)
+    bad = [r for r in recs if r["status"] != "ok"]
+    with_aux = sum(1 for r in recs if r.get("has_aux"))
+    print(f"Built {len(recs) - len(bad)}/{len(jobs)} v{LABEL_VERSION} label files ({with_aux} with full HDF5 aux) -> {out_dir}")
+    if bad:
+        raise SystemExit(f"{len(bad)} episodes failed")
+
+
 # =========================================================================== main
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -673,6 +843,12 @@ def main() -> None:
     ap.add_argument("--tmp", type=Path, default=None, help="where archives are unpacked (default: system temp)")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--upgrade", type=Path, metavar="OUT_DIR", help="add the current version's keys to older labels")
+    ap.add_argument("--from-dataset", type=Path, metavar="DATASET",
+                    help="build v3 vision labels directly from a 14-label LeRobot v2.1 dataset")
+    ap.add_argument("--aux-labels", type=Path, default=None,
+                    help="optional HDF5 vision labels dir (e.g. data/vision_labels_b4) to merge full aux targets")
+    ap.add_argument("--batch-override", default=None,
+                    help="store output labels under this batch name (e.g. val_batch4)")
     a = ap.parse_args()
     converter = a.converter or csf.default_converter()
     if a.self_test:
@@ -680,6 +856,13 @@ def main() -> None:
         return
     if a.upgrade is not None:
         upgrade(a.upgrade, a.workers)
+        return
+    if a.from_dataset is not None:
+        out_dir = a.out or a.input
+        if out_dir is None:
+            ap.error("OUT_DIR is required with --from-dataset")
+        build_from_dataset(a.from_dataset.resolve(), out_dir.resolve(),
+                           a.aux_labels.resolve() if a.aux_labels else None, a.workers, a.batch_override)
         return
     if a.input is None or a.out is None:
         ap.error("INPUT_DIR and OUT_DIR are required (or --self-test)")
