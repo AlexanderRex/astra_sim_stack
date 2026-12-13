@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import math
 from collections.abc import Callable
 from typing import Any
 
@@ -46,9 +47,9 @@ import numpy as np
 
 from astra.orchestrator.event_detectors import EventDetectors
 from astra.orchestrator.stage_classifier import StageClassifier
-from astra.orchestrator.stage_specs import StageSpec, lid_open_estimate, wipe_done
+from astra.orchestrator.stage_specs import StageSpec, lid_open_estimate, vision_stage_complete, wipe_done
 from astra.orchestrator.vision_event_classifier import VisionEventClassifier
-from astra.orchestrator.wipe_tracker import WipeTracker
+from astra.orchestrator.wipe_tracker import WipeSubstepController, WipeTracker
 from astra.types import (
     CONTROL_HZ,
     CanonicalObs,
@@ -124,9 +125,11 @@ class TaskOrchestrator:
         self.enter_prob: float = float(cfg.get("enter_prob", 0.8))
         self.stall_ticks: int = int(round(float(cfg.get("stall_seconds", 8.0)) * control_hz))
         self.max_retries: int = int(cfg.get("max_retries_per_stage", 3))
+        self.vision_driven_enabled: bool = bool(cfg.get("vision_driven", True))
         self.wipe_script = wipe_script
         self.wipe_target_count = int(wipe_target_count)
         self.wipe_tracker = WipeTracker(cfg, control_hz, float(getattr(classifier, "rate_hz", 5.0)))
+        self.wipe_controller = WipeSubstepController(cfg, control_hz)
         self.stage: Stage = Stage.LIFT_LID
         self.phase: Phase = Phase.APPROACH
         self.stage_start_tick: int = 0
@@ -158,11 +161,24 @@ class TaskOrchestrator:
         """True when the classifier reports the wipe sub-step, so WIPE_CHAMBER completes on the tracker."""
         return self.vision and bool(getattr(self.classifier, "has_wipe_steps", False))
 
+    @property
+    def vision_driven(self) -> bool:
+        """True when a live VisionEventClassifier drives forward-only stage/substep transitions."""
+        return self.vision_driven_enabled and self.vision and self.last_vision_events is not None
+
+    @property
+    def wipe_substep(self) -> str | None:
+        """Active WIPE_CHAMBER sub-step name when vision-driven wipe control is active, else None."""
+        if self.stage == Stage.WIPE_CHAMBER and self.wipe_tracking and self.vision_driven:
+            return self.wipe_controller.substep
+        return None
+
     def reset(self) -> None:
         """Episode start: stage = LIFT_LID, counters cleared, detectors and classifier reset."""
         self.detectors.reset()
         self.classifier.reset()
         self.wipe_tracker = WipeTracker(self.cfg, self.control_hz, float(getattr(self.classifier, "rate_hz", 5.0)))
+        self.wipe_controller = WipeSubstepController(self.cfg, self.control_hz)
         self.stage = Stage.LIFT_LID
         self.phase = Phase.APPROACH
         self.stage_start_tick = 0
@@ -231,6 +247,14 @@ class TaskOrchestrator:
             for step in self.wipe_tracker.update(self.last_vision_events):
                 log.info("tick %d (%.1f s): wipe sub-step %s done, remaining %s", tick, tick / self.control_hz,
                          step, self.wipe_tracker.remaining)
+            if self.vision_driven:
+                switch_reason = self.wipe_controller.update(obs, ev, self.last_vision_events, self.wipe_tracker)
+                if switch_reason:
+                    self.last_reason = switch_reason
+                    self.transitions.append((tick, f"wipe:{self.wipe_controller.substep}", self.stage.name,
+                                             switch_reason))
+                    log.info("tick %d (%.1f s): WIPE_CHAMBER prompt -> %r (%s)", tick, tick / self.control_hz,
+                             self.wipe_controller.prompt, switch_reason)
         self._update_stage_context(obs, ev, pred)
         self._update_phase(ev, pred)
         spec = self.specs[int(self.stage)]
@@ -241,6 +265,20 @@ class TaskOrchestrator:
             self.in_script = False
             self.script_done = True
             return self._emit(OrchestratorEvent.EXIT_SCRIPT, ev, "scripted wipe finished")
+
+        # Vision-driven mode: stages 1, 2, 3, 5, 6 proceed strictly forward via the vision classifier
+        # with no stage time limits; Stage 4 manages sponge pickup/drop recovery and per-side budgets
+        # internally via WipeSubstepController and advances to Stage 5 only after all 5 sides are wiped.
+        if self.vision_driven:
+            assert self.last_vision_events is not None
+            done = vision_stage_complete(self.stage, pred, self.last_vision_events, self.context)
+            self.hold_counter = self.hold_counter + 1 if done else 0
+            in_stage_s = (tick - self.stage_start_tick) / self.control_hz
+            if self.hold_counter >= self.debounce_ticks and in_stage_s >= spec.min_dwell_s:
+                keep = not spec.ends_with_release
+                event = self._advance(keep_queue=keep)
+                return self._emit(event, ev, "stage complete (vision)")
+            return self._output(OrchestratorEvent.NONE, ev)
 
         # failures → retry (also leaves the script)
         reason = spec.failure(ev, pred, self.context) if spec.failure is not None else None
@@ -288,10 +326,15 @@ class TaskOrchestrator:
 
     def _output(self, event: OrchestratorEvent, ev: EventState) -> OrchestratorOutput:
         idx = min(int(self.stage), len(self.specs) - 1)
+        prompt = (
+            self.wipe_controller.prompt
+            if self.stage == Stage.WIPE_CHAMBER and self.wipe_tracking and self.vision_driven
+            else self.specs[idx].prompt
+        )
         return OrchestratorOutput(
             stage=self.stage,
             phase=self.phase,
-            prompt=self.specs[idx].prompt,
+            prompt=prompt,
             event=event,
             retries=self.retries[idx],
             active_arm=ev.active_arm,
@@ -313,7 +356,8 @@ class TaskOrchestrator:
             "enter_prob": self.enter_prob,
             "wipe_target_count": self.wipe_target_count,
             "wipe_tracking": self.wipe_tracking,
-            "wipe_all_done": self.wipe_tracker.all_done,
+            "wipe_all_done": self.wipe_tracker.all_faces_done,
+            "wipe_ready_for_next_stage": self.wipe_controller.ready_for_next_stage,
             "wipe_script": self.wipe_script,
             "carry_arm": carry_arm,
             "carry_start_z": None,
@@ -351,6 +395,7 @@ class TaskOrchestrator:
             self.detectors.disable_lid_tracking()
         if self.stage == Stage.WIPE_CHAMBER:
             self.detectors.start_wipe_count()
+            self.wipe_controller.reset()
         else:
             self.detectors.stop_wipe_count()
 
@@ -407,7 +452,7 @@ class TaskOrchestrator:
         Needs the classifier: without it progress is unknown and this is always False. While the
         scripted wipe runs, its own timing applies and this is False too.
         """
-        if not self.vision or self.in_script:
+        if not self.vision or self.in_script or self.stall_ticks <= 0:
             return False
         if pred.progress > self.best_progress + 0.01:
             self.best_progress = pred.progress
@@ -415,10 +460,13 @@ class TaskOrchestrator:
         return tick - max(self.best_progress_tick, self.attempt_start_tick) >= self.stall_ticks
 
     def _budget_left_s(self, tick: int) -> float:
-        """Remaining budget of the current attempt in seconds (negative when exceeded)."""
+        """Remaining budget of the current attempt in seconds (negative when exceeded; inf if unlimited)."""
         if self.stage == Stage.DONE:
             return 0.0
-        return self.specs[int(self.stage)].budget_s - (tick - self.attempt_start_tick) / self.control_hz
+        budget = self.specs[int(self.stage)].budget_s
+        if not math.isfinite(budget) or budget <= 0.0:
+            return math.inf
+        return budget - (tick - self.attempt_start_tick) / self.control_hz
 
     def _ready_for_script(self, ev: EventState) -> bool:
         """WIPE_CHAMBER hand-over: sponge held and pressed on a surface (contact proxy)."""
@@ -445,7 +493,8 @@ class TaskOrchestrator:
         ctx = self.context
         ctx["vision"] = self.vision
         ctx["wipe_tracking"] = self.wipe_tracking
-        ctx["wipe_all_done"] = self.wipe_tracker.all_done
+        ctx["wipe_all_done"] = self.wipe_tracker.all_faces_done
+        ctx["wipe_ready_for_next_stage"] = self.wipe_controller.ready_for_next_stage
         pos = np.asarray(obs.eef_base_pos, dtype=np.float64)
         for i in (0, 1):
             if ev.grasp[i]:

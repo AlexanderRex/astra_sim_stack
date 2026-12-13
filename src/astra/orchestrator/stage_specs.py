@@ -54,11 +54,12 @@ then retries), else None.
 from __future__ import annotations
 
 import copy
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from astra.types import LID_OPEN_SIM_TH, EventState, Stage, StagePrediction
+from astra.types import LID_OPEN_SIM_TH, CheckResult, EventState, Stage, StagePrediction, VisionEvents
 
 # Signature of a completion predicate: (events, prediction, stage context) → done?
 CompletionPredicate = Callable[[EventState, StagePrediction, dict[str, Any]], bool]
@@ -101,6 +102,38 @@ def _vision_ok(ctx: dict[str, Any], pred: StagePrediction, next_stage: int | Non
     if pred.scene_ok >= th:
         return True
     return next_stage is not None and next_stage < len(pred.stage_probs) and float(pred.stage_probs[next_stage]) >= th
+
+
+def vision_stage_complete(
+    stage: Stage,
+    pred: StagePrediction,
+    events: VisionEvents,
+    ctx: dict[str, Any],
+) -> bool:
+    """Vision-classifier-only forward completion predicate for Stages 1..6.
+
+    - Stages 1, 2, 3, 5, 6 proceed strictly forward to ``stage + 1`` when the vision classifier's
+      debounced outcome check succeeds or its stage head confidently predicts ``stage + 1``
+      (Stage 1 also checks ``lid_open >= lid_open_target`` when using the outcome check so the
+      hinged lid has cleared its balance point).
+    - Stage 4 (``WIPE_CHAMBER``) proceeds to Stage 5 ONLY after ``WipeTracker`` marks all five
+      chamber sides (four walls + floor) done AND the sponge has been put down on the table.
+    """
+    if stage == Stage.DONE:
+        return False
+    idx = int(stage)
+    th = float(ctx.get("enter_prob", _c(ctx, "enter_prob")))
+    next_idx = idx + 1
+    next_p = float(pred.stage_probs[next_idx]) if next_idx < len(pred.stage_probs) else 0.0
+    check_ok = idx < len(events.checks) and events.checks[idx] == CheckResult.SUCCESS
+
+    if stage == Stage.LIFT_LID:
+        if next_p >= th:
+            return True
+        return check_ok and float(pred.lid_open) >= _c(ctx, "lid_open_target")
+    if stage == Stage.WIPE_CHAMBER:
+        return bool(ctx.get("wipe_all_done")) and bool(ctx.get("wipe_ready_for_next_stage"))
+    return check_ok or next_p >= th
 
 
 def _empty_or_drop(ev: EventState, ctx: dict[str, Any], what: str) -> str | None:
@@ -475,22 +508,27 @@ def build_stage_specs(cfg: dict[str, Any]) -> list[StageSpec]:
         ValueError: a list does not have 6 entries.
     """
     specs = [copy.copy(s) for s in STAGE_SPECS]
+    has_budgets_key = "stage_budget_s" in cfg
     budgets = cfg.get("stage_budget_s")
     dwells = cfg.get("min_dwell_s")
     for name, values in (("stage_budget_s", budgets), ("min_dwell_s", dwells)):
         if values is not None and len(values) != len(specs):
             raise ValueError(f"orchestrator.{name} needs {len(specs)} values, got {len(values)}")
-    if budgets is not None:
+    if has_budgets_key and budgets is None:
+        for spec in specs:
+            spec.budget_s = math.inf
+    elif budgets is not None:
         for spec, b in zip(specs, budgets):
-            spec.budget_s = float(b)
+            spec.budget_s = math.inf if (b is None or float(b) <= 0.0) else float(b)
     if dwells is not None:
         for spec, d in zip(specs, dwells):
             spec.min_dwell_s = float(d)
     total = cfg.get("total_budget_s")
     if total is not None:
-        s_sum = sum(spec.budget_s for spec in specs)
+        finite = [spec for spec in specs if math.isfinite(spec.budget_s)]
+        s_sum = sum(spec.budget_s for spec in finite)
         if s_sum > float(total) > 0:
             k = float(total) / s_sum
-            for spec in specs:
+            for spec in finite:
                 spec.budget_s *= k
     return specs

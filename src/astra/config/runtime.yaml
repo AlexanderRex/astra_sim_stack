@@ -31,12 +31,15 @@ adapter:
 
 orchestrator:
   enabled: true                      # false = single policy without stage conditioning
+  vision_driven: true                # vision event classifier drives forward-only stage/substep transitions
   debounce_ticks: 12                 # agreement needed before an advance (~0.25 s)
   enter_prob: 0.8                    # classifier probability for the next stage
-  stall_seconds: 8.0                 # no progress increase for this long → retry
+  stall_seconds: 0.0                 # 0 = disabled (dependent stages wait for vision confirmation)
   max_retries_per_stage: 3
   total_budget_s: 880.0              # all stages with retries (episode limit is 900 s)
-  stage_budget_s: [35, 30, 30, 70, 50, 45]   # median demo duration × 1.4 (placeholder)
+  # Dependent stages (1, 2, 3, 5, 6 and overall stage 4) have no stage time limit; set a 6-element
+  # list only when explicit per-stage retry budgets are desired (e.g. legacy non-vision fallback).
+  stage_budget_s: null
   min_dwell_s: [4, 3, 3, 8, 5, 4]            # 0.5 × shortest demo duration (placeholder)
   # Hinged lid (Lid001_joint, normalized 0 closed … 1 open = 90°); sim: open >= 0.4, closed <= 0.005
   lid_open_target: 0.55              # stage 1: estimated angle needed (≈ 50°, margin over 0.4)
@@ -55,6 +58,13 @@ orchestrator:
   wipe_face_dwell_s: 1.0             # continuous touching per face (sim: 0.5 s; shorter dwells let wrong-face guesses through)
   wipe_pickup_prob: 0.8              # sponge "in_hand" probability for the pickup ...
   wipe_pickup_frames: 3              # ... on this many classifier results in a row (5 Hz)
+  wipe_drop_prob: 0.25               # sponge "in_hand" probability at or below this counts as dropped / released
+  wipe_drop_frames: 2                # consecutive classifier results (5 Hz) before switching to pickup / put-down
+  # Per-side wipe budget in seconds (excludes "Pick up the sponge in chamber" recovery time).
+  # Accepts either a single number for all 5 sides or a per-face map
+  # ({wall_x_neg: 15.0, wall_x_pos: 15.0, wall_y_neg: 15.0, wall_y_pos: 15.0, floor: 15.0}).
+  wipe_side_budget_s: 15.0
+  wipe_chamber_ref: [-0.52236, -0.24907, 0.98940]   # chamber cavity reference center in world frame (m)
 
 vision_classifier:                   # decision layer; window and rate come from the checkpoint's meta.json
   check_low: 0.2                     # calibrated outcome probability at or below this → failure
