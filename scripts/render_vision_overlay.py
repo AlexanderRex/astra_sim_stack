@@ -34,7 +34,7 @@ for _p in (ROOT / "src", ROOT / "third_party" / "task_repo"):   # astra.schema i
 import cv2  # noqa: E402
 
 from astra.orchestrator.vision_event_classifier import VisionEventClassifier  # noqa: E402
-from astra.orchestrator.wipe_tracker import SPONGE_IN_HAND, SUBSTEPS, WipeTracker  # noqa: E402
+from astra.orchestrator.wipe_tracker import SPONGE_CHAMBER_CONTACT, SPONGE_IN_HAND, SUBSTEPS, WipeTracker  # noqa: E402
 from astra.types import OBJECT_STATE_CLASSES, WIPE_STEPS, Phase, Stage  # noqa: E402
 from astra.vision.dataset import FrameCache, episode_jobs, frame_steps  # noqa: E402
 from astra.vision.evaluate import evaluate_runtime  # noqa: E402
@@ -84,11 +84,16 @@ def replay_tracker(stage: np.ndarray, probs: dict, rate_hz: float, tail_s: float
     if frames.size == 0:
         return done
     in_hand = probs["object_state"][:, list(OBJECT_STATE_CLASSES).index("sponge"), SPONGE_IN_HAND]
+    contact = (
+        probs["contact"][:, SPONGE_CHAMBER_CONTACT]
+        if "contact" in probs
+        else np.ones(len(stage), dtype=np.float32)
+    )
     tr = WipeTracker(None, control_hz=rate_hz, rate_hz=rate_hz)
     end = min(len(stage), int(frames[-1]) + 1 + round(tail_s * rate_hz))
     for k in range(len(stage)):
         if frames[0] <= k < end:
-            tr.update_probs(k, probs["wipe_step"][k], float(in_hand[k]))
+            tr.update_probs(k, probs["wipe_step"][k], float(in_hand[k]), float(contact[k]))
         done[k] = [tr.done[s] for s in SUBSTEPS]
     return done
 

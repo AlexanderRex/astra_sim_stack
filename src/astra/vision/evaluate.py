@@ -56,7 +56,7 @@ from astra.orchestrator.vision_event_classifier import (
     _softmax,
     three_way,
 )
-from astra.orchestrator.wipe_tracker import SPONGE_IN_HAND, SUBSTEPS, WipeTracker
+from astra.orchestrator.wipe_tracker import SPONGE_CHAMBER_CONTACT, SPONGE_IN_HAND, SUBSTEPS, WipeTracker
 from astra.types import (
     CONTACT_NAMES,
     OBJECT_STATE_CLASSES,
@@ -436,6 +436,11 @@ def wipe_tracker_metrics(res: EvalResult, rate_hz: float, tracker_cfg: dict[str,
     stage, done = res.labels["stage"], res.labels["wipe_done"].astype(bool)
     pw = res.probs["wipe_step"]
     in_hand = res.probs["object_state"][:, list(OBJECT_STATE_CLASSES).index("sponge"), SPONGE_IN_HAND]
+    contact = (
+        res.probs["contact"][:, SPONGE_CHAMBER_CONTACT]
+        if "contact" in res.probs
+        else np.ones(len(pw), dtype=np.float32)
+    )
     per: dict[str, dict[str, list]] = {s: {"lat": [], "early": [], "missed": []} for s in (*SUBSTEPS, "all")}
     seqs = 0
     for a, b in res.bounds:
@@ -447,7 +452,7 @@ def wipe_tracker_metrics(res: EvalResult, rate_hz: float, tracker_cfg: dict[str,
         got: dict[str, int] = {}
         end = min(b, int(frames[-1]) + 1 + round(tail_s * rate_hz))
         for k in range(int(frames[0]), end):
-            for step in tr.update_probs(k, pw[k], float(in_hand[k])):
+            for step in tr.update_probs(k, pw[k], float(in_hand[k]), float(contact[k])):
                 got[step] = k
             if tr.all_done and "all" not in got:
                 got["all"] = k

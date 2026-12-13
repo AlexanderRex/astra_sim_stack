@@ -4,21 +4,30 @@ from __future__ import annotations
 
 import numpy as np
 
-from astra.orchestrator.wipe_tracker import SUBSTEPS, WipeTracker
+from astra.orchestrator.wipe_tracker import SPONGE_CHAMBER_CONTACT, SUBSTEPS, WipeTracker
 from astra.types import WIPE_FACES, WIPE_STEPS, CheckResult, VisionEvents
 
 HZ = 50.0          # control ticks per second; the classifier runs every 10 ticks (5 Hz)
 CFG = {"wipe_face_dwell_s": 0.6}   # 3 results at 5 Hz (the default is longer)
 
 
-def events(tick: int, step: str = "none", p: float = 0.9, in_hand: float = 0.0, head: bool = True) -> VisionEvents:
+def events(
+    tick: int,
+    step: str = "none",
+    p: float = 0.9,
+    in_hand: float = 0.0,
+    contact: float = 1.0,
+    head: bool = True,
+) -> VisionEvents:
     probs = np.full(len(WIPE_STEPS), (1.0 - p) / (len(WIPE_STEPS) - 1), np.float32)
     probs[WIPE_STEPS.index(step)] = p
     sponge = np.array([1.0 - in_hand, in_hand, 0.0, 0.0], np.float32)
+    cprobs = np.zeros(3, np.float32)
+    cprobs[SPONGE_CHAMBER_CONTACT] = contact
     return VisionEvents(
         object_state_probs={"old_part": np.full(4, 0.25), "replacement_part": np.full(4, 0.25), "sponge": sponge},
         object_xyz=np.zeros((8, 3)), object_visible=np.ones(8), grasped_probs=np.zeros((2, 9)),
-        contact_probs=np.zeros(3), checks=(CheckResult.UNKNOWN,) * 6, tick=tick,
+        contact_probs=cprobs, checks=(CheckResult.UNKNOWN,) * 6, tick=tick,
         wipe_step_probs=probs if head else None)
 
 
@@ -76,3 +85,23 @@ def test_each_result_counts_once_and_old_checkpoints_are_ignored():
 def test_faces_follow_the_task_order():
     assert WIPE_FACES == ("wall_x_neg", "wall_x_pos", "wall_y_neg", "wall_y_pos", "floor")
     assert SUBSTEPS == ("sponge_pickup_table", *WIPE_FACES)
+
+
+def test_face_requires_sponge_chamber_contact():
+    tr = WipeTracker(CFG, HZ)
+    # Approach / transit frames with high face prob but no sponge_chamber contact must not trigger dwell
+    assert feed(tr, ["wall_x_pos"] * 5, contact=0.1) == []
+    assert not tr.done["wall_x_pos"]
+    # Contact breaks after 2 frames, resetting dwell timer
+    assert feed(tr, ["wall_x_pos"] * 2, start=50, contact=0.9) == []
+    assert feed(tr, ["wall_x_pos"], start=70, contact=0.2) == []
+    assert feed(tr, ["wall_x_pos"] * 2, start=80, contact=0.9) == []
+    assert not tr.done["wall_x_pos"]
+    # Third consecutive contact frame completes the face
+    assert feed(tr, ["wall_x_pos"], start=100, contact=0.9) == ["sponge_pickup_table", "wall_x_pos"]
+    assert tr.done_tick["wall_x_pos"] == 100
+
+
+def test_contact_gate_can_be_disabled():
+    tr = WipeTracker({**CFG, "wipe_contact_prob": 0.0}, HZ)
+    assert feed(tr, ["floor"] * 3, contact=0.0) == ["sponge_pickup_table", "floor"]

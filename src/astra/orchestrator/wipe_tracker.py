@@ -12,16 +12,18 @@ Rules per classifier result (5 Hz):
     sponge_pickup  done when the sponge is seen in hand (``object_state_probs["sponge"]`` "in_hand"
                    ≥ ``wipe_pickup_prob``) on ``wipe_pickup_frames`` results in a row, or when any face is
                    done (a face cannot be wiped without the sponge).
-    each face      done when its probability stays ≥ ``wipe_step_prob`` for ≥ ``wipe_face_dwell_s`` without
-                   a gap (each result stands for one classifier period). The task's own timer also restarts
+    each face      done when its probability stays ≥ ``wipe_step_prob`` AND ``contact_probs["sponge_chamber"]``
+                   stays ≥ ``wipe_contact_prob`` for ≥ ``wipe_face_dwell_s`` without a gap (each result stands
+                   for one classifier period). The contact gate prevents approach/transit frames from starting
+                   the dwell timer before the sponge touches the chamber. The task's own timer also restarts
                    when contact breaks; the dwell is set above its 0.5 s for margin.
 Done sub-steps stay done for the whole episode, also across retries of the stage: the task latches its
 points too. ``reset()`` at episode start.
 
 Inputs:  ``VisionEvents`` of each new classifier result, while the orchestrator is in WIPE_CHAMBER.
 Outputs: ``done`` per sub-step, ``all_done``, ``remaining``, ``done_tick``.
-Config:  ``runtime.yaml: orchestrator`` keys ``wipe_step_prob``, ``wipe_face_dwell_s``, ``wipe_pickup_prob``,
-         ``wipe_pickup_frames``.
+Config:  ``runtime.yaml: orchestrator`` keys ``wipe_step_prob``, ``wipe_contact_prob``, ``wipe_face_dwell_s``,
+         ``wipe_pickup_prob``, ``wipe_pickup_frames``.
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ import logging
 from typing import Any
 
 from astra.types import (
+    CONTACT_NAMES,
     CONTROL_HZ,
     OBJECT_STATE_CLASSES,
     WIPE_FACES,
@@ -41,8 +44,10 @@ log = logging.getLogger(__name__)
 
 SUBSTEPS: tuple[str, ...] = ("sponge_pickup_table", *WIPE_FACES)  # initial table pickup, then the five faces
 SPONGE_IN_HAND = OBJECT_STATE_CLASSES["sponge"].index("in_hand")
+SPONGE_CHAMBER_CONTACT = CONTACT_NAMES.index("sponge_chamber")
 DEFAULTS: dict[str, float] = {
     "wipe_step_prob": 0.7,
+    "wipe_contact_prob": 0.5,
     "wipe_face_dwell_s": 1.0,
     "wipe_pickup_prob": 0.8,
     "wipe_pickup_frames": 3,
@@ -54,6 +59,7 @@ class WipeTracker:
 
     Attributes:
         step_prob: face probability that counts as touching that face.
+        contact_prob: ``sponge_chamber`` contact probability required for face dwell (0 disables gate).
         face_dwell_s: continuous touching needed for a face.
         pickup_prob / pickup_frames: sponge-in-hand probability and results in a row for the pickup.
         control_hz: tick rate (ticks → seconds).
@@ -68,6 +74,7 @@ class WipeTracker:
     def __init__(self, cfg: dict[str, Any] | None = None, control_hz: float = CONTROL_HZ, rate_hz: float = 5.0) -> None:
         c = {**DEFAULTS, **{k: v for k, v in (cfg or {}).items() if k in DEFAULTS}}
         self.step_prob = float(c["wipe_step_prob"])
+        self.contact_prob = float(c["wipe_contact_prob"])
         self.face_dwell_s = float(c["wipe_face_dwell_s"])
         self.pickup_prob = float(c["wipe_pickup_prob"])
         self.pickup_frames = max(1, int(c["wipe_pickup_frames"]))
@@ -107,18 +114,31 @@ class WipeTracker:
             return []
         sponge = events.object_state_probs.get("sponge")
         in_hand = float(sponge[SPONGE_IN_HAND]) if sponge is not None else 0.0
-        return self.update_probs(int(events.tick), events.wipe_step_probs, in_hand)
+        contact = events.contact_probs
+        sponge_contact = (
+            float(contact[SPONGE_CHAMBER_CONTACT])
+            if contact is not None and len(contact) > SPONGE_CHAMBER_CONTACT
+            else 0.0
+        )
+        return self.update_probs(int(events.tick), events.wipe_step_probs, in_hand, sponge_contact)
 
-    def update_probs(self, tick: int, wipe_step_probs: Any, sponge_in_hand: float) -> list[str]:
-        """``update`` on plain values: sub-step probabilities (9,) and P(sponge in hand) at ``tick``."""
+    def update_probs(
+        self,
+        tick: int,
+        wipe_step_probs: Any,
+        sponge_in_hand: float,
+        sponge_contact: float = 1.0,
+    ) -> list[str]:
+        """``update`` on plain values: sub-step probabilities (9,), P(sponge in hand), and P(sponge_chamber contact)."""
         self.last_tick = tick
         p = wipe_step_probs
         new: list[str] = []
         self.pickup_run = self.pickup_run + 1 if sponge_in_hand >= self.pickup_prob else 0
         if self.pickup_run >= self.pickup_frames:
             self._mark("sponge_pickup_table", tick, new)
+        in_contact = sponge_contact >= self.contact_prob
         for face in WIPE_FACES:
-            if float(p[WIPE_STEPS.index(face)]) < self.step_prob:
+            if not in_contact or float(p[WIPE_STEPS.index(face)]) < self.step_prob:
                 self.run_start[face] = None
                 continue
             start = self.run_start[face]

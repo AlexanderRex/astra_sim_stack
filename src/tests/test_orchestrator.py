@@ -248,14 +248,15 @@ class FakeVision:
         from astra.types import WIPE_STEPS, CheckResult, VisionEvents
 
         if tick % 10 == 0 or self.last_events is None:
-            p = np.full(7, 0.01, np.float32)
+            p = np.full(len(WIPE_STEPS), 0.01, np.float32)
             p[WIPE_STEPS.index(self.step)] = 0.94
             sponge = np.array([1 - self.in_hand, self.in_hand, 0, 0], np.float32)
+            contact = np.array([0.95 if self.step != "none" else 0.0, 0.0, 0.0], np.float32)
             self.last_events = VisionEvents(
                 object_state_probs={"old_part": np.full(4, 0.25), "replacement_part": np.full(4, 0.25),
                                     "sponge": sponge},
                 object_xyz=np.zeros((8, 3)), object_visible=np.ones(8), grasped_probs=np.zeros((2, 9)),
-                contact_probs=np.zeros(3), checks=(CheckResult.UNKNOWN,) * 6, tick=tick, wipe_step_probs=p)
+                contact_probs=contact, checks=(CheckResult.UNKNOWN,) * 6, tick=tick, wipe_step_probs=p)
         return StagePrediction(stage_probs=np.full(7, 1 / 7), phase_probs=np.full(5, 0.2),
                                progress=min(1.0, tick / 5000), scene_ok=0.5)
 

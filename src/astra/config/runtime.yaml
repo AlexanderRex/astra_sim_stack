@@ -51,6 +51,7 @@ orchestrator:
   extract_lift_m: 0.10               # stage 2: part lifted this far since the grasp
   # WIPE_CHAMBER sub-steps (vision event classifier): sponge pickup + walls x-, x+, y-, y+ + floor, any order
   wipe_step_prob: 0.7                # sub-step probability that counts as touching that face
+  wipe_contact_prob: 0.5             # sponge_chamber contact probability required for face dwell (0 disables gate)
   wipe_face_dwell_s: 1.0             # continuous touching per face (sim: 0.5 s; shorter dwells let wrong-face guesses through)
   wipe_pickup_prob: 0.8              # sponge "in_hand" probability for the pickup ...
   wipe_pickup_frames: 3              # ... on this many classifier results in a row (5 Hz)
