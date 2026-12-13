@@ -9,7 +9,13 @@ from scipy.spatial.transform import Rotation
 
 from astra.perception.localization import _table
 from astra.perception.view_search import ViewSearch
-from stage1_rgb_push import LID_STOP_VIEW_DEGREES, LidPushPolicy, closed_lid_anchor, raised_lid_angle
+from stage1_rgb_push import (
+    LID_STOP_VIEW_DEGREES,
+    PANEL_RECOVERY_MIN_DEGREES,
+    LidPushPolicy,
+    closed_lid_anchor,
+    raised_lid_angle,
+)
 from stage2_extract import (
     DISK_Z,
     EXTRACTION_START_DISTANCE,
@@ -72,10 +78,10 @@ class ServiceWorkbench(BasePolicy):
             center, yaw = prior
             return np.r_[motion.relative_xy(center[:2]), center[2]], yaw - motion.yaw
 
-        def raise_partly_open_lid(folder, motion, minimum_degrees, *, stalled_sweep=False, view=None):
+        def raise_partly_open_lid(folder, motion, minimum_degrees, *, view=None):
             if view is None:
                 view = self.opener.observed_open_lid(*motion.head())
-            panel_minimum = np.deg2rad(50. if stalled_sweep else 78.)
+            panel_minimum = np.deg2rad(PANEL_RECOVERY_MIN_DEGREES)
             if view is not None and panel_minimum <= view[2] < np.deg2rad(minimum_degrees):
                 # The handle is already high. Use the standalone opening
                 # controller's shorter stroke against the panel itself.
@@ -92,19 +98,44 @@ class ServiceWorkbench(BasePolicy):
             return open_chamber(folder / "raise_partly_open_lid", allow_open_rim=True,
                                 minimum_degrees=minimum_degrees)
 
+        def partial_panel_view(motion, minimum_degrees):
+            def see_panel():
+                rgb, camera = motion.head()
+                view = self.opener.observed_open_lid(rgb, camera)
+                if view is None or not np.deg2rad(PANEL_RECOVERY_MIN_DEGREES) <= view[2] < np.deg2rad(minimum_degrees):
+                    return None
+                disk = find_open_disk(rgb, camera, view[:2])
+                if disk is None or np.linalg.norm(disk[0][:2] - view[0][:2]) > .055:
+                    return None
+                return disk[0], disk[1], view[2]
+
+            first = see_panel()
+            if first is None or not motion.hold(8):
+                return None
+            settled = see_panel()
+            if settled is not None and np.linalg.norm(settled[0][:2] - first[0][:2]) <= .055:
+                return settled
+            return None
+
         def open_chamber(folder, *, part_required=True, allow_open_rim=False, minimum_degrees=LID_STOP_VIEW_DEGREES):
-            attempts = ((-.018, 0.), (.024, .020), (-.035, -.020))
+            nonlocal pending_panel_view
             if part_required and not allow_open_rim:
-                attempts += ((.015, .016),)
+                # The third path catches farther inside the right handle.
+                # The outer edge can let the fingers slide off as the lid rises.
+                attempts = ((-.018, 0.), (-.035, -.020), (-.046, .058), (.015, .016))
+            else:
+                attempts = ((-.018, 0.), (.024, .020), (-.035, -.020))
             completed_push = False
             for attempt, (depth, lateral) in enumerate(attempts):
+                pending_panel_view = None
                 report_path = folder if attempt == 0 else folder / f"attempt_{attempt + 1}"
                 use_left = attempt == 3
-                stand_off = .04 if attempt == 2 and part_required and not allow_open_rim else 0.
+                vertical_entry = attempt == 1 and part_required and not allow_open_rim
+                stand_off = .04 if vertical_entry else 0.
                 options = {**config, "save_path": str(report_path),
                            "lid_push_contact_depth_m": depth, "lid_push_handle_lateral_m": lateral,
                            "lid_push_stand_off_m": stand_off,
-                           "lid_push_lift_before_advancing": attempt == 2 and part_required and not allow_open_rim,
+                           "lid_push_lift_before_advancing": vertical_entry,
                            "lid_push_use_left": use_left,
                            "lid_push_part_present": part_required,
                            "lid_push_check_existing_open_degrees": minimum_degrees if completed_push and part_required else None,
@@ -127,8 +158,7 @@ class ServiceWorkbench(BasePolicy):
                     if observed or motion.finished:
                         return observed, motion.finished
                     if part_required and not allow_open_rim and pending_panel_view is not None:
-                        return raise_partly_open_lid(folder, motion, minimum_degrees, stalled_sweep=True,
-                                                    view=pending_panel_view)
+                        return raise_partly_open_lid(folder, motion, minimum_degrees, view=pending_panel_view)
                     if (part_required and not allow_open_rim
                             and partly_open_with_part(motion, minimum_degrees)):
                         return raise_partly_open_lid(folder, motion, minimum_degrees)
@@ -137,26 +167,17 @@ class ServiceWorkbench(BasePolicy):
                 completed_push = completed_push or pushed_now
 
                 motion = WorkcellMotion(env, env.observation, grippers=(-1., -1.))
-                if part_required and not allow_open_rim and not pushed_now:
-                    wrist = motion.arm_poses()[self.opener.active_arm]
-                    if wrist[0] <= .28 and wrist[2] >= 1.32:
-                        view = self.opener.observed_open_lid(*motion.head())
-                        if view is not None and np.deg2rad(50.) <= view[2] < np.deg2rad(minimum_degrees):
-                            # Keep the partial opening in sight before the
-                            # extra retreat can carry the chamber out of view.
-                            if not motion.hold(8):
-                                return False, motion.finished
-                            settled = self.opener.observed_open_lid(*motion.head())
-                            if (settled is not None and np.deg2rad(50.) <= settled[2] < np.deg2rad(minimum_degrees)
-                                    and np.linalg.norm(settled[0][:2] - view[0][:2]) <= .055):
-                                return raise_partly_open_lid(folder, motion, minimum_degrees,
-                                                            stalled_sweep=True, view=settled)
-                if not withdraw_opening_wrist(motion, arm=self.opener.active_arm, prepare_extraction=part_required):
+                if not withdraw_opening_wrist(
+                    motion, arm=self.opener.active_arm, prepare_extraction=part_required,
+                    panel_recovery_degrees=minimum_degrees if part_required and not allow_open_rim else None,
+                ):
                     return False, motion.finished
+                if pending_panel_view is not None:
+                    return raise_partly_open_lid(folder, motion, minimum_degrees, view=pending_panel_view)
                 prior = landmark_after_retreat(motion, self.opener.chamber_view)
                 if (part_required and not allow_open_rim
                         and partly_open_with_part(motion, minimum_degrees, prior=prior)):
-                    return raise_partly_open_lid(folder, motion, minimum_degrees, stalled_sweep=not pushed_now)
+                    return raise_partly_open_lid(folder, motion, minimum_degrees)
                 if motion.finished:
                     return False, True
                 if face_open_chamber(motion, part_required=part_required, prior=prior,
@@ -165,14 +186,14 @@ class ServiceWorkbench(BasePolicy):
                 if motion.finished:
                     return False, True
                 if part_required and not allow_open_rim and pending_panel_view is not None:
-                    return raise_partly_open_lid(folder, motion, minimum_degrees, stalled_sweep=True,
-                                                view=pending_panel_view)
+                    return raise_partly_open_lid(folder, motion, minimum_degrees, view=pending_panel_view)
                 if part_required and not allow_open_rim and partly_open_with_part(motion, minimum_degrees):
                     return raise_partly_open_lid(folder, motion, minimum_degrees)
                 print(f"Opening attempt {attempt + 1} did not leave a clear chamber", flush=True)
             return False, False
 
-        def withdraw_opening_wrist(motion, arm=1, *, prepare_extraction=False):
+        def withdraw_opening_wrist(motion, arm=1, *, prepare_extraction=False, panel_recovery_degrees=None):
+            nonlocal pending_panel_view
             wrist = motion.arm_poses()[arm]
             # Changing hand orientation at the rim sweeps the fingers into
             # the chamber. Retract the hand without rotating it first.
@@ -202,6 +223,14 @@ class ServiceWorkbench(BasePolicy):
                     outboard = measured[0] <= .38 and side * measured[1] >= .41
                     if not outboard:
                         return False
+            if panel_recovery_degrees is not None:
+                actual = motion.arm_poses()[arm]
+                if actual[0] <= .32 or outboard:
+                    # The lid can still be falling after a completed handle
+                    # sweep. Use the clear close view before retreating.
+                    pending_panel_view = partial_panel_view(motion, panel_recovery_degrees)
+                    if pending_panel_view is not None:
+                        return True
             # Clear the table before changing heading.
             motion.start_tracking()
             retreat_speed = -.14 if prepare_extraction else -.17
@@ -314,8 +343,10 @@ class ServiceWorkbench(BasePolicy):
                         opening_checks.append({"initial_deg": float(np.rad2deg(angle)),
                                                "required_deg": float(minimum_degrees), "contents_visible": True})
                         motion.action[0, 16:] = 0.
-                        if motion.hold(16) and part_required and angle >= np.deg2rad(50.):
-                            pending_panel_view = disk, yaw, angle
+                        if motion.hold(16) and part_required and angle >= np.deg2rad(PANEL_RECOVERY_MIN_DEGREES):
+                            confirmed = self.opener.observed_open_lid(*motion.head())
+                            if confirmed is not None and np.linalg.norm(confirmed[0][:2] - disk[:2]) <= .055:
+                                pending_panel_view = confirmed
                         break
                     if angle is not None and angle >= minimum_angle and stance_ready:
                         motion.action[0, 16:] = 0.
@@ -342,7 +373,7 @@ class ServiceWorkbench(BasePolicy):
                                     return True
                             elif part_required:
                                 # Re-raise the lid while it is still accessible.
-                                if settled >= np.deg2rad(50.):
+                                if settled >= np.deg2rad(PANEL_RECOVERY_MIN_DEGREES):
                                     pending_panel_view = seen, ready[1], settled
                                 break
                     # A near-vertical lid can extend above the head image.
@@ -361,8 +392,12 @@ class ServiceWorkbench(BasePolicy):
                     # Stop steering toward a stale landmark. Reacquire
                     # the table before making another approach.
                     prior = None
-                prior = view_landmark(rgb, camera, prior, rim)
-                close_to_rim = part_required and prior is not None and prior[0][0] < .69
+                # A near-side rim can project onto a different edge as the
+                # wrist withdraws. Keep the disk-confirmed frame when visible.
+                prior = visible if visible is not None else view_landmark(rgb, camera, prior, rim)
+                close_to_rim = (part_required and prior is not None
+                                and (prior[0][0] < .69 or (prior[0][0] < .85
+                                     and (visible is None or abs(prior[1]) > .13))))
                 if back_for_wrist_clearance or back_for_lid_view or close_to_rim:
                     velocity = [-.17, 0., 0.]
                 elif prior is None:
@@ -378,7 +413,11 @@ class ServiceWorkbench(BasePolicy):
                     # unfolds. A distant lateral view can disappear in that move.
                     target = Rotation.from_euler("z", yaw).apply([.87, -.08, 0.] if part_required else [1.02, 0., 0.])
                     xy = np.clip(1.5 * (center[:2] - target[:2]), [-.15, -.17], [.08, .17])
-                    if abs(yaw) > .38 or abs(center[1]) > .35:
+                    if part_required and abs(yaw) > .22:
+                        # Keep the chamber in frame while bringing the front
+                        # view back. Sideways travel can lose the old disk.
+                        xy[:] = 0.
+                    elif abs(yaw) > .38 or abs(center[1]) > .35:
                         xy[0] = min(xy[0], 0.)
                     velocity = [*xy, np.clip(1.45 * yaw, -.24, .24)]
                 motion.action[0, 16:] = velocity

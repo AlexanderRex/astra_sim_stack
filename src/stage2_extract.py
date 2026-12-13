@@ -553,7 +553,13 @@ class ExtractPartPolicy(BasePolicy):
                     if pitched_grasp:
                         # Put the fingertips lower without lowering the
                         # wrist into the rim when the usual descent stalls.
-                        tool *= Rotation.from_euler("z", -.25)
+                        pitch = -.25
+                        if attempt == len(approaches) - 1 and result == "grasp_failed":
+                            # An empty shallow pinch can leave the fingertips
+                            # above the handle with shoulder yaw at its limit.
+                            # Change the pitch before retrying the same handle.
+                            pitch = -.60
+                        tool *= Rotation.from_euler("z", pitch)
                     target = grip_center + frame.apply(HANDLE_APPROACH_TIP) - tool.apply(GRIPPER_TIP)
                     overhead = target + [0., 0., .14]
                     orientation = tool.as_quat()

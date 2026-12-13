@@ -49,11 +49,36 @@ def find_seated_replacement(rgb, camera, center):
     return fit_circle(rgb, camera, center, offsets, radii, DISK_Z, .80, .46)
 
 
+def retry_disk_center(rgb, camera, reference, yaw):
+    """Recheck a large apparent jump against the disk outline without the tray rim."""
+    tray_fit = find_replacement(rgb, camera, reference, yaw)
+    if tray_fit is not None and np.linalg.norm(tray_fit[:2] - reference) <= .035:
+        return tray_fit
+    outline = fit_circle(rgb, camera, reference, np.linspace(-.035, .035, 15),
+                         (.145, .149, .153, .157), REPLACEMENT_Z, 1.45, .49)
+    if outline is not None and np.linalg.norm(outline - reference) <= .035:
+        return np.r_[outline, REPLACEMENT_Z]
+    return tray_fit
+
+
+def consistent_seat_view(samples, disk, center, exposed_support, grip):
+    """Allow one glare-obscured frame between two centered outline fits."""
+    if exposed_support or grip > .18 or (disk is not None and np.linalg.norm(disk - center) > .055):
+        samples.clear()
+        return False
+    if disk is not None and any(old is not None and np.linalg.norm(disk - old) <= .020 for old in samples):
+        return True
+    samples.append(disk)
+    del samples[:-2]
+    return False
+
+
 def install_part(env, observation, output, *, refine_seating=True, require_open_lid=False,
                  chamber_view=None):
     """Run the camera-guided pickup, transfer, and seating of the new part."""
     motion = WorkcellMotion(env, observation)
     trace = []
+    pinch_offset = np.zeros(3)
 
     def tuck():
         for arm, wrist in enumerate(motion.arm_poses()):
@@ -163,7 +188,7 @@ def install_part(env, observation, output, *, refine_seating=True, require_open_
                 # disk before applying a small correction to the pinch.
                 if not motion.settle_gripper(1, 1., 24) or not tuck():
                     return False
-                measured = find_replacement(*motion.head(), reference[:2], heading - motion.yaw)
+                measured = retry_disk_center(*motion.head(), reference[:2], heading - motion.yaw)
                 if measured is None or np.linalg.norm(measured[:2] - reference[:2]) > .075:
                     return False
                 target = measured + frame.apply(bias)
@@ -179,6 +204,8 @@ def install_part(env, observation, output, *, refine_seating=True, require_open_
             if not motion.hold(20):
                 return False
             if holding_disk():
+                # Preserve the retry's off-center pinch in wrist coordinates.
+                pinch_offset[:] = Rotation.from_quat(TRAY_GRASP[-1][1]).inv().apply(bias)
                 return True
         return False
 
@@ -243,18 +270,15 @@ def install_part(env, observation, output, *, refine_seating=True, require_open_
         return None
 
     def confirm_seated_replacement(center):
-        previous = None
-        for _ in range(4):
+        samples = []
+        for _ in range(6):
             rgb, camera = motion.head()
             disk = find_seated_replacement(rgb, camera, center[:2])
             support = find_support(rgb, camera, center[:2])
             exposed_support = support is not None and np.linalg.norm(support - center[:2]) <= .050
-            if (not exposed_support and disk is not None and previous is not None and motion.grip() <= .18
-                    and np.linalg.norm(disk - center[:2]) <= .055
-                    and np.linalg.norm(disk - previous) <= .020):
+            if consistent_seat_view(samples, disk, center[:2], exposed_support, motion.grip()):
                 trace.append({"tick": motion.tick, "verified_replacement_xy_m": disk.tolist()})
                 return True
-            previous = None if exposed_support else disk
             if not motion.hold(14):
                 return False
         return False
@@ -299,6 +323,9 @@ def install_part(env, observation, output, *, refine_seating=True, require_open_
             center[:2] = refined
         q = frame * INSERT_Q
         position = center + frame.apply([-.220, -.095, .209])
+        # The tool turns between pickup and insertion. Compensate the pinch
+        # in the seating plane without driving the wrist below release height.
+        position[:2] += q.apply(pinch_offset)[:2]
         high = position + np.array([0., 0., .235])
         trace.append({"tick": motion.tick, "seat_m": center.tolist(), "support_visible": refined is not None,
                       "insert_wrist_m": position.tolist()})

@@ -361,6 +361,13 @@ def close_lid(env, observation, output, *, side_spawn=False, ready=False):
                 return finish_from_side(side)
             if not motion.hold(10):
                 break
+        if side_prior is not None and not motion.finished:
+            # The aisle traverse can drift enough to miss the tight disk
+            # search. Require a stationary cluster before approaching it.
+            expected_inward = -np.pi / 2 - START_BASE[2]
+            side = reacquire_stationary_side((side_prior, expected_inward))
+            if side is not None:
+                return finish_from_side(side)
         return "chamber_not_visible_from_side"
 
     reason = run()

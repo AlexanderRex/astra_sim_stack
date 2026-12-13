@@ -98,6 +98,8 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
     recovery_view = None
     last_pickup = None
     near_lip = False
+    tabletop_joint1_limited = False
+    tabletop_pregrasp_blocked = False
 
     def tuck_arms():
         arms = motion.arm_poses()
@@ -244,6 +246,14 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
 
         if in_cavity:
             stance = np.array([.55, stance[1] - .080]) if near_lip else np.array([.72, stance[1]])
+            if not near_lip and recovery_chamber is not None:
+                origin, chamber_heading = recovery_chamber
+                frame = Rotation.from_euler("z", chamber_heading - motion.yaw)
+                offset = frame.inv().apply(np.r_[center[:2] - motion.relative_xy(origin), 0.])[1]
+                if offset < -.29:
+                    # A deep sponge beside the right wall needs a shorter,
+                    # more outboard reach so the forearm clears the rim.
+                    stance = np.array([.655, -.315])
         turn = 0.
         if not in_cavity:
             axis = pickup_axis(direction + motion.yaw, heading)
@@ -334,7 +344,9 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
         return None
 
     def grasp(center, heading, surface_z, attempt):
+        nonlocal tabletop_joint1_limited, tabletop_pregrasp_blocked
         inside_cavity = recover and surface_z > TABLE_HEIGHT + .03
+        wide_table_stance = not inside_cavity and tabletop_pregrasp_blocked and attempt == len(PICKUP_STANCES)
         side_offset = 0.
         if inside_cavity and recovery_chamber is not None:
             chamber, chamber_heading = recovery_chamber
@@ -382,10 +394,13 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
             center[2] = surface_z + .024
         pinch_height = surface_z + .012
         stereo_pinch = False
+        stereo_target = None
         # In a vertical pinch the target is the midpoint between the open pads.
         jaw_offset = np.array([SPONGE_IN_TOOL[0], 0., 0.]) if upright else SPONGE_IN_TOOL
         contact = center - pinch.apply(jaw_offset) - [0., 0., .004]
         high = contact + [0., 0., .34] if inside_cavity or upright else center + item.apply([-.24, .02, -.34])
+        if wide_table_stance:
+            high = contact + [0., 0., .19]
         pregrasp = contact + [0., 0., .100 if inside_cavity else .070]
         lift = center + item.apply([-.246, .046, -.59])
         trace.append({"tick": motion.tick, "grasp_wrist_m": contact.tolist()})
@@ -405,7 +420,7 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
             return pixel, fraction, camera
 
         def grasp_alignment(observation):
-            nonlocal pinch_height, stereo_pinch
+            nonlocal pinch_height, stereo_pinch, stereo_target
             wrist = motion.arm_poses()[1]
             jaw_center = wrist[:3] + Rotation.from_quat(wrist[3:]).apply(jaw_offset)
             seen = None
@@ -417,6 +432,7 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
                     seen = foam[:2]
                     pinch_height = height
                     stereo_pinch = True
+                    stereo_target = seen.copy()
                     trace.append({"tick": motion.tick, "stereo_sponge_m": foam.tolist()})
             if seen is None and observation is not None:
                 pixel, fraction, camera = observation
@@ -457,13 +473,21 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
             _, joints = read_sensors(motion.observation)
             shoulder = motion.calibration.joints["right_arm_joint2"][0]
             upper_arm = motion.calibration.joints["right_arm_joint3"][0]
-            if joints[shoulder] < np.deg2rad(-75.) and joints[upper_arm] > np.deg2rad(125.):
+            folded = joints[shoulder] < np.deg2rad(-75.) and joints[upper_arm] > np.deg2rad(125.)
+            if wide_table_stance or tabletop_joint1_limited or folded:
                 # This folded posture drives joint 2 and 3 into their limits
-                # on the diagonal approach. Turn the empty wrist in the aisle
-                # before lowering it, leaving the sponge pose unchanged.
+                # on the diagonal approach. A joint 1 stall needs a forward
+                # clearance pose and a pitch turn to move the elbow outward.
                 wrist = motion.arm_poses()[1]
-                aisle = np.array([.28, -.55, 1.47])
-                turn = pinch * Rotation.from_euler("z", -np.pi / 2)
+                if wide_table_stance:
+                    aisle = np.array([.38, -.48, 1.46])
+                    turn = pinch
+                elif tabletop_joint1_limited:
+                    aisle = np.array([.50, -.45, 1.45])
+                    turn = pinch * Rotation.from_euler("y", 135., degrees=True)
+                else:
+                    aisle = np.array([.28, -.55, 1.47])
+                    turn = pinch * Rotation.from_euler("z", -np.pi / 2)
                 if not (motion.wrist(1, aisle, Rotation.from_quat(wrist[3:]), 55)
                         and motion.wrist(1, aisle, turn, 85) and motion.hold(15)):
                     return False
@@ -475,6 +499,8 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
         for _ in range(5 if inside_cavity else 6):
             alignment = grasp_alignment(sponge_at_fingers())
             if alignment is None or np.linalg.norm(alignment[0]) > (.085 if inside_cavity else .22):
+                if not inside_cavity and np.linalg.norm(motion.arm_poses()[1, :3] - pregrasp) > .10:
+                    tabletop_pregrasp_blocked = True
                 return False
             error, jaw_height = alignment
             if np.linalg.norm(error) <= .014:
@@ -500,8 +526,19 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
         alignment = grasp_alignment(observed)
         pinch_height_tolerance = .020
         for _ in range(2):
-            if alignment is None or np.linalg.norm(alignment[0]) > .040:
+            if alignment is None:
                 break
+            offset = np.linalg.norm(alignment[0])
+            if offset > .040:
+                # The wrist can run forward on the last descent beside the
+                # lip. Correct at clearance only if the low view corroborates
+                # the target measured in stereo above the lip.
+                if not (inside_cavity and near_lip and upright and stereo_target is not None and offset <= .065):
+                    break
+                wrist = motion.arm_poses()[1]
+                jaw = wrist[:3] + Rotation.from_quat(wrist[3:]).apply(jaw_offset)
+                if np.linalg.norm(jaw[:2] + alignment[0] - stereo_target) > .020:
+                    break
             if shallow_lip_probe(alignment, observed):
                 # The lip can prevent the last few millimetres of descent.
                 # Close over the visual target and verify the lift below.
@@ -540,6 +577,12 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
                 or not (wrist_confirmed or inside_cavity)
                 or (abs(alignment[1] - pinch_height) > pinch_height_tolerance
                     and not shallow_lip_probe(alignment, observed))):
+            if not inside_cavity:
+                _, joints = read_sensors(motion.observation)
+                shoulder_yaw = joints[motion.calibration.joints["right_arm_joint1"][0]]
+                tabletop_joint1_limited = shoulder_yaw < np.deg2rad(-170.)
+                if tabletop_joint1_limited:
+                    trace.append({"tick": motion.tick, "tabletop_joint1_limit_rad": float(shoulder_yaw)})
             motion.wrist(1, pregrasp, pinch, 40)
             return False
         if inside_cavity:
@@ -601,11 +644,20 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
         shift = room.apply([*(TABLE_TO_CHAMBER + SPONGE_TO_TABLE_CENTER), 0.])
         position = np.r_[sponge[:2] + shift[:2] + [.18, 0.], DISK_Z]
         prior = position, table_heading
-        for _ in range(75):
+        for sample in range(75):
             rgb, camera = motion.head()
             visual = table_chamber_estimate(_table(rgb, camera, TABLE_HEIGHT))
-            if visual is not None and np.linalg.norm(visual[0] - prior[0]) <= .38:
-                prior = visual
+            if visual is not None:
+                if np.linalg.norm(visual[0] - prior[0]) <= .38:
+                    prior = visual
+                elif sample % 5 == 0:
+                    corrected = dock_chamber_measurement(rgb, camera, *visual, reacquire=True)
+                    if corrected is not None and np.linalg.norm(corrected[0][:2] - visual[0][:2]) <= .11:
+                        # The raised lid and support corroborate the camera
+                        # pose when the carried approach has drifted sideways.
+                        prior = corrected
+                        trace.append({"tick": motion.tick, "transport_corrected_chamber_m": corrected[0].tolist(),
+                                      "chamber_yaw_rad": corrected[1]})
 
             center, heading = prior
             support = find_support(rgb, camera, center[:2]) if abs(center[1]) <= .52 else None
@@ -644,9 +696,12 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
         def observe_chamber():
             rgb, camera = motion.head()
             rim = open_chamber_anchor(rgb, camera, max_rim_slope=.55, max_lateral=.64)
-            if rim is None or abs(rim[1]) > .26:
-                return None
-            return dock_chamber_measurement(rgb, camera, *rim, reacquire=True)
+            if rim is not None and abs(rim[1]) <= .26:
+                measured = dock_chamber_measurement(rgb, camera, *rim, reacquire=True)
+                if measured is not None:
+                    return measured
+            table = table_chamber_estimate(_table(rgb, camera, TABLE_HEIGHT))
+            return None if table is None else dock_chamber_measurement(rgb, camera, *table, reacquire=True)
 
         # The predicted pose can settle even when the chamber is still to
         # one side. Only move again when the stopped camera locates its rim,
@@ -659,7 +714,7 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
             return False
         center, heading = second
         if (np.linalg.norm(center - first[0]) > .035 or abs(heading - first[1]) > .08
-                or not .70 <= center[0] <= 1.05 or abs(center[1]) > .58):
+                or not .70 <= center[0] <= 1.05 or abs(center[1]) > .70 or abs(heading) > .26):
             return False
         trace.append({"tick": motion.tick, "transport_reacquired_chamber_m": center.tolist(),
                       "chamber_yaw_rad": heading})
@@ -680,10 +735,14 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
         return True
 
     reason = "pickup_initialization_failed"
+    change_recovery_view = False
     for attempt, stance in enumerate(PICKUP_STANCES, start=1):
         reason = "sponge_not_visible"
         if recover:
-            start = scan_for_sponge(motion, locate_workbench)
+            if change_recovery_view:
+                start = recover_viewpoint()
+            else:
+                start = scan_for_sponge(motion, locate_workbench)
             if start is None and attempt == 1:
                 start = recover_viewpoint()
         else:
@@ -701,11 +760,20 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
                           "surface_z_m": surface_z, "view_heading": start[0] - motion.yaw})
         known = start[1][0][:2]
         last_pickup = motion.pose[:2, :2] @ known + motion.pose[:2, 2], start[0], surface_z
+        if not recover and tabletop_pregrasp_blocked and attempt == len(PICKUP_STANCES):
+            stance = (.66, -.38)
+            trace.append({"tick": motion.tick, "wider_tabletop_pickup_stance_m": list(stance)})
         aligned = align_sponge(*start, stance)
         if aligned is None:
-            if motion.finished or recover:
+            if motion.finished or change_recovery_view:
                 break
+            if recover:
+                # The near rim can hide the foam during alignment. Reacquire
+                # from another angle before trying a different pinch stance.
+                last_pickup = None
+                change_recovery_view = True
             continue
+        change_recovery_view = False
         (center, sponge_heading), table_heading = aligned
         last_pickup = (motion.pose[:2, :2] @ center[:2] + motion.pose[:2, 2],
                        motion.yaw + table_heading, surface_z)
@@ -718,6 +786,19 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
             continue
         reason = "sponge_transport_failed"
         if recovery_chamber is not None:
+            wrist = motion.arm_poses()[1]
+            if wrist[0] > .40:
+                # The cavity regrasp lifts in place. Clear the lip before
+                # handing the sponge back to a controller that moves the base.
+                orientation = Rotation.from_quat(wrist[3:])
+                height = max(1.465, wrist[2])
+                if not (motion.wrist(1, [*wrist[:2], height], orientation, 40)
+                        and motion.wrist(1, [.245, -.355, height], orientation, 50)
+                        and motion.hold(15) and motion.arm_poses()[1, 0] <= .40
+                        and .25 < motion.grip() < 1.65):
+                    reason = "recovered_sponge_wrist_blocked"
+                    break
+                trace.append({"tick": motion.tick, "recovery_clearance_wrist_m": motion.arm_poses()[1, :3].tolist()})
             origin, heading = recovery_chamber
             prior = np.r_[motion.relative_xy(origin), DISK_Z], heading - motion.yaw
             chamber_anchor = find_wipe_chamber(*motion.head(), prior)

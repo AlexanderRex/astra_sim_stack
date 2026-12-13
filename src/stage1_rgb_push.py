@@ -30,6 +30,7 @@ from workcell_motion import WorkcellMotion
 # The vision fit uses a 2.5-degree grid. Allow its last bin before the 90-degree stop.
 LID_STOP_VIEW_DEGREES = 87.5
 LID_STOP_OVERTRAVEL_M = .060
+PANEL_RECOVERY_MIN_DEGREES = 36.
 
 
 def planar_rotation(yaw):
@@ -352,29 +353,39 @@ class LidPushPolicy(BasePolicy):
         fingertip_offset = orientation.apply([-.285, 0., 0.])
         forward = chamber.apply([1., 0., 0.])
         hinge = np.r_[expected, 1.122] + chamber.apply([.359, 0., 0.])
-        height = .32
-        reach = height / np.tan(np.clip(angle, np.deg2rad(38.), np.deg2rad(84.)))
+        # A low panel projects farther across the workbench. Push lower so
+        # the near end of the stroke remains in front of the wrist's reach.
+        low_panel = angle < np.deg2rad(50.)
+        height = .20 if low_panel else .32
+        entry_angle = max(np.deg2rad(27.), angle - np.deg2rad(10.)) if low_panel else min(angle, np.deg2rad(84.))
+        reach = height / np.tan(entry_angle)
         before = hinge + [0., 0., height] - (reach + .072) * forward - fingertip_offset
         beyond_stop = hinge + [0., 0., height] + LID_STOP_OVERTRAVEL_M * forward - fingertip_offset
-        if not (motion.wrist(1, before - .09 * forward + [0., 0., .09], orientation, 64)
-                and motion.wrist(1, before, orientation, 62) and motion.hold(16)):
-            return False
-
         def panel_entry_reached():
             wrist = motion.arm_poses()[1]
             angle_error = (orientation.inv() * Rotation.from_quat(wrist[3:])).magnitude()
             return np.linalg.norm(wrist[:3] - before) <= .065 and angle_error <= .26
 
-        if not panel_entry_reached():
+        def turn_at_clearance():
             # Changing pitch while moving toward the panel can fold the
             # elbow against its limit. Turn the wrist in the clear aisle.
             actual = motion.arm_poses()[1]
             current = Rotation.from_quat(actual[3:])
             parking = np.array([.25, -.43, 1.49])
             motion.action[0, 7:14] = actual
-            if not (motion.wrist(1, parking, current, 55) and motion.wrist(1, parking, orientation, 65)
-                    and motion.wrist(1, before, orientation, 78) and motion.hold(16)
-                    and panel_entry_reached()):
+            return (motion.wrist(1, parking, current, 55) and motion.wrist(1, parking, orientation, 65)
+                    and motion.wrist(1, before, orientation, 78) and motion.hold(16) and panel_entry_reached())
+
+        if low_panel:
+            # Start with the clearance turn so a falling panel does not
+            # close during an unsuccessful entry and a repeated approach.
+            if not turn_at_clearance():
+                return False
+        else:
+            if not (motion.wrist(1, before - .09 * forward + [0., 0., .09], orientation, 64)
+                    and motion.wrist(1, before, orientation, 62) and motion.hold(16)):
+                return False
+            if not panel_entry_reached() and not turn_at_clearance():
                 return False
 
         # A horizontal push at reachable height rotates the raised panel;
@@ -622,10 +633,11 @@ class LidPushPolicy(BasePolicy):
             action[0, 16:] = 0.
             return False
 
-        def measure_roof():
+        def measure_roof(*, closed_only=False):
             nonlocal odometry, missed_tracking
             images, _, camera = vision()
-            roof = chamber_landmark(images["head"], camera)
+            rgb = images["head"]
+            roof = closed_lid_anchor(rgb, camera) if closed_only else chamber_landmark(rgb, camera)
             if roof is None:
                 return False
             center, heading = roof
@@ -633,7 +645,7 @@ class LidPushPolicy(BasePolicy):
                 return False
             rotation = planar_rotation(-heading)
             translation = -rotation @ center
-            if allow_open_rim:
+            if allow_open_rim and not closed_only:
                 estimate = float(np.arctan2(pose[1, 0], pose[0, 0]))
                 if np.linalg.norm(translation - pose[:2, 2]) > .16 or abs(heading + estimate) > .26:
                     return False
@@ -647,6 +659,7 @@ class LidPushPolicy(BasePolicy):
         def dock_for_push(target):
             # Ground flow can drift during the long sideways move down the
             # aisle. Measure the roof again before committing the wrist path.
+            closed_only = False
             if allow_open_rim:
                 # A partly raised lid can hide the front rim briefly during
                 # the final approach. Keep the last visually anchored pose and
@@ -657,16 +670,37 @@ class LidPushPolicy(BasePolicy):
                     distance, heading = velocity(target)
                     if distance <= .030 and heading <= .060:
                         action[0, 16:] = 0.
-                        return hold(22)
+                        if not hold(22):
+                            return False
+                        if part_present:
+                            return True
+                        images, _, camera = vision()
+                        roof = closed_lid_anchor(images["head"], camera)
+                        predicted = -pose[:2, :2].T @ pose[:2, 2]
+                        if roof is None or np.linalg.norm(roof[0] - predicted) <= .16:
+                            return True
+                        if not hold(12):
+                            return False
+                        images, _, camera = vision()
+                        confirmed = closed_lid_anchor(images["head"], camera)
+                        if (confirmed is None or np.linalg.norm(confirmed[0] - roof[0]) > .055
+                                or abs(confirmed[1] - roof[1]) > .08):
+                            return False
+                        trace.append({"step": steps, "reopen_roof_correction_m": (confirmed[0] - predicted).tolist()})
+                        # The stationary camera fits agree on a closed lid.
+                        # Re-anchor before selecting the handle waypoint.
+                        closed_only = True
+                        break
                     if not hold(8):
                         return False
-                action[0, 16:] = 0.
-                return False
-            if not measure_roof() and not drive(target):
+                else:
+                    action[0, 16:] = 0.
+                    return False
+            if not measure_roof(closed_only=closed_only) and (closed_only or not drive(target)):
                 return False
             missing = 0
             for sample in range(60):
-                if not measure_roof():
+                if not measure_roof(closed_only=closed_only):
                     missing += 1
                     action[0, 16:] = 0.
                     if missing >= 5 or not hold(10):
@@ -683,7 +717,7 @@ class LidPushPolicy(BasePolicy):
                     action[0, 16:] = 0.
                     if not hold(18):
                         return False
-                    if measure_roof():
+                    if measure_roof(closed_only=closed_only):
                         position_error = np.linalg.norm(target[:2] - pose[:2, 2])
                         yaw_error = abs(target[2] - np.arctan2(pose[1, 0], pose[0, 0]))
                         if position_error <= .035 and yaw_error <= .060:
@@ -792,7 +826,7 @@ class LidPushPolicy(BasePolicy):
                     trace.append({"step": steps, "arc_rad": float(angle), "position_error_m": distance,
                                   "yaw_error_rad": heading, "wrist_m": measured[:3].tolist(),
                                   "target_wrist_m": action[0, wrist_slice][:3].tolist()})
-                    if recover_handoff and .25 <= angle <= .70:
+                    if (recover_handoff or bridge_occlusions) and .25 <= angle <= .70:
                         lag = action[0, wrist_slice][2] - measured[2]
                         lag_samples = lag_samples + 1 if lag > .070 else 0
                         if lag_samples >= 2:

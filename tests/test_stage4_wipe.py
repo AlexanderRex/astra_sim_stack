@@ -15,7 +15,7 @@ from stage4_sponge_pickup import find_recovery_sponge, find_table_sponge, pickup
 from stage4_wipe import (
     HALF_SPONGE, PRESSES, SPONGE_ROTATION, TABLE_HEIGHT, exposed_sponge_edge, find_wipe_chamber, press_targets,
     foam_deformation, held_sponge_mask, hold_landmark_velocity, triangulate_held_sponge, weak_right_wall_feedback,
-    wipe_chamber,
+    dropped_sponge_on_table, rear_edge_folding, steady_rear_compression, wipe_chamber,
 )
 
 
@@ -275,6 +275,49 @@ def test_top_rectangle_recovers_sponge_center_and_long_axis():
 
     np.testing.assert_allclose(location, center - [0., 0., .015], atol=.007)
     np.testing.assert_allclose(yaw, angle, atol=.08)
+
+
+def test_folding_foam_requires_both_a_deformed_outline_and_wall_load():
+    free = np.zeros((100, 100), dtype=bool)
+    free[20:80, 30:70] = True
+    folded = free.copy()
+    folded[20:35] = False
+    assert rear_edge_folding(.20, .35, free, folded, .022, .019)
+    assert not rear_edge_folding(.20, .35, free, folded, .065, .019)
+    assert not rear_edge_folding(.20, .35, free, folded, .022, .003)
+    assert not rear_edge_folding(.20, .35, free, free, .022, .019)
+    assert not rear_edge_folding(None, .35, None, folded, .022, .019)
+
+
+def test_rear_compression_requires_a_stationary_loaded_wrist():
+    jaws = [.04] * 50
+    positions = np.tile([.605, -.237, 1.085], (50, 1))
+    assert steady_rear_compression(jaws, positions)
+    assert not steady_rear_compression(jaws[:-1], positions[:-1])
+    assert not steady_rear_compression(jaws[:-1] + [.020], positions)
+    assert not steady_rear_compression(jaws[:-1] + [.060], positions)
+    positions[-1, 1] += .005
+    assert not steady_rear_compression(jaws, positions)
+
+
+@pytest.mark.parametrize("height, landed", [(.030, True), (.160, False), (-.350, False)])
+def test_return_requires_both_views_at_table_height(monkeypatch, height, landed):
+    table = Detection("table", (.98, -.09, TABLE_HEIGHT), np.pi / 2, np.pi, .62, "head", [])
+    monkeypatch.setattr("stage4_wipe._table", lambda *_: table)
+    center = np.array([.78, -.43, TABLE_HEIGHT + height])
+    cameras, images = {}, {}
+    for name, y in (("head", -.30), ("right_wrist", -.56)):
+        transform = np.diag([1., -1., -1., 1.])
+        transform[:3, 3] = [.78, y, TABLE_HEIGHT + .70]
+        intrinsic = np.array([[210., 0., 112.], [0., 210., 112.], [0., 0., 1.]])
+        camera = Camera(name, 224, 224, intrinsic, transform)
+        rgb = np.zeros((224, 224, 3), dtype=np.uint8)
+        corners = center + [[-.05, -.025, 0.], [-.05, .025, 0.], [.05, .025, 0.], [.05, -.025, 0.]]
+        cv2.fillConvexPoly(rgb, np.rint(camera.project(corners)).astype(np.int32), (104, 167, 156))
+        cameras[name], images[name] = camera, rgb
+    assert (dropped_sponge_on_table(images, cameras) is not None) == landed
+    images["right_wrist"].fill(0)
+    assert dropped_sponge_on_table(images, cameras) is None
 
 
 def test_wipe_uses_the_support_inside_the_chamber(monkeypatch):
