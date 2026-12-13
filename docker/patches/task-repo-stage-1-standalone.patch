@@ -1,0 +1,37 @@
+diff --git a/robofinals_tasks/chamber_service_task.py b/robofinals_tasks/chamber_service_task.py
+--- a/robofinals_tasks/chamber_service_task.py
++++ b/robofinals_tasks/chamber_service_task.py
+@@ -8,4 +8,5 @@
+ from isaaclab_arena.assets.asset import Asset
+ from scipy.spatial.transform import Rotation as R
++from os import getenv as _getenv
+
+ from robofinals.data import robofinals_DATA_PATH
+@@ -235,4 +236,6 @@
+         # env_cfg.viewer.eye = (2.6, -3.0, 2.1)
+         # env_cfg.viewer.lookat = (0.0, 0.0, 0.55)
++        if _getenv("ASTRA_STANDALONE_TEST") == "1":
++            env_cfg.episode_length_s = 88.0
+         return env_cfg
+
+@@ -279,4 +282,10 @@
+             dtype=np.float32,
+         )
++        if _getenv("ASTRA_STANDALONE_TEST") == "1":
++            robot_pos = anchor_pos.copy()
++            robot_pos[:2] = np.array([-.55, -1.43]) + self.rng.uniform(-.055, .055, size=2)
++            robot_ori = np.array([0., 0., np.pi / 2 + self.rng.uniform(-.07, .07)])
++            return robot_pos.tolist(), robot_ori.tolist()
++
+         # Offset the anchor directly. The shared helper rejects poses whose bounding
+         # box overlaps a fixture and widens the range until one fits, which puts the
+@@ -609,5 +618,9 @@
+             else:
+                 end_reason = reason
++            opening_metrics = {}
++            if _getenv("ASTRA_STANDALONE_TEST") == "1":
++                opening_metrics["lid_opening_at_end_rad"] = float(self._prev_lid_angle[env_id])
+             metrics = {
++                **opening_metrics,
+                 "env_id": env_id,
+                 "terminated": terminated,

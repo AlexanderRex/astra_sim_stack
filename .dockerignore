@@ -3,7 +3,10 @@
 !docker/
 !third_party/task_repo/
 !src/
+!third_party/isaac_gr00t/
 
+third_party/isaac_gr00t/.git
+src/astra/checkpoints/
 third_party/task_repo/.git
 third_party/task_repo/.deps/
 third_party/task_repo/recordings/

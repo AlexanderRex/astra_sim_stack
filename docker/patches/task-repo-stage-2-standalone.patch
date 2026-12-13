@@ -1,0 +1,55 @@
+diff --git a/robofinals_tasks/chamber_service_task.py b/robofinals_tasks/chamber_service_task.py
+index c08550f..cd6e653 100644
+--- a/robofinals_tasks/chamber_service_task.py
++++ b/robofinals_tasks/chamber_service_task.py
+@@ -1,5 +1,7 @@
+ """Sequential teleoperation task for chamber service and part replacement."""
+ 
++import os
++
+ import numpy as np
+ import torch
+ import isaaclab.sim as sim_utils
+@@ -232,6 +234,8 @@ class ChamberServiceTask(HomeBaseTask):
+             env_cfg.scene.Table291 = None
+         # Benchmark timeout, measured in simulation seconds.
+         env_cfg.episode_length_s = 15.0 * 60.0
++        if os.environ.get("ASTRA_STANDALONE_TEST") == "1":
++            env_cfg.episode_length_s = 14.0
+         # env_cfg.viewer.eye = (2.6, -3.0, 2.1)
+         # env_cfg.viewer.lookat = (0.0, 0.0, 0.55)
+         return env_cfg
+@@ -282,6 +286,9 @@ class ChamberServiceTask(HomeBaseTask):
+         # box overlaps a fixture and widens the range until one fits, which puts the
+         # robot far outside the deviation for this anchor.
+         robot_pos = anchor_pos.copy()
++        if os.environ.get("ASTRA_STANDALONE_TEST") == "1":
++            robot_pos[:2] = (-0.65, -1.43)
++            anchor_ori = np.array([0., 0., 1.63], dtype=np.float32)
+         robot_pos[:2] += self.rng.uniform(
+             low=(-self.ROBOT_RESET_POS_DEV_X, -self.ROBOT_RESET_POS_DEV_Y),
+             high=(self.ROBOT_RESET_POS_DEV_X, self.ROBOT_RESET_POS_DEV_Y),
+@@ -306,6 +313,12 @@ class ChamberServiceTask(HomeBaseTask):
+         else:
+             mask[torch.as_tensor(env_ids, device=env.device, dtype=torch.long)] = True
+         self._clear_scoring_state(mask)
++        if os.environ.get("ASTRA_STANDALONE_TEST") == "1":
++            lid = env.scene.articulations[self.chamber.name]
++            joint = lid.data.joint_names.index(self.chamber.lid_joint_names[0])
++            ids = torch.nonzero(mask).flatten()
++            opening = OU._asset_data_to_torch(lid.data.joint_pos_limits)[ids, joint, 0:1]
++            lid.write_joint_state_to_sim(opening, torch.zeros_like(opening), joint_ids=[joint], env_ids=ids)
+ 
+     def _ensure_state_buffers(self, env):
+         if (
+@@ -624,6 +637,10 @@ class ChamberServiceTask(HomeBaseTask):
+                 "episode_sim_time_s": round(steps * float(self._step_dt), 3),
+                 "end_reason": end_reason,
+             }
++            if os.environ.get("ASTRA_STANDALONE_TEST") == "1":
++                metrics["part_lift_at_end_m"] = float(
++                    self._prev_old_pos[env_id, 2] - self._old_part_ref[env_id, 2]
++                )
+             callback = getattr(self, "_episode_finished_callback", None)
+             if callback is not None:
+                 callback(env_id, metrics)

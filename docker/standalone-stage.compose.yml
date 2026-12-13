@@ -1,0 +1,9 @@
+services:
+  sim:
+    environment:
+      ASTRA_STANDALONE_TEST: "1"
+    volumes:
+      - ./:/workspace/standalone-config:ro
+  policy:
+    volumes:
+      - ../scripts:/workspace/standalone:ro
