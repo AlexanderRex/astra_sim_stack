@@ -2214,6 +2214,8 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
                     orientation = Rotation.from_quat(actual[3:])
                     raised = np.array([min(actual[0], .25), actual[1], max(1.465, actual[2])])
                     wrist(raised, orientation, 45)
+                    parked = np.array([.18, min(actual[1], -.42), 1.24])
+                    wrist(parked, orientation, 55)
                     hold(20)
                     trace.append({"step": steps, "return_skipped_best_effort": True, "gripper_rad": grip()})
                     reason = "return_skipped_best_effort"

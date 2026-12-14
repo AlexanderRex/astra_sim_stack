@@ -83,7 +83,13 @@ def install_part(env, observation, output, *, refine_seating=True, require_open_
     def tuck():
         for arm, wrist in enumerate(motion.arm_poses()):
             q = Rotation.from_quat(wrist[3:])
-            if not motion.wrist(arm, np.array([.17, wrist[1], max(1.32, wrist[2])]), q, 56):
+            if arm == 1 and (wrist[1] > -.34 or wrist[2] > 1.38):
+                # Keep the right forearm outboard and below the head camera
+                # sightline so the replacement tray on the right stays visible.
+                target = np.array([.17, min(wrist[1], -.42), 1.26])
+            else:
+                target = np.array([.17, wrist[1], max(1.32, wrist[2])])
+            if not motion.wrist(arm, target, q, 56):
                 return False
         return motion.hold(15)
 

@@ -79,22 +79,35 @@ class ServiceWorkbench(BasePolicy):
             return np.r_[motion.relative_xy(center[:2]), center[2]], yaw - motion.yaw
 
         def raise_partly_open_lid(folder, motion, minimum_degrees, *, view=None):
-            if view is None:
-                view = self.opener.observed_open_lid(*motion.head())
             panel_minimum = np.deg2rad(PANEL_RECOVERY_MIN_DEGREES)
-            if view is not None and panel_minimum <= view[2] < np.deg2rad(minimum_degrees):
+            for _ in range(2):
+                if view is None:
+                    view = self.opener.observed_open_lid(*motion.head())
+                if view is None or not panel_minimum <= view[2] < np.deg2rad(minimum_degrees):
+                    break
+                previous_angle = view[2]
                 # The handle is already high. Use the standalone opening
                 # controller's shorter stroke against the panel itself.
                 pushed = self.opener.push_mid_panel(motion, view)
-                opening_checks.append({"panel_recovery_deg": float(np.rad2deg(view[2])), "push_completed": pushed})
-                if pushed:
-                    handoff = WorkcellMotion(env, env.observation, grippers=(-1., -1.))
-                    if face_open_chamber(handoff, minimum_degrees=minimum_degrees):
-                        return True, False
-                    if handoff.finished:
-                        return False, True
+                opening_checks.append({"panel_recovery_deg": float(np.rad2deg(previous_angle)),
+                                       "push_completed": pushed})
                 if motion.finished:
                     return False, True
+                if not pushed:
+                    break
+                handoff = WorkcellMotion(env, env.observation, grippers=(-1., -1.))
+                if face_open_chamber(handoff, minimum_degrees=minimum_degrees):
+                    return True, False
+                if handoff.finished:
+                    return False, True
+                # If the mid-panel push raised the lid appreciably (e.g., 42 deg -> 70 deg)
+                # without yet reaching the rear stop, finish with one more panel push.
+                motion = WorkcellMotion(env, env.observation, grippers=(-1., -1.))
+                next_view = pending_panel_view or self.opener.observed_open_lid(*motion.head())
+                if next_view is not None and next_view[2] >= previous_angle + np.deg2rad(8.):
+                    view = next_view
+                    continue
+                break
             return open_chamber(folder / "raise_partly_open_lid", allow_open_rim=True,
                                 minimum_degrees=minimum_degrees)
 
@@ -190,12 +203,12 @@ class ServiceWorkbench(BasePolicy):
                 if part_required and not allow_open_rim and partly_open_with_part(motion, minimum_degrees):
                     return raise_partly_open_lid(folder, motion, minimum_degrees)
                 print(f"Opening attempt {attempt + 1} did not leave a clear chamber", flush=True)
-            if part_required and completed_push and minimum_degrees > 72.5:
+            if part_required and completed_push and minimum_degrees > 62.5:
                 # After exhausting strict 87.5-degree retries, accept a stably
                 # open lid above extraction clearance so Stage 2 can proceed.
                 fallback_motion = WorkcellMotion(env, env.observation, grippers=(-1., -1.))
-                if face_open_chamber(fallback_motion, part_required=True, minimum_degrees=72.5):
-                    opening_checks.append({"fallback_open_accepted_min_deg": 72.5})
+                if face_open_chamber(fallback_motion, part_required=True, minimum_degrees=62.5):
+                    opening_checks.append({"fallback_open_accepted_min_deg": 62.5})
                     return True, False
                 if fallback_motion.finished:
                     return False, True
@@ -335,7 +348,12 @@ class ServiceWorkbench(BasePolicy):
             for sample in range(64):
                 rgb, camera = motion.head()
                 rim = open_chamber_anchor(rgb, camera, max_rim_slope=.70, max_lateral=.54)
-                landmark = (rim or prior) if part_required else (prior or rim)
+                table_prior = None if part_required else table_chamber_estimate(_table(rgb, camera, TABLE_HEIGHT))
+                if (table_prior is not None and rim is not None
+                        and np.linalg.norm(rim[0][:2] - table_prior[0][:2]) > .25):
+                    # Reject a false close-range rim fit that disagrees with the full tabletop.
+                    rim = None
+                landmark = (rim or prior) if part_required else (table_prior or prior or rim)
                 visible = chamber_contents(rgb, camera, landmark, part_required)
                 back_for_lid_view = False
                 back_for_wrist_clearance = False
@@ -403,7 +421,7 @@ class ServiceWorkbench(BasePolicy):
                     prior = None
                 # A near-side rim can project onto a different edge as the
                 # wrist withdraws. Keep the disk-confirmed frame when visible.
-                prior = visible if visible is not None else view_landmark(rgb, camera, prior, rim)
+                prior = visible if visible is not None else view_landmark(rgb, camera, prior, rim or table_prior)
                 close_to_rim = (part_required and prior is not None
                                 and (prior[0][0] < .69 or (prior[0][0] < .85
                                      and (visible is None or abs(prior[1]) > .13))))
@@ -480,53 +498,37 @@ class ServiceWorkbench(BasePolicy):
             return wipe_from_table(env, env.observation, folder, require_contact_confirmation=False,
                                    require_sponge_return=False, chamber_view=access_view)
 
-        def ensure_access(folder, *, minimum_degrees=60, lateral_search=0.):
+        def ensure_access(folder, *, minimum_degrees=60):
             motion = WorkcellMotion(env, env.observation, grippers=(-1., 1.))
             for arm, wrist in enumerate(motion.arm_poses()):
                 tucked = [.16, wrist[1], max(1.31, wrist[2])]
                 if not motion.wrist(arm, tucked, Rotation.from_quat(wrist[3:]), 50):
                     return False, motion.finished
 
-            def approach_from_table():
-                motion.pose = np.eye(3)
-                prior = table_chamber_estimate(_table(*motion.head(), TABLE_HEIGHT))
-                if prior is None and motion.drive(np.array([-.19, 0.]), 0., speed_limit=.14):
-                    rgb, camera = motion.head()
-                    measured = table_chamber_estimate(_table(rgb, camera, TABLE_HEIGHT))
-                    if measured is not None:
-                        center, yaw = measured
-                        prior = np.r_[motion.pose[:2, :2] @ center[:2] + motion.pose[:2, 2], DISK_Z], yaw + motion.yaw
-                if prior is not None:
-                    center, yaw = prior
-                    target = center[:2] - Rotation.from_euler("z", yaw).apply([.97, 0., 0.])[:2]
-                    motion.drive(target, yaw, tolerance=.045, heading_tolerance=.10, speed_limit=.19)
-
             # Observe the roof from the front before picking up the next tool.
-            approach_from_table()
+            motion.pose = np.eye(3)
+            prior = table_chamber_estimate(_table(*motion.head(), TABLE_HEIGHT))
+            if prior is None and motion.drive(np.array([-.19, 0.]), 0., speed_limit=.14):
+                rgb, camera = motion.head()
+                measured = table_chamber_estimate(_table(rgb, camera, TABLE_HEIGHT))
+                if measured is not None:
+                    center, yaw = measured
+                    prior = np.r_[motion.pose[:2, :2] @ center[:2] + motion.pose[:2, 2], DISK_Z], yaw + motion.yaw
+            if prior is not None:
+                center, yaw = prior
+                target = center[:2] - Rotation.from_euler("z", yaw).apply([.97, 0., 0.])[:2]
+                motion.drive(target, yaw, tolerance=.045, heading_tolerance=.10, speed_limit=.19)
             if motion.finished:
                 return False, True
-            if face_open_chamber(motion, part_required=False, minimum_degrees=minimum_degrees):
+            fresh_prior = table_chamber_estimate(_table(*motion.head(), TABLE_HEIGHT))
+            if face_open_chamber(motion, part_required=False, prior=fresh_prior, minimum_degrees=minimum_degrees):
                 return True, False
             if motion.finished:
                 return False, True
-            if lateral_search and closed_lid_anchor(*motion.head()) is None:
-                # After returning the sponge on the right tabletop, the chamber
-                # can sit out of view to the left. Strafe back along the aisle.
-                motion.pose = np.eye(3)
-                motion.drive(np.array([0., lateral_search]), 0., tolerance=.08, heading_tolerance=.14, speed_limit=.19)
-                if motion.finished:
-                    return False, True
-                approach_from_table()
-                if motion.finished:
-                    return False, True
-                if face_open_chamber(motion, part_required=False, minimum_degrees=minimum_degrees):
-                    return True, False
-                if motion.finished:
-                    return False, True
             return open_chamber(folder / "reopen", part_required=False, minimum_degrees=minimum_degrees)
 
         def install(folder):
-            opened, finished = ensure_access(folder, lateral_search=.75)
+            opened, finished = ensure_access(folder)
             if not opened:
                 return False, finished
             return install_part(env, env.observation, folder, refine_seating=False, require_open_lid=True,

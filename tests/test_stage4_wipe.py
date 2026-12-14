@@ -98,7 +98,11 @@ def test_wipe_from_table_best_effort_continues_after_four_faces_when_recovery_fa
 
         def wrist(self, arm, pos, rot, ticks):
             calls["lifted"] += 1
-            assert arm == 1 and pos[0] <= .25 and pos[2] >= 1.465
+            assert arm == 1 and pos[0] <= .25
+            if calls["lifted"] == 1:
+                assert pos[2] >= 1.465
+            else:
+                assert pos[1] <= -.42 and pos[2] <= 1.25
             return True
 
         def hold(self, ticks):
@@ -111,7 +115,7 @@ def test_wipe_from_table_best_effort_continues_after_four_faces_when_recovery_fa
         env, env.observation, tmp_path, require_contact_confirmation=False,
         require_sponge_return=False, chamber_view=entry_view,
     ) == (True, False)
-    assert calls == {"prepare": 2, "opened": 1, "lifted": 1}
+    assert calls == {"prepare": 2, "opened": 1, "lifted": 2}
 
 
 def test_wipe_from_table_best_effort_still_fails_when_fewer_than_four_faces(monkeypatch, tmp_path):

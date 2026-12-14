@@ -830,8 +830,12 @@ def wipe_from_table(env, observation, output, *, require_contact_confirmation=Tr
         motion.action[0, 16:] = 0.
         motion.settle_gripper(1, 1., 24)
         actual = motion.arm_poses()[1]
+        orientation = Rotation.from_quat(actual[3:])
         raised = np.array([min(actual[0], .25), actual[1], max(1.465, actual[2])])
-        motion.wrist(1, raised, Rotation.from_quat(actual[3:]), 45)
+        motion.wrist(1, raised, orientation, 45)
+        # Park outboard and below head-camera sightline so the replacement tray stays visible.
+        parked = np.array([.18, min(actual[1], -.42), 1.24])
+        motion.wrist(1, parked, orientation, 55)
         motion.hold(18)
         print(f"Wipe: continuing to Stage 5 without sponge return ({len(completed_faces)} confirmed faces)",
               flush=True)

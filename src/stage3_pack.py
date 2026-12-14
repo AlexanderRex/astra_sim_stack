@@ -817,34 +817,46 @@ def pack_part(env, observation, anchor, output, *, visual_grasp=False, require_p
                     if deposit(goal, q, found):
                         reason = "part_not_seen_in_box"
                         placed, disk, observed_box = verify_release(found, relative_yaw)
+                        last_disk, last_box = (disk, observed_box) if disk is not None else (None, None)
                         if not placed and disk is None and not finished and gripping() < .18:
                             # An open encoder reading also occurs with a handle
                             # hanging from one finger. Reseat it over the last
                             # unobscured box center before looking again.
                             if unhook_over_box(found, rotation):
                                 placed, disk, observed_box = verify_release(found, relative_yaw)
+                                if disk is not None:
+                                    last_disk, last_box = disk, observed_box
                         if not placed and disk is not None and not finished:
                             reason = "placement_not_confirmed"
                             nudged, blocked = nudge_disk(disk, observed_box)
                             if nudged:
                                 placed, disk, observed_box = verify_release(found, relative_yaw)
+                                if disk is not None:
+                                    last_disk, last_box = disk, observed_box
                             if not placed and disk is not None and blocked and not finished:
                                 nudged, _ = nudge_disk(disk, observed_box, alternate=True)
                                 if nudged:
                                     placed, disk, observed_box = verify_release(found, relative_yaw)
+                                    if disk is not None:
+                                        last_disk, last_box = disk, observed_box
                             if not placed and disk is not None and not finished:
                                 recovery_goal = goal + np.r_[observed_box - found, 0.]
                                 if recover_disk(disk, recovery_goal, rotation, observed_box, found):
                                     placed, disk, observed_box = verify_release(found, relative_yaw)
+                                    if disk is not None:
+                                        last_disk, last_box = disk, observed_box
+                        candidate_disk = disk if disk is not None else last_disk
+                        candidate_box = observed_box if disk is not None else last_box
                         if placed:
                             reason = "release_finished"
                         elif (not require_placement_confirmation and not finished and gripping() < .18
-                              and disk is not None and observed_box is not None):
-                            lateral_error = float(np.max(np.abs(disk[:2] - observed_box)))
+                              and candidate_disk is not None and candidate_box is not None):
+                            lateral_error = float(np.max(np.abs(candidate_disk[:2] - candidate_box)))
                             height_limit = BOX_RIM_Z + (.038 if lateral_error <= .050 else .006)
-                            if disk[2] <= height_limit and lateral_error <= BOX_HALF_WIDTH:
+                            if candidate_disk[2] <= height_limit and lateral_error <= BOX_HALF_WIDTH:
                                 trace.append({"step": tick, "placement_best_effort_accepted": True,
-                                              "disk_m": disk.tolist(), "observed_box_xy_m": observed_box.tolist()})
+                                              "disk_m": candidate_disk.tolist(),
+                                              "observed_box_xy_m": candidate_box.tolist()})
                                 reason = "release_best_effort"
 
     path = Path(output)
