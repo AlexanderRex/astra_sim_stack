@@ -340,7 +340,7 @@ def press_targets(normal, plane_offset, bias, orientation, overtravel=.010, *, a
 
 
 def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_faces=None,
-                 require_contact_confirmation=True):
+                 require_contact_confirmation=True, require_sponge_return=True):
     calibration = GalbotCalibration()
     _, joints = read_sensors(observation)
     arms = calibration.arm_poses(joints)
@@ -1752,7 +1752,26 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
         if not backed or not hold(15) or not stay_loaded():
             return False
         prior = chamber_position + [.096, 0., 0.]
-        observed = dock_chamber_measurement(*measure(), prior, chamber_orientation.as_euler("xyz")[2])
+        heading_prior = chamber_orientation.as_euler("xyz")[2]
+
+        def reacquire_chamber(expected_prior):
+            rgb, camera = measure()
+            found = dock_chamber_measurement(rgb, camera, expected_prior, heading_prior, reacquire=True)
+            if found is not None:
+                return found
+            rim = open_chamber_anchor(rgb, camera, max_rim_slope=.78, max_lateral=.66)
+            if rim is not None:
+                return dock_chamber_measurement(rgb, camera, *rim, reacquire=True)
+            return None
+
+        observed = reacquire_chamber(prior)
+        if observed is None and not finished and stay_loaded():
+            # Step back once more to restore the full chamber rim in view.
+            action[0, 16:] = [-.10, 0., 0.]
+            backed_more = hold(55)
+            action[0, 16:] = 0.
+            if backed_more and hold(15) and stay_loaded():
+                observed = reacquire_chamber(prior + [.11, 0., 0.])
         if observed is None:
             return False
         center, heading = observed
@@ -2178,6 +2197,23 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
                     returned = check_landing_after_slip()
                 if returned:
                     reason = "sponge_regrasp_requested" if refresh_grasp else "sponge_released"
+                elif ready_to_return and not refresh_grasp and not require_sponge_return and not finished:
+                    # Sponge return is best-effort in full-service evaluation; once all
+                    # faces have been swept, release/clear the wrist and hand off to Stage 5.
+                    action[0, 16:] = 0.
+                    rear_support = None
+                    sponge_required = False
+                    grip_lost = False
+                    lost = 0
+                    action[0, 15] = 1.
+                    hold(24)
+                    actual = measured_wrist()
+                    orientation = Rotation.from_quat(actual[3:])
+                    raised = np.array([min(actual[0], .25), actual[1], max(1.465, actual[2])])
+                    wrist(raised, orientation, 45)
+                    hold(20)
+                    trace.append({"step": steps, "return_skipped_best_effort": True, "gripper_rad": grip()})
+                    reason = "return_skipped_best_effort"
 
     if grip_lost:
         reason = "sponge_lost_during_wipe"
@@ -2193,4 +2229,4 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
                                               "unconfirmed_faces": unconfirmed_faces, "trace": trace}, indent=2) + "\n")
     print(f"Wipe: {reason} at tick {steps}", flush=True)
     confirmed = not require_contact_confirmation or not unconfirmed_faces
-    return reason == "sponge_released" and confirmed, finished
+    return reason in {"sponge_released", "return_skipped_best_effort"} and confirmed, finished

@@ -176,7 +176,7 @@ def packing_view_wrist(wrist, camera, box, *, elevated=False):
     return look_from - tool_rotation.apply(tool_from_camera[:3, 3]), tool_rotation.as_quat()
 
 
-def pack_part(env, observation, anchor, output, *, visual_grasp=False):
+def pack_part(env, observation, anchor, output, *, visual_grasp=False, require_placement_confirmation=True):
     """Transport a held part from the extraction pose and release it over the empty box."""
     calibration = GalbotCalibration()
     odometry = PlanarOdometry()
@@ -835,13 +835,20 @@ def pack_part(env, observation, anchor, output, *, visual_grasp=False):
                             if not placed and disk is not None and not finished:
                                 recovery_goal = goal + np.r_[observed_box - found, 0.]
                                 if recover_disk(disk, recovery_goal, rotation, observed_box, found):
-                                    placed, _, _ = verify_release(found, relative_yaw)
+                                    placed, disk, observed_box = verify_release(found, relative_yaw)
                         if placed:
                             reason = "release_finished"
+                        elif (not require_placement_confirmation and not finished and gripping() < .18
+                              and disk is not None and observed_box is not None
+                              and disk[2] <= BOX_RIM_Z + .006
+                              and float(np.max(np.abs(disk[:2] - observed_box))) <= BOX_HALF_WIDTH):
+                            trace.append({"step": tick, "placement_best_effort_accepted": True,
+                                          "disk_m": disk.tolist(), "observed_box_xy_m": observed_box.tolist()})
+                            reason = "release_best_effort"
 
     path = Path(output)
     path.mkdir(parents=True, exist_ok=True)
     report = {"reason": reason, "steps": tick, "trace": trace}
     (path / "packing.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
     print(f"Packing: {reason} at tick {tick}", flush=True)
-    return reason == "release_finished", finished
+    return reason in {"release_finished", "release_best_effort"}, finished

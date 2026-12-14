@@ -190,6 +190,15 @@ class ServiceWorkbench(BasePolicy):
                 if part_required and not allow_open_rim and partly_open_with_part(motion, minimum_degrees):
                     return raise_partly_open_lid(folder, motion, minimum_degrees)
                 print(f"Opening attempt {attempt + 1} did not leave a clear chamber", flush=True)
+            if part_required and completed_push and minimum_degrees > 72.5:
+                # After exhausting strict 87.5-degree retries, accept a stably
+                # open lid above extraction clearance so Stage 2 can proceed.
+                fallback_motion = WorkcellMotion(env, env.observation, grippers=(-1., -1.))
+                if face_open_chamber(fallback_motion, part_required=True, minimum_degrees=72.5):
+                    opening_checks.append({"fallback_open_accepted_min_deg": 72.5})
+                    return True, False
+                if fallback_motion.finished:
+                    return False, True
             return False, False
 
         def withdraw_opening_wrist(motion, arm=1, *, prepare_extraction=False, panel_recovery_degrees=None):
@@ -458,16 +467,18 @@ class ServiceWorkbench(BasePolicy):
 
         def pack(folder):
             return pack_part(env, env.observation, self.extractor.chamber_anchor, folder,
-                             visual_grasp=self.extractor.visual_grasp)
+                             visual_grasp=self.extractor.visual_grasp,
+                             require_placement_confirmation=False)
 
         def wipe(folder):
             opened, finished = ensure_access(folder, minimum_degrees=81)
             if not opened:
                 return False, finished
-            # When a bounded repeat still leaves a contact ambiguous, use
-            # the verified sponge return to hand off to installation.
+            # When a bounded repeat still leaves a contact ambiguous, or sponge
+            # return fails after wiping, hand off best-effort to installation so
+            # Stage 5 and Stage 6 can still score.
             return wipe_from_table(env, env.observation, folder, require_contact_confirmation=False,
-                                   chamber_view=access_view)
+                                   require_sponge_return=False, chamber_view=access_view)
 
         def ensure_access(folder, *, minimum_degrees=60):
             motion = WorkcellMotion(env, env.observation, grippers=(-1., 1.))

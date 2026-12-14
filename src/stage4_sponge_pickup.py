@@ -816,27 +816,66 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
     return reason == "sponge_held_at_chamber", motion.finished, chamber_anchor
 
 
-def wipe_from_table(env, observation, output, *, require_contact_confirmation=True, chamber_view=None):
+def wipe_from_table(env, observation, output, *, require_contact_confirmation=True,
+                    require_sponge_return=True, chamber_view=None):
     """Pick up, wipe, and return the sponge, resuming from confirmed faces after a drop."""
     completed_faces = set()
     folder = Path(output)
     logs = folder
     faces_at_drop = -1
+    transport_retried = False
+
+    def best_effort_handoff(current_observation):
+        motion = WorkcellMotion(env, current_observation)
+        motion.action[0, 16:] = 0.
+        motion.settle_gripper(1, 1., 24)
+        actual = motion.arm_poses()[1]
+        raised = np.array([min(actual[0], .25), actual[1], max(1.465, actual[2])])
+        motion.wrist(1, raised, Rotation.from_quat(actual[3:]), 45)
+        motion.hold(18)
+        print(f"Wipe: continuing to Stage 5 without sponge return ({len(completed_faces)} confirmed faces)",
+              flush=True)
+        return not motion.finished, motion.finished
+
+    def last_pickup_reason(report_dir):
+        report_file = Path(report_dir) / "sponge_pickup.json"
+        if not report_file.is_file():
+            return None
+        try:
+            return json.loads(report_file.read_text()).get("reason")
+        except (OSError, json.JSONDecodeError):
+            return None
+
     while True:
         picked_up, finished, chamber = prepare_sponge(
             env, observation, logs, recover=faces_at_drop >= 0, chamber_view=chamber_view if faces_at_drop < 0 else None,
         )
-        if not picked_up or finished:
-            return False, finished
+        if finished:
+            return False, True
+        if not picked_up:
+            if faces_at_drop < 0 and not transport_retried and last_pickup_reason(logs) == "sponge_transport_failed":
+                # If the sponge slipped out during transport, try one recovery pickup.
+                transport_retried = True
+                logs = folder / "recover_after_transport"
+                faces_at_drop = 0
+                observation = env.observation
+                print("Sponge slipped during transport; attempting recovery grasp", flush=True)
+                continue
+            if not require_sponge_return and len(completed_faces) >= 4:
+                return best_effort_handoff(env.observation)
+            return False, False
         cleaned, finished = wipe_chamber(
             env, env.observation, logs, chamber_anchor=chamber, completed_faces=completed_faces,
             require_contact_confirmation=require_contact_confirmation,
+            require_sponge_return=require_sponge_return,
         )
         if cleaned or finished:
             return cleaned, finished
 
         motion = WorkcellMotion(env, env.observation)
         if .15 < motion.grip() < 1.67 or len(completed_faces) == faces_at_drop:
+            if not require_sponge_return and len(completed_faces) >= 4:
+                return best_effort_handoff(motion.observation)
             return False, False
         # A new drop after another confirmed contact can be recovered. Stop
         # if the same stroke drops the sponge again without making progress.

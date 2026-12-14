@@ -165,15 +165,16 @@ def close_lid(env, observation, output, *, side_spawn=False, ready=False):
         if not motion.hold(15):
             return None
         stationary = []
-        for _ in range(8):
+        shift_gate = .115 if allow_correction and contact else .080
+        for _ in range(12):
             observed = associated_side(*side, .12)
             if observed is not None:
                 shift, yaw = side_alignment(observed, contact)
                 trace.append({"tick": motion.tick, "contact_alignment": contact,
                               "chamber_view_m": observed[0].tolist(), "stance_error_m": shift.tolist(),
                               "stance_yaw_error_rad": yaw})
-                if (np.linalg.norm(shift) <= .080 and abs(yaw) <= .11
-                        and np.linalg.norm(observed[0][:2] - side[0][:2]) <= .075
+                if (np.linalg.norm(shift) <= shift_gate and abs(yaw) <= .11
+                        and np.linalg.norm(observed[0][:2] - side[0][:2]) <= .085
                         and abs(observed[1] - side[1]) <= .11):
                     # Two competing edges can alternate between frames.
                     # Require a cluster of three compatible stationary fits.
@@ -191,12 +192,12 @@ def close_lid(env, observation, output, *, side_spawn=False, ready=False):
                         if allow_correction and contact:
                             # A consistent fit can still be outside the press
                             # stance. Move from that fit, then confirm it again.
-                            motion.action[0, 16:] = [*np.clip(1.25 * shift, -.075, .075), 0.]
-                            moved = motion.hold(24)
+                            motion.action[0, 16:] = [*np.clip(1.35 * shift, -.090, .090), 0.]
+                            moved = motion.hold(28)
                             motion.action[0, 16:] = 0.
                             if not moved or not motion.hold(12):
                                 return None
-                            expected = observed[0][:2] - .45 * shift
+                            expected = observed[0][:2] - .50 * shift
                             refreshed = chamber_from_view(*motion.head(), near=expected)
                             if refreshed is not None and abs(refreshed[1] - observed[1]) <= .11:
                                 return align_from_side(refreshed, contact=True, allow_correction=False)

@@ -38,8 +38,10 @@ def test_wipe_regrasp_keeps_confirmed_faces_and_refreshes_the_camera_prior(monke
         attempts.append((recover, chamber_view))
         return True, False, entry_view
 
-    def wipe(current_env, observation, folder, *, chamber_anchor, completed_faces, require_contact_confirmation):
+    def wipe(current_env, observation, folder, *, chamber_anchor, completed_faces,
+             require_contact_confirmation, require_sponge_return=True):
         assert require_contact_confirmation
+        assert require_sponge_return
         assert chamber_anchor is entry_view
         if len(attempts) == 1:
             completed_faces.add("floor")
@@ -57,6 +59,106 @@ def test_wipe_regrasp_keeps_confirmed_faces_and_refreshes_the_camera_prior(monke
     assert pickup.wipe_from_table(env, env.observation, tmp_path, chamber_view=entry_view) == (True, False)
     assert attempts[0][0] is False and attempts[0][1] is entry_view
     assert attempts[1] == (True, None)
+
+
+def test_wipe_from_table_best_effort_continues_after_four_faces_when_recovery_fails(monkeypatch, tmp_path):
+    env = SimpleNamespace(observation=object())
+    entry_view = (np.array([.83, .04, .96]), .02)
+    calls = {"prepare": 0, "opened": 0, "lifted": 0}
+
+    def prepare(current_env, observation, folder, *, recover, chamber_view):
+        calls["prepare"] += 1
+        if calls["prepare"] == 1:
+            return True, False, entry_view
+        assert recover is True
+        return False, False, None
+
+    def wipe(current_env, observation, folder, *, chamber_anchor, completed_faces,
+             require_contact_confirmation, require_sponge_return=True):
+        assert not require_sponge_return
+        completed_faces.update({"floor", "front", "left", "right"})
+        return False, False
+
+    class DummyMotion:
+        def __init__(self, *_args):
+            self.action = np.zeros((1, 19), dtype=np.float32)
+            self.observation = env.observation
+            self.finished = False
+
+        def grip(self):
+            return 0.0
+
+        def settle_gripper(self, arm, cmd, ticks):
+            calls["opened"] += 1
+            assert arm == 1 and cmd == 1.
+            return True
+
+        def arm_poses(self):
+            return [None, np.array([.45, -.2, 1.1, 0., 0., 0., 1.])]
+
+        def wrist(self, arm, pos, rot, ticks):
+            calls["lifted"] += 1
+            assert arm == 1 and pos[0] <= .25 and pos[2] >= 1.465
+            return True
+
+        def hold(self, ticks):
+            return True
+
+    monkeypatch.setattr(pickup, "prepare_sponge", prepare)
+    monkeypatch.setattr(pickup, "wipe_chamber", wipe)
+    monkeypatch.setattr(pickup, "WorkcellMotion", DummyMotion)
+    assert pickup.wipe_from_table(
+        env, env.observation, tmp_path, require_contact_confirmation=False,
+        require_sponge_return=False, chamber_view=entry_view,
+    ) == (True, False)
+    assert calls == {"prepare": 2, "opened": 1, "lifted": 1}
+
+
+def test_wipe_from_table_best_effort_still_fails_when_fewer_than_four_faces(monkeypatch, tmp_path):
+    env = SimpleNamespace(observation=object())
+    entry_view = (np.array([.83, .04, .96]), .02)
+    calls = {"prepare": 0}
+
+    def prepare(current_env, observation, folder, *, recover, chamber_view):
+        calls["prepare"] += 1
+        return (True, False, entry_view) if calls["prepare"] == 1 else (False, False, None)
+
+    def wipe(current_env, observation, folder, *, chamber_anchor, completed_faces,
+             require_contact_confirmation, require_sponge_return=True):
+        completed_faces.update({"floor", "front"})
+        return False, False
+
+    motion = SimpleNamespace(grip=lambda: 0.0, observation=env.observation)
+    monkeypatch.setattr(pickup, "prepare_sponge", prepare)
+    monkeypatch.setattr(pickup, "wipe_chamber", wipe)
+    monkeypatch.setattr(pickup, "WorkcellMotion", lambda *args: motion)
+    assert pickup.wipe_from_table(
+        env, env.observation, tmp_path, require_contact_confirmation=False,
+        require_sponge_return=False, chamber_view=entry_view,
+    ) == (False, False)
+
+
+def test_wipe_from_table_retries_once_after_transport_drop(monkeypatch, tmp_path):
+    env = SimpleNamespace(observation=object())
+    entry_view = (np.array([.83, .04, .96]), .02)
+    attempts = []
+
+    def prepare(current_env, observation, folder, *, recover, chamber_view):
+        attempts.append(recover)
+        if len(attempts) == 1:
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "sponge_pickup.json").write_text(json.dumps({"reason": "sponge_transport_failed"}))
+            return False, False, None
+        return True, False, entry_view
+
+    def wipe(current_env, observation, folder, *, chamber_anchor, completed_faces,
+             require_contact_confirmation, require_sponge_return=True):
+        return True, False
+
+    monkeypatch.setattr(pickup, "prepare_sponge", prepare)
+    monkeypatch.setattr(pickup, "wipe_chamber", wipe)
+    assert pickup.wipe_from_table(env, env.observation, tmp_path, chamber_view=entry_view) == (True, False)
+    assert attempts == [False, True]
 
 
 def test_regrasp_rejects_a_stereo_center_below_the_cavity_floor():
