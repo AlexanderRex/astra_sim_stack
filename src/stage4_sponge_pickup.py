@@ -820,6 +820,7 @@ def wipe_from_table(env, observation, output, *, require_contact_confirmation=Tr
                     require_sponge_return=True, chamber_view=None):
     """Pick up, wipe, and return the sponge, resuming from confirmed faces after a drop."""
     completed_faces = set()
+    swept_faces = set()
     folder = Path(output)
     logs = folder
     faces_at_drop = -1
@@ -837,7 +838,7 @@ def wipe_from_table(env, observation, output, *, require_contact_confirmation=Tr
         parked = np.array([.18, min(actual[1], -.42), 1.24])
         motion.wrist(1, parked, orientation, 55)
         motion.hold(18)
-        print(f"Wipe: continuing to Stage 5 without sponge return ({len(completed_faces)} confirmed faces)",
+        print(f"Wipe: continuing to Stage 5 without sponge return ({len(swept_faces)} swept faces)",
               flush=True)
         return not motion.finished, motion.finished
 
@@ -849,6 +850,15 @@ def wipe_from_table(env, observation, output, *, require_contact_confirmation=Tr
             return json.loads(report_file.read_text()).get("reason")
         except (OSError, json.JSONDecodeError):
             return None
+
+    def record_unconfirmed_faces(report_dir):
+        wipe_file = Path(report_dir) / "wipe.json"
+        if not wipe_file.is_file():
+            return
+        try:
+            swept_faces.update(json.loads(wipe_file.read_text()).get("unconfirmed_faces") or ())
+        except (OSError, json.JSONDecodeError):
+            pass
 
     while True:
         picked_up, finished, chamber = prepare_sponge(
@@ -865,7 +875,7 @@ def wipe_from_table(env, observation, output, *, require_contact_confirmation=Tr
                 observation = env.observation
                 print("Sponge slipped during transport; attempting recovery grasp", flush=True)
                 continue
-            if not require_sponge_return and len(completed_faces) >= 4:
+            if not require_sponge_return and len(swept_faces) >= 4:
                 return best_effort_handoff(env.observation)
             return False, False
         cleaned, finished = wipe_chamber(
@@ -873,12 +883,14 @@ def wipe_from_table(env, observation, output, *, require_contact_confirmation=Tr
             require_contact_confirmation=require_contact_confirmation,
             require_sponge_return=require_sponge_return,
         )
+        swept_faces.update(completed_faces)
+        record_unconfirmed_faces(logs)
         if cleaned or finished:
             return cleaned, finished
 
         motion = WorkcellMotion(env, env.observation)
         if .15 < motion.grip() < 1.67 or len(completed_faces) == faces_at_drop:
-            if not require_sponge_return and len(completed_faces) >= 4:
+            if not require_sponge_return and len(swept_faces) >= 4:
                 return best_effort_handoff(motion.observation)
             return False, False
         # A new drop after another confirmed contact can be recovered. Stop

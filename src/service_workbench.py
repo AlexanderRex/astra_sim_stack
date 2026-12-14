@@ -163,11 +163,12 @@ class ServiceWorkbench(BasePolicy):
                 pushed_now = self.opener.push_once(env, env.observation, options, video_writer)
                 if self.opener.episode_finished:
                     return False, True
+                attempt_min_deg = min(minimum_degrees, 77.5) if (allow_open_rim and attempt >= 1) else minimum_degrees
                 if self.opener.open_view_check is not None:
                     opening_checks.append(self.opener.open_view_check)
                     motion = WorkcellMotion(env, env.observation, grippers=(-1., -1.))
                     observed = face_open_chamber(motion, part_required=part_required, prior=self.opener.chamber_view,
-                                                 minimum_degrees=minimum_degrees)
+                                                 minimum_degrees=attempt_min_deg)
                     if observed or motion.finished:
                         return observed, motion.finished
                     if part_required and not allow_open_rim and pending_panel_view is not None:
@@ -193,8 +194,9 @@ class ServiceWorkbench(BasePolicy):
                     return raise_partly_open_lid(folder, motion, minimum_degrees)
                 if motion.finished:
                     return False, True
+                attempt_min_deg = min(minimum_degrees, 77.5) if (allow_open_rim and attempt >= 1) else minimum_degrees
                 if face_open_chamber(motion, part_required=part_required, prior=prior,
-                                     minimum_degrees=minimum_degrees):
+                                     minimum_degrees=attempt_min_deg):
                     return True, False
                 if motion.finished:
                     return False, True

@@ -165,6 +165,52 @@ def test_wipe_from_table_retries_once_after_transport_drop(monkeypatch, tmp_path
     assert attempts == [False, True]
 
 
+def test_wipe_from_table_best_effort_counts_unconfirmed_swept_faces(monkeypatch, tmp_path):
+    env = SimpleNamespace(observation=object())
+    entry_view = (np.array([.83, .04, .96]), .02)
+    calls = {"prepare": 0}
+
+    def prepare(current_env, observation, folder, *, recover, chamber_view):
+        calls["prepare"] += 1
+        return (True, False, entry_view) if calls["prepare"] == 1 else (False, False, None)
+
+    def wipe(current_env, observation, folder, *, chamber_anchor, completed_faces,
+             require_contact_confirmation, require_sponge_return=True):
+        completed_faces.update({"floor", "front", "left"})
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "wipe.json").write_text(json.dumps({"unconfirmed_faces": ["right"]}))
+        return False, False
+
+    class DummyMotion:
+        def __init__(self, *_args):
+            self.action = np.zeros((1, 19), dtype=np.float32)
+            self.observation = env.observation
+            self.finished = False
+
+        def grip(self):
+            return 0.0
+
+        def settle_gripper(self, arm, cmd, ticks):
+            return True
+
+        def arm_poses(self):
+            return [None, np.array([.45, -.2, 1.1, 0., 0., 0., 1.])]
+
+        def wrist(self, arm, pos, rot, ticks):
+            return True
+
+        def hold(self, ticks):
+            return True
+
+    monkeypatch.setattr(pickup, "prepare_sponge", prepare)
+    monkeypatch.setattr(pickup, "wipe_chamber", wipe)
+    monkeypatch.setattr(pickup, "WorkcellMotion", DummyMotion)
+    assert pickup.wipe_from_table(
+        env, env.observation, tmp_path, require_contact_confirmation=False,
+        require_sponge_return=False, chamber_view=entry_view,
+    ) == (True, False)
+
+
 def test_regrasp_rejects_a_stereo_center_below_the_cavity_floor():
     from stage4_sponge_pickup import cavity_pinch_height
 

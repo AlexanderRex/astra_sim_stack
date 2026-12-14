@@ -199,9 +199,33 @@ def install_part(env, observation, output, *, refine_seating=True, require_open_
                     return False
                 target = measured + frame.apply(bias)
             trace.append({"tick": motion.tick, "replacement_m": target.tolist(), "grasp_attempt": attempt})
-            if not all(move_waypoint(*waypoint) for waypoint in TRAY_GRASP):
+            entry_xyz, entry_q, entry_ticks = TRAY_GRASP[0]
+            entry_pos = target + frame.apply(entry_xyz)
+            entry_rot = frame * Rotation.from_quat(entry_q)
+
+            def unfold_at_clearance():
+                actual = motion.arm_poses()[1]
+                clearance = np.array([.25, -.46, 1.44])
+                return (motion.wrist(1, clearance, Rotation.from_quat(actual[3:]), 50)
+                        and motion.wrist(1, clearance, entry_rot, 55))
+
+            if attempt > 1 and not unfold_at_clearance():
+                return False
+            if not move_waypoint(entry_xyz, entry_q, entry_ticks):
+                return False
+            actual_entry = motion.arm_poses()[1]
+            angle_err = (entry_rot.inv() * Rotation.from_quat(actual_entry[3:])).magnitude()
+            if np.linalg.norm(actual_entry[:3] - entry_pos) > .045 or angle_err > .25:
+                # Re-enter via an outboard clearance turn to escape a folded elbow branch.
+                trace.append({"tick": motion.tick, "grasp_entry_unfold_error_m": float(
+                    np.linalg.norm(actual_entry[:3] - entry_pos)), "grasp_entry_angle_err_rad": float(angle_err)})
+                if not (unfold_at_clearance() and move_waypoint(entry_xyz, entry_q, entry_ticks)):
+                    return False
+            if not all(move_waypoint(*waypoint) for waypoint in TRAY_GRASP[1:]):
                 return False
             motion.action[0, 15] = -1.
+            if not motion.hold(16):
+                return False
             for waypoint in TRAY_LIFT:
                 if not move_waypoint(*waypoint):
                     return False
