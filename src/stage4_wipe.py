@@ -515,13 +515,14 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
                         # jaws can make even a fast withdrawal lose it.
                         right_hold = min(right_hold, 25)
                     if right_contact_ticks >= right_hold:
-                        if clearance <= .012 and closing <= -.004:
+                        if clearance <= .020 and (closing <= -.004 or right_stationary_ticks < 28):
                             # Wrist lag also accumulates on the way to the wall.
-                            # Once the foam opens the jaws, hold this bounded
+                            # Once the foam opens the jaws (or before a full
+                            # stationary contact interval), hold this bounded
                             # command for a full contact interval without advancing.
                             loaded_grip = grip()
                             start_hold = steps
-                            for _ in range(25):
+                            for _ in range(28):
                                 if not step():
                                     return False
                                 if grip() - loaded_grip >= .014 or initial_grip - grip() >= .070:
@@ -885,7 +886,7 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
                 # travel that can roll it out of the fingers.
                 actual = measured_wrist()
                 action[0, 7:14] = actual
-                action[0, 7:10] += .010 * floor_normal
+                action[0, 7:10] += .018 * floor_normal
                 loaded_ticks = 0
                 for _ in range(45):
                     if floor_grasp_at_risk():
@@ -905,10 +906,12 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
             if retry == 2 and floor_loaded_long_enough and not floor_grasp_at_risk():
                 # At the final patch, a pitch tracking error can leave the
                 # foam barely clear of the floor despite apparent wrist load.
-                # Keep the attained angle and seat it vertically before sweeping.
+                # Keep the attained angle without discarding vertical preload
+                # and press deeper into the floor before sweeping.
                 actual = measured_wrist()
-                action[0, 7:14] = actual
-                lower = actual[:3] + .018 * floor_normal
+                action[0, 10:14] = actual[3:]
+                lower = actual[:3] + .035 * floor_normal
+                lower[2] = min(lower[2], float(action[0, 9]))
                 if not wrist(lower, Rotation.from_quat(actual[3:]), 24, normal=floor_normal, dwell=48,
                              stop_on_slip=floor_grasp_at_risk):
                     return None

@@ -480,35 +480,53 @@ class ServiceWorkbench(BasePolicy):
             return wipe_from_table(env, env.observation, folder, require_contact_confirmation=False,
                                    require_sponge_return=False, chamber_view=access_view)
 
-        def ensure_access(folder, *, minimum_degrees=60):
+        def ensure_access(folder, *, minimum_degrees=60, lateral_search=0.):
             motion = WorkcellMotion(env, env.observation, grippers=(-1., 1.))
             for arm, wrist in enumerate(motion.arm_poses()):
                 tucked = [.16, wrist[1], max(1.31, wrist[2])]
                 if not motion.wrist(arm, tucked, Rotation.from_quat(wrist[3:]), 50):
                     return False, motion.finished
 
+            def approach_from_table():
+                motion.pose = np.eye(3)
+                prior = table_chamber_estimate(_table(*motion.head(), TABLE_HEIGHT))
+                if prior is None and motion.drive(np.array([-.19, 0.]), 0., speed_limit=.14):
+                    rgb, camera = motion.head()
+                    measured = table_chamber_estimate(_table(rgb, camera, TABLE_HEIGHT))
+                    if measured is not None:
+                        center, yaw = measured
+                        prior = np.r_[motion.pose[:2, :2] @ center[:2] + motion.pose[:2, 2], DISK_Z], yaw + motion.yaw
+                if prior is not None:
+                    center, yaw = prior
+                    target = center[:2] - Rotation.from_euler("z", yaw).apply([.97, 0., 0.])[:2]
+                    motion.drive(target, yaw, tolerance=.045, heading_tolerance=.10, speed_limit=.19)
+
             # Observe the roof from the front before picking up the next tool.
-            prior = table_chamber_estimate(_table(*motion.head(), TABLE_HEIGHT))
-            if prior is None and motion.drive(np.array([-.19, 0.]), 0., speed_limit=.14):
-                rgb, camera = motion.head()
-                measured = table_chamber_estimate(_table(rgb, camera, TABLE_HEIGHT))
-                if measured is not None:
-                    center, yaw = measured
-                    prior = np.r_[motion.pose[:2, :2] @ center[:2] + motion.pose[:2, 2], DISK_Z], yaw + motion.yaw
-            if prior is not None:
-                center, yaw = prior
-                target = center[:2] - Rotation.from_euler("z", yaw).apply([.97, 0., 0.])[:2]
-                motion.drive(target, yaw, tolerance=.045, heading_tolerance=.10, speed_limit=.19)
+            approach_from_table()
             if motion.finished:
                 return False, True
             if face_open_chamber(motion, part_required=False, minimum_degrees=minimum_degrees):
                 return True, False
             if motion.finished:
                 return False, True
+            if lateral_search and closed_lid_anchor(*motion.head()) is None:
+                # After returning the sponge on the right tabletop, the chamber
+                # can sit out of view to the left. Strafe back along the aisle.
+                motion.pose = np.eye(3)
+                motion.drive(np.array([0., lateral_search]), 0., tolerance=.08, heading_tolerance=.14, speed_limit=.19)
+                if motion.finished:
+                    return False, True
+                approach_from_table()
+                if motion.finished:
+                    return False, True
+                if face_open_chamber(motion, part_required=False, minimum_degrees=minimum_degrees):
+                    return True, False
+                if motion.finished:
+                    return False, True
             return open_chamber(folder / "reopen", part_required=False, minimum_degrees=minimum_degrees)
 
         def install(folder):
-            opened, finished = ensure_access(folder)
+            opened, finished = ensure_access(folder, lateral_search=.75)
             if not opened:
                 return False, finished
             return install_part(env, env.observation, folder, refine_seating=False, require_open_lid=True,

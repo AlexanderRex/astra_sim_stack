@@ -839,12 +839,13 @@ def pack_part(env, observation, anchor, output, *, visual_grasp=False, require_p
                         if placed:
                             reason = "release_finished"
                         elif (not require_placement_confirmation and not finished and gripping() < .18
-                              and disk is not None and observed_box is not None
-                              and disk[2] <= BOX_RIM_Z + .006
-                              and float(np.max(np.abs(disk[:2] - observed_box))) <= BOX_HALF_WIDTH):
-                            trace.append({"step": tick, "placement_best_effort_accepted": True,
-                                          "disk_m": disk.tolist(), "observed_box_xy_m": observed_box.tolist()})
-                            reason = "release_best_effort"
+                              and disk is not None and observed_box is not None):
+                            lateral_error = float(np.max(np.abs(disk[:2] - observed_box)))
+                            height_limit = BOX_RIM_Z + (.038 if lateral_error <= .050 else .006)
+                            if disk[2] <= height_limit and lateral_error <= BOX_HALF_WIDTH:
+                                trace.append({"step": tick, "placement_best_effort_accepted": True,
+                                              "disk_m": disk.tolist(), "observed_box_xy_m": observed_box.tolist()})
+                                reason = "release_best_effort"
 
     path = Path(output)
     path.mkdir(parents=True, exist_ok=True)

@@ -165,16 +165,18 @@ def close_lid(env, observation, output, *, side_spawn=False, ready=False):
         if not motion.hold(15):
             return None
         stationary = []
-        shift_gate = .115 if allow_correction and contact else .080
+        shift_gate = .135 if allow_correction and contact else .080
+        assoc_radius = .16 if allow_correction and contact else .12
+        side_drift_limit = .14 if allow_correction and contact else .085
         for _ in range(12):
-            observed = associated_side(*side, .12)
+            observed = associated_side(*side, assoc_radius)
             if observed is not None:
                 shift, yaw = side_alignment(observed, contact)
                 trace.append({"tick": motion.tick, "contact_alignment": contact,
                               "chamber_view_m": observed[0].tolist(), "stance_error_m": shift.tolist(),
                               "stance_yaw_error_rad": yaw})
                 if (np.linalg.norm(shift) <= shift_gate and abs(yaw) <= .11
-                        and np.linalg.norm(observed[0][:2] - side[0][:2]) <= .085
+                        and np.linalg.norm(observed[0][:2] - side[0][:2]) <= side_drift_limit
                         and abs(observed[1] - side[1]) <= .11):
                     # Two competing edges can alternate between frames.
                     # Require a cluster of three compatible stationary fits.
@@ -321,6 +323,15 @@ def close_lid(env, observation, output, *, side_spawn=False, ready=False):
         if closed_lid_anchor(*motion.head(), require_panel=False) is not None:
             return result
         refreshed = chamber_from_view(*motion.head())
+        if refreshed is None and not motion.finished:
+            # Step back slightly to clear the left arm / rim before re-checking.
+            motion.action[0, 16:] = [-.10, 0., 0.]
+            backed = motion.hold(24)
+            motion.action[0, 16:] = 0.
+            if backed and motion.hold(12):
+                if closed_lid_anchor(*motion.head(), require_panel=False) is not None:
+                    return result
+                refreshed = chamber_from_view(*motion.head())
         if refreshed is None:
             return "lid_not_visible_after_press"
         aligned = align_from_side(refreshed)
