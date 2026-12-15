@@ -8,7 +8,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from astra.perception.localization import _table
-from motion_curves import rounded_curve, seen_from, smooth, wrap, wrist_at
+from motion_curves import pose_matrix, rounded_curve, seen_from, smooth, wrap, wrist_at
 from stage1_rgb_push import closed_lid_anchor, raised_lid_angle
 from stage2_extract import (
     HANDLE_TIP_Z,
@@ -62,6 +62,8 @@ OVER_WALL_TIP_Z = 1.24             # carries a held part over the chamber wall
 # is done. It may wait turned any way about the vertical, but its jaws have to close across the handle bar.
 WAIT_TURNS = tuple(range(-140, 81, 20))
 TAKE_TURNS = (-40, -20, 0, 20)
+TAKE_END_TURNS = (-20, 0, 20)      # of the part over the support, to choose the turn to take it with
+TAKE_SHOULDER_ALLOWANCE = np.deg2rad(3.)
 
 
 def new_part_poses(tray, turn):
@@ -74,11 +76,17 @@ def new_part_poses(tray, turn):
 
 
 def new_part_turn(motion, tray, stance, *, take=False):
-    """How to turn the hand over the new part for the right arm at ``stance``; with ``take`` also to take it."""
+    """How to turn the hand over the new part for the right arm at ``stance``; with ``take`` also to take it and carry
+    it on over the support (see carry_way)."""
     rooms = {}
     for turn in TAKE_TURNS if take else WAIT_TURNS:
         poses = new_part_poses(tray, turn)
-        room, travel, _ = motion.rehearse(1, poses if take else poses[:1], stance=stance)
+        room, travel, (angles, _) = motion.rehearse(1, poses[:2] if take else poses[:1], stance=stance)
+        if take and room > -.5:
+            # The way down to the part passes near the straight shoulder whichever way the hand turns: what tells
+            # the turns apart is the room on the carry after it.
+            carry = carry_over(motion, poses[1], stance, INSTALL_STANCE_IN_CHAMBER, TAKE_END_TURNS, angles)[1]
+            room = min(room + TAKE_SHOULDER_ALLOWANCE, carry)
         rooms[turn] = min(np.rad2deg(room), 20.) - 2. * max(travel - 3., 0.)
     return max(rooms, key=rooms.get)
 
@@ -111,6 +119,16 @@ CARRY_CORNER = (.07, .09)          # m; the hand turns from rising to crossing t
 CARRY_SHARES = (.25, .5, .75)      # see rounded_curve: round the corners off widely
 CARRY_RATE = .6                    # of the way per second at most
 CARRY_JOINT_SPEED = 1.3            # rad/s
+# Once the part is out of its box the robot turns to the heading it installs from, early on the way and a little
+# past it and back. Turning along with the whole way, as it goes there, the arm winds up on the way up and the
+# wrist runs into its joint limit at speed: the jolt can shake the part loose. The turn is done at the first share of
+# the way and goes the second share past.
+CARRY_TURN = (.25, .4)
+CARRY_END_TURNS = tuple(range(-40, 41, 10))    # deg, of the part over the support, as in turn_part_for
+CARRY_SAMPLES = 61                             # along the way, to rehearse it
+# The hand slows down evenly along the last leg, over the wall to above the support, and comes there already on its
+# way down, at that share of its speed across: it goes on down to set the part in without stopping over the support.
+CARRY_SINK = .25
 
 
 def carry_way(start, over, here, stance):
@@ -125,18 +143,45 @@ def carry_way(start, over, here, stance):
     across = over[0] - wrist_at(np.zeros(3), over[1]) - top
     tips += (top + aside * across / np.linalg.norm(across),)
     curve, passing = rounded_curve([start, *[(wrist_at(place, rotation), rotation) for place in tips], over],
-                                   CARRY_SHARES)
+                                   CARRY_SHARES, end_velocity=(0., 0., -CARRY_SINK), brake=True)
     risen = passing[1] / passing[-1]
+    here = np.asarray(here, dtype=float)
     shift = np.r_[np.asarray(stance[:2]) - here[:2], wrap(stance[2] - here[2])]
+    done, past = CARRY_TURN
 
     def base(u):
-        return here + smooth(u, risen, 1.) * shift
+        turned = (1. + past) * smooth(u, risen, done) - past * smooth(u, done, 1.)
+        return np.r_[here[:2] + smooth(u, risen, 1.) * shift[:2], here[2] + turned * shift[2]]
 
     def wrist(u):
         pose = curve.at(u * curve.duration)
         return pose[:3, 3], Rotation.from_matrix(pose[:3, :3])
 
     return wrist, base, risen
+
+
+def carry_room(motion, start, over, here, stance, angles=None):
+    """Joint room (rad, see WorkcellMotion.rehearse_way) of the right arm on the carry from ``start`` to ``over`` (see
+    carry_way) and on down to set the part on its support, from the joint angles ``angles`` (by default the measured
+    ones)."""
+    wrist, base, _ = carry_way(start, over, here, stance)
+    way = np.linspace(0., 1., CARRY_SAMPLES)
+    down = np.linspace(OVER_WALL_TIP_Z, SET_DOWN_TIP_Z, 6)[1:]
+    poses = [pose_matrix(*wrist(u)) for u in way] + [pose_matrix(wrist_at([0., 0., z], over[1]), over[1]) for z in down]
+    return motion.rehearse_way(1, poses, [base(u) for u in way] + [stance] * len(down), angles)[0]
+
+
+def carry_over(motion, start, here, stance, turns=CARRY_END_TURNS, angles=None):
+    """Wrist pose over the support to carry the part to from ``start`` (see carry_way): of the ``turns`` of the part,
+    the one that leaves the arm the most joint room on the way. Also that room (rad)."""
+    options = []
+    for turn in turns:
+        rotation = Rotation.from_euler("z", turn, degrees=True) * PART_GRASP
+        over = (wrist_at([0., 0., OVER_WALL_TIP_Z], rotation), rotation)
+        room = carry_room(motion, start, over, here, stance, angles)
+        options.append((round(float(np.rad2deg(room))), -abs(turn), room, over))
+    best = max(options, key=lambda option: option[:2])
+    return best[3], best[2]
 
 
 def take_new_part(motion, outcome, tray, turn, *, stance=None, clear=None):
@@ -150,6 +195,7 @@ def take_new_part(motion, outcome, tray, turn, *, stance=None, clear=None):
     """
     if turn not in TAKE_TURNS:
         turn = wait_over_new_part(motion, tray, motion.stance, take=True)
+    outcome["take_turn_deg"] = turn
     above, around, *up = new_part_poses(tray, turn)
     # Roughly over the part is enough: the hand goes down to it from there and settles before it closes.
     yield from motion.until(lambda: motion.arrived(1, .015, .15), 1.)
@@ -169,10 +215,12 @@ def take_new_part(motion, outcome, tray, turn, *, stance=None, clear=None):
             yield from motion.move(1, [(wrist_at(tip + [0., 0., .12], around[1]), None),
                                        *[(position, None) for position, _ in up]], speed=.8)
             return None
-        over = turn_part_for(motion, (0., 0.), stance)
         start = motion.reference(1)
-        wrist, base, risen = carry_way((start[:3, 3], Rotation.from_matrix(start[:3, :3])), over, motion.stance,
-                                       stance)
+        start = (start[:3, 3], Rotation.from_matrix(start[:3, :3]))
+        over, room = carry_over(motion, start, motion.stance, stance)
+        outcome["carry_room_deg"] = round(float(np.rad2deg(room)), 1)
+        outcome["carry_turn_deg"] = round(float(np.rad2deg((over[1] * PART_GRASP.inv()).as_rotvec()[2])))
+        wrist, base, risen = carry_way(start, over, motion.stance, stance)
 
         def slipped(u):
             if u < risen or "carry_grip" in outcome:
@@ -180,8 +228,9 @@ def take_new_part(motion, outcome, tray, turn, *, stance=None, clear=None):
             outcome["carry_grip"] = outcome["grip"] = motion.grip(1)
             return not .15 < outcome["grip"] < PART_HELD_RAD
 
+        # Not slowing down toward the end of the way: the hand does so along it (see CARRY_SINK).
         end = yield from motion.sweep(0., 1., CARRY_RATE, arms={1: wrist}, base=base, joint_speed=CARRY_JOINT_SPEED,
-                                      stop=slipped)
+                                      final=CARRY_RATE, stop=slipped)
         motion.stay(1)
         if end >= 1.:
             outcome["carried"] = True
@@ -210,21 +259,32 @@ SEAT_TIP_Z = HANDLE_TIP_Z + .004   # fingertips on the handle of a part resting 
 # hand stops at about that height and lets go: lower down it pushes the part onto the support and the fingers slide
 # up the handle until the part tips over.
 SET_DOWN_TIP_Z = SEAT_TIP_Z + .019
+SET_DOWN_BLEND_SHARE = .93     # of the fast way down after which the slow last bit takes over, at about its speed
+SINKING_SPEED = .03            # m/s down, at least, of a hand that comes over the support to go on down
+SINKING_STANCE_ERROR = .03     # m (+ .4 m/rad of heading), at most, of the robot from where it sets the part in then
 
 
 def install_new_part(motion, outcome, *, stance=INSTALL_STANCE_IN_CHAMBER, over=None):
     """Behaviour: set the new part in the right hand on the support in the chamber, let go of it and raise the hand.
 
     The robot has to be on its way to ``stance``. ``over`` is the wrist pose over the support that the hand has been
-    sent to already, if it has.
+    sent to already, if it has. If the hand has just come there on its way down (see take_new_part) with the robot
+    about there, it goes straight on down.
     """
     if over is None:
         over = turn_part_for(motion, (0., 0.), stance)
         motion.send(1, [over], speed=.8, turn=1.5)
+        sinking = False
+    else:
+        sinking = motion.velocity(1)[2] < -SINKING_SPEED and motion.standing_at(stance, SINKING_STANCE_ERROR)
+    outcome["went_on_down"] = sinking
     rotation = over[1]
-    yield from motion.until(lambda: motion.standing_at(stance) and motion.arrived(1, .01, .06), 6.)
-    yield from motion.move(1, [(wrist_at([0., 0., SET_DOWN_TIP_Z + .025], rotation), rotation)], speed=.7)
-    yield from motion.move(1, [(wrist_at([0., 0., SET_DOWN_TIP_Z], rotation), rotation)], speed=.12)
+    if not sinking:
+        yield from motion.until(lambda: motion.standing_at(stance) and motion.arrived(1, .01, .06), 6.)
+    # Down fast and on slowly for the last bit, without stopping in between (see BLEND_REACH: never below it).
+    yield from motion.move(1, [(wrist_at([0., 0., SET_DOWN_TIP_Z + .025], rotation), rotation)], speed=.7,
+                           share=SET_DOWN_BLEND_SHARE, blend=sinking)
+    yield from motion.move(1, [(wrist_at([0., 0., SET_DOWN_TIP_Z], rotation), rotation)], speed=.12, blend=True)
     yield from motion.until(lambda: motion.arrived(1, .004, .05), .6)
     outcome["grip"] = motion.grip(1)
     motion.grip_to(1, 1.)

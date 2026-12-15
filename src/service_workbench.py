@@ -56,7 +56,7 @@ def fast_service(env, observation, report):
     motion = WorkcellMotion(env, observation)
     part, survey = {}, BenchSurvey()
     report["sponge_in_hand"] = False
-    problem = open_with_both_hands(motion, lambda: lift_out_part(motion, part), LEFT_READY, survey=survey)
+    problem = open_with_both_hands(motion, lambda: lift_out_part(motion, part, blend=True), LEFT_READY, survey=survey)
     report.update(open_problem=problem, part=part)
     if motion.finished or problem is not None or not part.get("held"):
         return 7 if motion.finished else 1, motion
@@ -72,7 +72,7 @@ def fast_service(env, observation, report):
         return 7 if motion.finished else 4, motion
     tray = survey.tray()
     tray = NEW_PART_BOX if tray is None else tray
-    new, turn, carried = {}, {}, {}
+    new, turn, carried, placed = {}, {}, {}, {}
 
     def reach(stance):
         turn["now"] = yield from reach_over_new_part(motion, tray, stance)
@@ -81,9 +81,12 @@ def fast_service(env, observation, report):
         turn["now"] = wait_over_new_part(motion, tray, stance, take=last)
 
     def take(clear):
-        # Out of its box and on over the support while the robot goes there, once the sponge is out of the chamber.
+        # Out of its box and on over the support while the robot goes there, once the sponge is out of the chamber,
+        # and on down to set it in without stopping over the support.
         carried["over"] = yield from take_new_part(motion, new, tray, turn["now"], stance=INSTALL_STANCE_IN_CHAMBER,
                                                    clear=clear)
+        if carried["over"] is not None:
+            yield from install_new_part(motion, placed, stance=INSTALL_STANCE_IN_CHAMBER, over=carried["over"])
 
     felt = wipe_with_left_hand(motion, on_the_way=LEFT_READY[-1:], right_hand=reach, take_along=along,
                                after_wiping=take, park=SPONGE_PARK)
@@ -91,11 +94,10 @@ def fast_service(env, observation, report):
     report["sponge_in_hand"] = not felt["sponge_lost"]
     if motion.finished or not new.get("held"):
         return 7 if motion.finished else 5, motion
-    placed = {}
     if carried.get("over") is None:
         motion.send(0, [SPONGE_PARK], frame="base", speed=1., turn=2.5, joint_speed=1.4)
         motion.travel(*INSTALL_STANCE_IN_CHAMBER, speed=.9, acceleration=2.)
-    motion.run(install_new_part(motion, placed, stance=INSTALL_STANCE_IN_CHAMBER, over=carried.get("over")))
+        motion.run(install_new_part(motion, placed, stance=INSTALL_STANCE_IN_CHAMBER))
     report["install"] = placed
     if motion.finished:
         return 7, motion

@@ -8,6 +8,7 @@ import numpy as np
 from policy.base import BasePolicy
 from scipy.spatial.transform import Rotation, Slerp
 
+from astra.perception.bench_fit import fit_bench, fit_bench_position
 from astra.perception.galbot import read_sensors
 from astra.perception.localization import (
     WorkbenchLocalizer, _inside_image, _line_support, _mask_at, _roof_material_support, _table,
@@ -24,7 +25,7 @@ from stage2_extract import (
     find_support,
     open_chamber_anchor,
 )
-from motion_curves import FINGER, pointing, seen_from, smooth, wrist_at
+from motion_curves import FINGER, invert, pointing, seen_from, smooth, wrap, wrist_at
 from stage4_wipe import TABLE_HEIGHT, find_wipe_chamber, table_chamber_estimate
 from workcell_motion import LEFT, RIGHT, WorkcellMotion
 
@@ -62,6 +63,13 @@ OVER_HANDLE = .12                         # m above the place beside the handle,
 # y -.35) as the base drives past, and the robot climbs up the chamber and spins. The base backs straight off first.
 LEFT_ELBOW = np.array([.070, .444])       # m in the base frame, hand up to carry
 ELBOW_CLEAR_X = -.48                      # the elbow passes the corner behind this line, 4 cm clear of touching it
+# The chamber is found from where the episode starts. Half a degree off in heading there, the robot stands a centimetre
+# further back at the lift stance than it thinks, and the fingers, too little under the handle, slip off it as the lid
+# rises. So the robot is measured again there: the heading from the closed roof, good to a tenth of a degree, and x
+# and y from the bench outline at that heading. The outline fits best 1 cm closer to the chamber than the robot stands,
+# where the front edges of lid and rim fall together, so that much comes off.
+LIFT_FIT_BIAS = .010
+LIFT_FIT_LIMITS = (.03, np.deg2rad(1.5))  # m and rad: a re-fit that far from the first one is not believed
 
 
 def lid_point(angle, radius, above, y):
@@ -217,6 +225,30 @@ def closed_lid_anchor(rgb, camera, *, require_panel=True):
     return None if best is None or best[0] < .40 else best[1:]
 
 
+def lift_stance_fit(rgb, camera, belief):
+    """Stance (x, y, heading) measured in a head image taken at the lift stance, or None.
+
+    ``belief`` is where the robot thinks it stands. The heading is that of the closed roof, x and y those of the bench
+    outline at that heading, less LIFT_FIT_BIAS.
+    """
+    belief = np.asarray(belief, dtype=float)
+    bench = fit_bench(rgb, camera, guess=belief, spread=(LIFT_FIT_LIMITS[0], LIFT_FIT_LIMITS[0], LIFT_FIT_LIMITS[1]))
+    if bench is None or bench.score < .55 or bench.rms_px > 1.2:
+        return None
+    roof = closed_lid_anchor(rgb, camera)
+    if roof is None:
+        return None
+    heading = invert(np.array([roof[0][0], roof[0][1], roof[1]]))[2]
+    fit = fit_bench_position(rgb, camera, np.r_[bench.stance[:2], heading])
+    if fit is None or fit.score < .5:
+        return None
+    stance = fit.stance - [LIFT_FIT_BIAS, 0., 0.]
+    if (np.linalg.norm(stance[:2] - belief[:2]) > LIFT_FIT_LIMITS[0]
+            or abs(wrap(stance[2] - belief[2])) > LIFT_FIT_LIMITS[1]):
+        return None
+    return stance
+
+
 def backing_off(stance):
     """Stance straight back from ``stance`` (x, y, yaw), and turned square to the chamber, from which the left elbow
     passes in front of the chamber's front right corner; None if it does from ``stance``."""
@@ -275,7 +307,15 @@ def open_with_both_hands(motion, right_hand_next=None, left_hand_next=(), *, sur
         motion.send(LEFT, [seen_from(LIFT_STANCE, waiting)], frame="base", speed=.9, acceleration=4.)
         motion.send(RIGHT, [seen_from(LIFT_STANCE, beside_handle)], frame="base", speed=.9, acceleration=4.)
         yield from motion.until(lambda: not motion.travelling and motion.arrived(RIGHT, .02), 1.5)
-        yield from motion.until(lambda: motion.base_error < .015, .5)
+        measured = lift_stance_fit(*motion.head(), motion.stance)
+        if measured is not None:
+            moved = measured - motion.stance
+            lid["refit"] = [float(moved[0]), float(moved[1]), float(wrap(moved[2]))]
+            print(f"Lid opening: measured again at the lift stance, the robot stands ({100 * moved[0]:+.1f}, "
+                  f"{100 * moved[1]:+.1f}) cm and {np.degrees(wrap(moved[2])):+.2f} deg from where it thought")
+            chamber = invert(measured)
+            motion.anchor((np.array([chamber[0], chamber[1], DISK_Z]), float(chamber[2])))
+        yield from motion.until(lambda: motion.base_error < .005, 1.)
         motion.send(LEFT, [waiting], speed=.5)
         for attempt in range(3):
             yield from motion.move(RIGHT, [lifting_wrist(0.)], speed=.4)

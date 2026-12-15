@@ -33,6 +33,10 @@ PART_SAG = np.array([0., 0., .008])     # more with one of the disks in the hand
 DISK_Z = .961           # height used for chamber centers by the stage scripts
 JOINT_STIFFNESS = 1400. # N m/rad, of the arm drives
 STRAIGHT_SHOULDER = np.deg2rad(8.)      # of the second joint; at zero the first and third one turn about the same axis
+# A blended move (see WorkcellMotion.send) sets off at no more than this many times the speed it takes, on average, to
+# cover its way: a cubic that starts faster than three times that goes past its end and back.
+BLEND_REACH = 2.5
+BLEND_SWAY = .05        # share of its length by which a blended move may swing off its way (at least 4 mm)
 
 
 class _ArmTask:
@@ -50,6 +54,7 @@ class _ArmTask:
         self.load = np.zeros(3)        # sag caused by what the hand carries
         self.offset = np.zeros(3)      # slow correction for what is left of the sag
         self.reference = reference     # last reference in the base frame
+        self.velocity = np.zeros(3)    # of the reference, base frame (m/s)
         self.error = self.turn_error = self.speed = 0.
 
     @property
@@ -300,14 +305,19 @@ class WorkcellMotion:
 
     # -- overlapping moves ---------------------------------------------------------------------
     def send(self, arm, waypoints, *, frame="chamber", speed=.7, turn=2., acceleration=3.5, times=None,
-             joint_speed=1.25):
+             joint_speed=1.25, blend=False):
         """Start an arm through (position, rotation) waypoints; a rotation of None keeps the last one.
 
         The curve runs in the background of every step and ends at rest. Returns its duration in
-        seconds. ``times`` fixes the arrival times; otherwise they follow from the limits.
+        seconds. ``times`` fixes the arrival times; otherwise they follow from the limits. With
+        ``blend`` it sets off at the speed the arm's reference has (else from rest), so that a move
+        sent while another one is still under way takes over from it without stopping.
         """
         task = self._task(arm)
         start = self.reference(arm, frame)
+        velocity = None
+        if blend:
+            velocity = task.velocity if frame == "base" else planar_matrix(self.stance)[:3, :3] @ task.velocity
         positions, rotations = [start[:3, 3]], [Rotation.from_matrix(start[:3, :3])]
         for position, rotation in waypoints:
             positions.append(np.asarray(position, dtype=float))
@@ -317,11 +327,25 @@ class WorkcellMotion:
                      for a, b, p, q in zip(positions, positions[1:], rotations, rotations[1:])]
         else:
             steps = np.diff(np.r_[0., times])
-        curve = ArmCurve(positions, rotations, np.r_[0., np.cumsum(steps)])
+        curve = ArmCurve(positions, rotations, np.r_[0., np.cumsum(steps)], velocity)
         if times is None:
             peak_speed, peak_turn, peak_acceleration = curve.peaks()
             curve = curve.stretched(max(peak_speed / speed, peak_turn / turn,
                                         np.sqrt(peak_acceleration / acceleration), .2))
+        if velocity is not None:
+            # Going on at that speed for the whole move would carry the hand past its end and back, and going
+            # sideways to its way would swing it off that way (by up to 4/27 of the speed times the duration): set
+            # off slower if need be.
+            way = positions[-1] - positions[0]
+            length = float(np.linalg.norm(way))
+            along = way / max(length, 1e-9)
+            ahead = float(velocity @ along)
+            side = float(np.linalg.norm(velocity - ahead * along))
+            scale = min(1., BLEND_REACH * length / max(ahead * curve.duration, 1e-9),
+                        max(BLEND_SWAY * length, .004) / max(4. / 27. * side * curve.duration, 1e-9))
+            if scale < 1.:
+                velocity = velocity * scale
+                curve = ArmCurve(positions, rotations, curve.times, velocity)
         if task.source is not None and task.push is None:
             task.offset = np.zeros(3)                       # learned while something held the hand back
         task.frame, task.curve, task.clock, task.goal, task.source, task.push = frame, curve, 0., None, None, None
@@ -459,11 +483,25 @@ class WorkcellMotion:
             if not self.step():
                 return False
 
-    def move(self, arm, waypoints, **options):
-        """``send`` as a behaviour that ends when the curve does."""
+    def move(self, arm, waypoints, *, share=1., **options):
+        """``send`` as a behaviour that ends when the curve does, or once the arm's reference has covered ``share``
+        of it: then a move sent with blend takes over from it without stopping."""
         self.send(arm, waypoints, **options)
-        while not self._tasks[arm].done:
+        while not self._tasks[arm].done and self.progress(arm) < share:
             yield
+
+    def velocity(self, arm, frame="chamber"):
+        """Velocity (m/s) of the arm's reference at the last tick."""
+        task = self._tasks[arm]
+        velocity = np.zeros(3) if task is None else task.velocity
+        return velocity if frame == "base" else planar_matrix(self.stance)[:3, :3] @ velocity
+
+    def progress(self, arm):
+        """Share of its current curve that the arm's reference has covered (1 without one)."""
+        task = self._tasks[arm]
+        if task is None or task.curve is None or task.curve.duration <= 0.:
+            return 1.
+        return min(task.clock / task.curve.duration, 1.)
 
     def press(self, arm, wrist, force, point, *, distance, seconds, beyond=.03, speed=.025, patience=6.,
               stroke=None, stroke_speed=.15, friction=.5):
@@ -584,6 +622,24 @@ class WorkcellMotion:
                 return -1., travel, (q, pose)
         return margin, travel, (q, pose)
 
+    def rehearse_way(self, arm, poses, stances, start=None):
+        """Room (rad) that the joints keep on a way through wrist ``poses`` (chamber frame) with the robot at
+        ``stances``, from the joint angles ``start`` (by default the measured ones): the least distance to a joint
+        limit or to the straight shoulder. The joints are followed past their limits (where the simulator stops one
+        with a jolt, which can shake what the hand holds loose), so the room is negative on a way that needs that. A
+        joint that starts at its limit and only moves off it does not count. Also returns the joint angles at the
+        end."""
+        kinematics = self._arm_kinematics(arm)
+        start = np.asarray(read_sensors(self.observation)[1][kinematics.index] if start is None else start,
+                           dtype=float)
+        path = kinematics.follow(start, [planar_matrix(invert(np.asarray(stance, dtype=float))) @ pose
+                                         for stance, pose in zip(stances, poses)], limits=False)[1:]
+        room = np.minimum(path - kinematics.lower, kinematics.upper - path)
+        first = np.minimum(start - kinematics.lower, kinematics.upper - start)
+        closer = room < first - 1e-3
+        joints = room[closer].min() if closer.any() else np.inf
+        return min(joints, float(np.abs(path[:, 1]).min()) - STRAIGHT_SHOULDER), path[-1]
+
     def link_frames(self, arm, angles=None, stance=None):
         """Poses of the seven links of an arm (see ArmKinematics.link_frames) in the chamber frame: for the measured
         joint angles or ``angles``, with the robot where it stands or at ``stance``."""
@@ -703,6 +759,7 @@ class WorkcellMotion:
         position = after[:3, 3] + ARM_LAG * velocity + ARM_SAG + task.load + task.offset + np.clip(1.5 * error, -.05, .05)
         turn = ARM_LAG * spin + np.clip(1.2 * turn_error, -.3, .3)
         task.speed = float(np.linalg.norm((measured - task.measured)[:3, 3])) / DT
+        task.velocity = (after[:3, 3] - task.reference[:3, 3]) / DT
         task.reference, task.measured = after, measured
         return np.r_[position + lead[:3],
                      (Rotation.from_rotvec(turn + lead[3:]) * Rotation.from_matrix(after[:3, :3])).as_quat()]

@@ -84,6 +84,27 @@ class Pinch:
 
 STEEP_PINCH = Pinch(56.)          # to wipe with
 SHALLOW_PINCH = Pinch(28.)        # for a sponge in line with the robot, which is then laid down turned
+
+# The open left hand from its collision shapes, as boxes in the wrist frame: how far along the fingers from the wrist
+# (from, to), half its width along the jaws, and its extent the third way (from, to). It is widest 19 to 25 cm from the
+# wrist, at the root of the fingers: 8.6 cm either side of the middle, where the fingertips are 6.4.
+OPEN_HAND = ((0., .05, .029, .032, .061), (.05, .09, .038, -.091, .059), (.09, .17, .034, -.033, .033),
+             (.17, .19, .045, -.018, .018), (.19, .21, .086, -.018, .018), (.21, .25, .080, -.012, .012),
+             (.25, .275, .070, -.007, .007))
+
+
+def open_hand_points(spacing=.008):
+    """Points on the surface of OPEN_HAND, in the wrist frame."""
+    out = []
+    for near, far, half, low, high in OPEN_HAND:
+        lo, hi = np.array([-far, -half, low]), np.array([-near, half, high])
+        axes = [np.linspace(a, b, max(2, int(np.ceil((b - a) / spacing)) + 1)) for a, b in zip(lo, hi)]
+        grid = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, 3)
+        out.append(grid[np.any(np.isclose(grid, lo) | np.isclose(grid, hi), axis=1)])
+    return np.concatenate(out)
+
+
+OPEN_HAND_POINTS = open_hand_points()
 SPONGE_IN_HAND = STEEP_PINCH.in_hand
 
 # Inside of the chamber: direction from the inside into each face and how far along it the face is.

@@ -7,11 +7,11 @@ from scipy.spatial.transform import Rotation
 from astra.perception.galbot import GalbotCalibration
 from stage2_extract import RIM_Z
 from stage2_extract import DISK_Z, OUTLINE_RING, find_partial_rim, find_support, open_chamber_anchor
-from motion_curves import FINGER, wrist_at
+from motion_curves import FINGER, smooth, wrist_at
 from stage2_extract import PART_GRASP
 from stage3_pack import BOX_RIM_Z
 from stage5_install import (
-    INSTALL_STANCE_IN_CHAMBER, NEW_PART_TIP_Z, OVER_WALL_TIP_Z, REPLACEMENT_Z, TAKE_TURNS, WAIT_TURNS, carry_way,
+    CARRY_TURN, INSTALL_STANCE_IN_CHAMBER, NEW_PART_TIP_Z, OVER_WALL_TIP_Z, REPLACEMENT_Z, TAKE_TURNS, WAIT_TURNS, carry_way,
     consistent_seat_view, find_replacement, find_seated_replacement, new_part_poses, retry_disk_center,
 )
 
@@ -141,6 +141,14 @@ def test_the_new_part_goes_up_out_of_its_box_and_over_the_wall_to_the_support_in
         assert (wrist(u)[1].inv() * rotation).magnitude() < 1e-6
     np.testing.assert_allclose(base(risen), here)
     np.testing.assert_allclose(base(1.), INSTALL_STANCE_IN_CHAMBER, atol=1e-9)
+    # The hand comes over the support on its way down, not across, to go on down from there (see install_new_part).
+    ahead = (wrist(1.)[0] - wrist(.999)[0]) / .001
+    assert ahead[2] < -.1 and np.linalg.norm(ahead[:2]) < .05 * -ahead[2]
+    # The robot turns to its install heading early on the way, a little past it, before it gets there.
+    done, past = CARRY_TURN
+    turn = INSTALL_STANCE_IN_CHAMBER[2] - here[2]
+    assert base(done)[2] == pytest.approx(here[2] + (1. + past) * turn)
+    np.testing.assert_allclose(base(done)[:2], here[:2] + smooth(done, risen, 1.) * (INSTALL_STANCE_IN_CHAMBER[:2] - here[:2]))
     wall = np.array([[-.372, -.372], [.372, -.3245]])          # top of the chamber wall next to the box
     for u in np.linspace(0., 1., 801):
         position, rotation = wrist(u)

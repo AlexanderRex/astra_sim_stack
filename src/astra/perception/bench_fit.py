@@ -235,6 +235,12 @@ def fit_bench(rgb, camera, *, guess=None, spread=None, lid_angle=0.):
     return max((fit for fit in fits if fit is not None), key=lambda fit: fit.score - .05 * fit.rms_px, default=None)
 
 
+def fit_bench_position(rgb, camera, stance, *, lid_angle=0.):
+    """Like ``fit_bench`` from ``stance``, but with the heading held at that of ``stance``: only x and y move."""
+    points, tangents = _samples(bench_outline(lid_angle))
+    return _refine(_Edges(rgb), points, tangents, camera, stance, (6., 4., 3., 3., 3.), free=2)
+
+
 def fit_box(rgb, camera, stance, prediction=NOMINAL_BOX, spread=.07):
     """Center of the packing box in the chamber frame, from an image taken at a known stance, or None."""
     edges = _Edges(rgb, contrast=.35)

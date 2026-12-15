@@ -122,9 +122,12 @@ class ArmKinematics:
             frames.append(pose)
         return np.array(frames)
 
-    def follow(self, q, poses, damping=.01, passes=2):
-        """Joint path that the interface's damped least-squares controller takes through wrist poses."""
+    def follow(self, q, poses, damping=.01, passes=2, limits=True):
+        """Joint path that the interface's damped least-squares controller takes through wrist poses. The joints
+        stop at their limits, as in the simulator; without ``limits`` they go on, to show how far past one a path
+        would take them."""
         path = [np.asarray(q, dtype=float)]
+        low, high = (self.lower, self.upper) if limits else (-np.inf, np.inf)
         for target in poses:
             q = path[-1]
             for _ in range(passes):
@@ -132,16 +135,19 @@ class ArmKinematics:
                 error = np.r_[target[:3, 3] - pose[:3, 3],
                               Rotation.from_matrix(target[:3, :3] @ pose[:3, :3].T).as_rotvec()]
                 q = np.clip(q + jacobian.T @ np.linalg.solve(jacobian @ jacobian.T + damping ** 2 * np.eye(6), error),
-                            self.lower, self.upper)
+                            low, high)
             path.append(q)
         return np.array(path)
 
 
 class ArmCurve:
-    """Smooth wrist path through waypoints, at rest at both ends."""
+    """Smooth wrist path through waypoints, at rest at both ends; or setting off at ``velocity`` and ending at
+    ``end_velocity`` (per unit of ``times``) if given."""
 
-    def __init__(self, positions, rotations, times):
+    def __init__(self, positions, rotations, times, velocity=None, end_velocity=None):
         self.times = np.asarray(times, dtype=float)
+        self.velocity = np.zeros(3) if velocity is None else np.asarray(velocity, dtype=float)
+        self.end_velocity = np.zeros(3) if end_velocity is None else np.asarray(end_velocity, dtype=float)
         self.reference = rotations[0]
         turns = [np.zeros(3)]
         for rotation in rotations[1:]:
@@ -151,7 +157,8 @@ class ArmCurve:
                 # Keep the rotation vector on the branch nearest to the one before it.
                 vector = min((vector, vector * (1. - 2 * np.pi / angle)), key=lambda v: np.linalg.norm(v - turns[-1]))
             turns.append(vector)
-        self.position = CubicSpline(self.times, np.asarray(positions, dtype=float), bc_type="clamped")
+        self.position = CubicSpline(self.times, np.asarray(positions, dtype=float),
+                                    bc_type=((1, self.velocity), (1, self.end_velocity)))
         self.turn = CubicSpline(self.times, np.asarray(turns), bc_type="clamped")
 
     @property
@@ -168,24 +175,34 @@ class ArmCurve:
                 for values in (self.position(samples, 1), self.turn(samples, 1), self.position(samples, 2))]
 
     def stretched(self, factor):
+        """The same path, ``factor`` times slower (it still sets off and ends at the speeds it had)."""
         result = object.__new__(ArmCurve)
-        result.times, result.reference = self.times * factor, self.reference
-        result.position = CubicSpline(result.times, self.position(self.times), bc_type="clamped")
+        result.times, result.reference, result.velocity = self.times * factor, self.reference, self.velocity
+        result.end_velocity = self.end_velocity
+        result.position = CubicSpline(result.times, self.position(self.times),
+                                      bc_type=((1, self.velocity), (1, self.end_velocity)))
         result.turn = CubicSpline(result.times, self.turn(self.times), bc_type="clamped")
         return result
 
 
-def rounded_curve(poses, shares=(.1, .5, .9)):
+def rounded_curve(poses, shares=(.1, .5, .9), end_velocity=None, brake=False):
     """ArmCurve through wrist poses (position, rotation) that keeps close to the straight legs between them and rounds
     them off where they meet: it passes the points ``shares`` of the way along each leg, at times in proportion to the
-    way. Also returns the times at which it passes the poses."""
+    way (so at about unit speed), and ends at rest or at ``end_velocity``. With ``brake`` it slows down evenly along
+    the whole last leg rather than within its last bit. Also returns the times at which it passes the poses."""
     points = [poses[0]]
     for a, b in zip(poses, poses[1:]):
         turn = Slerp([0., 1.], Rotation.concatenate([a[1], b[1]]))
         points += [(a[0] + share * (np.asarray(b[0]) - a[0]), turn(share)) for share in shares] + [b]
     times = np.r_[0., np.cumsum([max(np.linalg.norm(np.asarray(b[0]) - a[0]), .3 * (a[1].inv() * b[1]).magnitude(), .02)
                                  for a, b in zip(points, points[1:])])]
-    curve = ArmCurve([np.asarray(position, dtype=float) for position, _ in points], [turn for _, turn in points], times)
+    if brake:
+        # Braking evenly from unit speed, the curve passes the share s of a last leg of length L at 2 L (1 - sqrt(1 - s)).
+        leg = len(shares) + 1
+        start, length = times[-leg - 1], times[-1] - times[-leg - 1]
+        times[-leg:] = start + 2. * length * (1. - np.sqrt(1. - np.r_[np.asarray(shares, dtype=float), 1.]))
+    curve = ArmCurve([np.asarray(position, dtype=float) for position, _ in points], [turn for _, turn in points], times,
+                     end_velocity=end_velocity)
     return curve, times[::len(shares) + 1]
 
 

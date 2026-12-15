@@ -37,6 +37,7 @@ VERTICAL_DISK_CENTER = np.array([-.3066, .0132, 0.])
 # Grasp from the two-handed opening stance: the fingers lean 28 degrees along the handle bar, which keeps
 # the right arm off its joint limits, while their pads close flat on the front and the back of the bar.
 HANDLE_TIP_Z = .980
+RISE_BLEND_SHARE = .8          # of the rise out of the chamber after which a blended carry takes over
 PART_HELD_RAD = 1.67     # the fingers stop short of this on the handle and near 1.70 when they miss it
 PART_GRASP = pointing_down(27.9, 90., 0.)
 # Keep the arm clear of the front rim as it rotates into the grasp posture.
@@ -312,9 +313,10 @@ def close_on_handle(motion, arm):
 
 
 def lift_out_part(motion, outcome, *, arm=1, center=(0., 0.), tip_z=HANDLE_TIP_Z, rotation=PART_GRASP,
-                  approach=.135, rise=.32, attempts=3):
+                  approach=.135, rise=.32, attempts=3, blend=False):
     """Behaviour: pinch the handle of a part from above and lift the part straight up by ``rise``; with ``rise`` None,
-    end as soon as the fingers close on the handle.
+    end as soon as the fingers close on the handle. With ``blend`` it ends near the top of the rise, the hand still
+    going up, for a move sent with blend to carry the part on without stopping.
 
     ``outcome["held"]`` tells whether the gripper closed on the handle.
     """
@@ -331,7 +333,8 @@ def lift_out_part(motion, outcome, *, arm=1, center=(0., 0.), tip_z=HANDLE_TIP_Z
             motion.carry(arm)
             if rise is None:
                 return
-            yield from motion.move(arm, [(wrist_at([x, y, tip_z + rise], rotation), rotation)], speed=.8)
+            yield from motion.move(arm, [(wrist_at([x, y, tip_z + rise], rotation), rotation)], speed=.8,
+                                   share=RISE_BLEND_SHARE if blend else 1.)
             outcome["grip"] = motion.grip(arm)
             outcome["held"] = .15 < outcome["grip"] < PART_HELD_RAD
             if outcome["held"]:

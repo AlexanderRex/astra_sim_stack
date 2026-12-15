@@ -22,7 +22,10 @@ from stage2_extract import (
     fit_circle,
     open_chamber_anchor,
 )
-from stage4_sponge_pickup import LEFT_READY, pinch_sponge, pinch_waypoints, reseat_sponge, reseat_waypoints
+from stage4_sponge_pickup import (
+    LEFT_READY, RESEAT_LIFT, pinch_sponge, pinch_waypoints, reseat_sponge, reseat_waypoints,
+)
+from stage4_wipe import OPEN_HAND_POINTS, SHALLOW_PINCH
 
 
 BOX_RIM_Z = .773
@@ -53,6 +56,57 @@ SHARED_STANCES = ((-.62, -1.35, 30.), (-.68, -1.00, 10.), (-.62, -1.45, 30.), (-
                   (-.62, -1.25, 30.), (-.68, -1.05, 20.), (-.68, -.75, -20.), (-.68, -.90, 0.), (-.68, -1.20, 20.))
 NOMINAL_SPONGE = np.array([-.252, -.892])
 RESEAT_COST = 8.                   # degrees of joint room that turning the sponge on the table first is worth
+BOX_FLANGE = (.175, .747)          # half width and top of the packing box's flange, ...
+BOX_WALL = (.163, BOX_RIM_Z)       # ... and of its walls
+# A sponge can lie so close to the packing box that the open hand, coming down around it, lands on the box and closes
+# on nothing. The hand keeps SPONGE_BOX_CLEARANCE from the box: the jaws may close on the sponge up to 2.5 cm off its
+# middle, away from the box, and push it into their middle as they close; and the hand may take it from its other end,
+# which moves the root of the fingers, where the hand is widest, away from the box. A grasp that still comes closer
+# costs BOX_COST degrees of joint room per metre closer. (In the eval batches the hand of every miss reached 0.4 to
+# 1.7 cm into the box; with the hand model here, which is a little bigger than the hand, 0.7 to 2 cm.) Turning the
+# sponge on the table first is ruled out unless the hand keeps that clear all the way round: a sponge that the shallow
+# pinch takes badly next to the box falls out of the hand on the turn.
+SPONGE_BOX_CLEARANCE = .010
+PINCH_SHIFTS = (0., .015, .025)
+BOX_COST = 3e3
+RESEAT_NEAR_BOX_COST = 500.
+BOX_ARRIVAL_LEAD = .15         # s after the robot that the hand gets over the box, still moving: it then goes on down
+
+
+def box_clearance(waypoints, box):
+    """Least distance of the open left hand at the wrist poses ``waypoints`` from the packing box at ``box``, negative
+    for a hand that reaches into the box's flange or walls."""
+    least = np.inf
+    for position, rotation in waypoints:
+        points = OPEN_HAND_POINTS @ rotation.as_matrix().T + np.asarray(position, dtype=float)
+        for half, top in (BOX_FLANGE, BOX_WALL):
+            beyond = np.abs(points - [box[0], box[1], .5 * (.6 + top)]) - [half, half, .5 * (top - .6)]
+            distance = np.linalg.norm(np.maximum(beyond, 0.), axis=1) + np.minimum(beyond.max(axis=1), 0.)
+            least = min(least, float(distance.min()))
+    return least
+
+
+def pinch_off_middle(sponge, heading, box):
+    """Where the jaws close on the sponge for the steep pinch along ``heading`` and how far the open hand then keeps from
+    the packing box: on its middle, or as little off it, away from the box, as keeps the hand SPONGE_BOX_CLEARANCE away."""
+    sponge = np.asarray(sponge, dtype=float)
+    if box is None:
+        return sponge, np.inf
+    jaws = np.array([-np.sin(heading), np.cos(heading)])
+    away = jaws if np.dot(sponge - box, jaws) >= 0. else -jaws
+    best = None
+    for shift in PINCH_SHIFTS:
+        center = sponge + shift * away
+        clearance = box_clearance(pinch_waypoints(center, heading)[1:], box)
+        if best is None or clearance > best[1]:
+            best = center, clearance
+        if clearance >= SPONGE_BOX_CLEARANCE:
+            break
+    return best
+
+
+def box_cost(clearance):
+    return BOX_COST * max(SPONGE_BOX_CLEARANCE - clearance, 0.)
 
 
 def release_waypoints(box, turn):
@@ -66,18 +120,28 @@ def closest_stance(heading):
     return -.49 - .05 * abs(heading) / 30.
 
 
-def sponge_grasps(sponge, long_side):
+def sponge_grasps(sponge, long_side, box=None):
     """Ways for the left hand to end up with the sponge held with the steep lean: (penalty in degrees of joint room,
-    final grasp (heading, rolled), turn first (heading, rolled, turn) or None, waypoints)."""
+    final grasp (heading, rolled), turn first (heading, rolled, turn) or None, waypoints, where the jaws close on the
+    sponge, how far the open hand keeps from the packing box at ``box``)."""
+    sponge = np.asarray(sponge, dtype=float)
     out = []
     for back in (0, 1):
         heading = long_side + np.pi * back
-        out.append((0., (heading, False), None, pinch_waypoints(sponge, heading)))
+        center, clearance = pinch_off_middle(sponge, heading, box)
+        out.append((box_cost(clearance), (heading, False), None, pinch_waypoints(center, heading), center, clearance))
     for back, rolled, turn, back2 in itertools.product((0, 1), (False, True), (-1, 1), (0, 1)):
         first = long_side + np.pi * back
         final = first + turn * np.pi / 2 + np.pi * back2
-        out.append((RESEAT_COST, (final, False), (first, rolled, turn),
-                    [*reseat_waypoints(sponge, first, rolled, turn), *pinch_waypoints(sponge, final)]))
+        turning, pinch = reseat_waypoints(sponge, first, rolled, turn), pinch_waypoints(sponge, final)
+        clearance = np.inf
+        if box is not None:
+            # On the way round as well as at the poses the hand goes through.
+            swept = [SHALLOW_PINCH.waypoints(sponge, first + turn * np.pi / 2 * u, rolled, RESEAT_LIFT)[0]
+                     for u in np.linspace(0., 1., 10)]
+            clearance = box_clearance([*turning[1:], *swept, pinch[1]], box)
+        cost = RESEAT_COST + box_cost(clearance) + (RESEAT_NEAR_BOX_COST if clearance < SPONGE_BOX_CLEARANCE else 0.)
+        out.append((cost, (final, False), (first, rolled, turn), [*turning, *pinch], sponge, clearance))
     return out
 
 
@@ -90,7 +154,7 @@ def plan_shared_stance(motion, box, sponge, long_side):
     shift = .5 * ((box - DISK_TO_BOX) + (sponge - NOMINAL_SPONGE))
     carry = motion.rehearse(1, [(wrist_at(CARRY_TIP, PART_GRASP), PART_GRASP)])
     ready = motion.rehearse(0, LEFT_READY[-1:])
-    grasps = sponge_grasps(sponge, long_side)
+    grasps = sponge_grasps(sponge, long_side, box)
     best = None
     for x, y, heading in SHARED_STANCES:
         stance = np.array([min(x + shift[0], closest_stance(heading)), y + shift[1], np.deg2rad(heading)])
@@ -100,24 +164,24 @@ def plan_shared_stance(motion, box, sponge, long_side):
             choices.append((np.rad2deg(min(carry[0], after[0])) - 2. * max(after[1] - 3., 0.), turn))
         right = max(choices)
         left = None
-        for penalty, grasp, first, waypoints in grasps:
-            if left is not None and penalty > 0. and left[0] >= 14.:
+        for penalty, grasp, first, waypoints, center, clearance in grasps:
+            if left is not None and first is not None and left[0] >= 14.:
                 break                  # no need to turn the sponge
             after = motion.rehearse(0, waypoints, stance=stance, start=ready[2])
             room = np.rad2deg(min(ready[0], after[0])) - 2. * max(after[1] - (3. if first is None else 6.), 0.) - penalty
             if left is None or room > left[0]:
-                left = room, grasp, first
+                left = room, grasp, first, center, clearance
         score = min(right[0] + 4., left[0], 20.)
         if best is None or score > best["score"]:
             best = {"score": float(score), "stance": stance, "turn": right[1], "grasp": left[1], "reseat": left[2],
-                    "joint_room_deg": [float(left[0]), float(right[0])]}
+                    "pinch": left[3], "box_clearance": left[4], "joint_room_deg": [float(left[0]), float(right[0])]}
     return best
 
 
 def place_in_box(motion, outcome, box, turn, *, arm=1):
     """Behaviour: lower the held part into the box, let go and raise the hand clear of the rim."""
     above, release = release_waypoints(box, turn)
-    yield from motion.move(arm, [release], speed=.8)
+    yield from motion.move(arm, [release], speed=.8, blend=True)
     yield from motion.until(lambda: motion.arrived(arm, .010, .06), .4)
     outcome["grip"] = motion.grip(arm)
     outcome["placed"] = .15 < outcome["grip"] < PART_HELD_RAD
@@ -137,17 +201,23 @@ def pack_and_pick_up_sponge(motion, box, sponge, long_side, *, speed=1.1):
     plan = plan_shared_stance(motion, box, sponge, long_side)
     stance, part, foam = plan["stance"], {}, {}
     above_box = seen_from(stance, release_waypoints(box, plan["turn"])[0])
-    above_sponge = seen_from(stance, pinch_waypoints(sponge, *plan["grasp"])[0] if plan["reseat"] is None else
+    pinch = plan["pinch"]
+    above_sponge = seen_from(stance, pinch_waypoints(pinch, *plan["grasp"])[0] if plan["reseat"] is None else
                              reseat_waypoints(sponge, *plan["reseat"])[0])
 
     def there():
         return not motion.travelling and motion.base_error < .015
 
     def right():
-        motion.send(1, [(wrist_at(CARRY_TIP, PART_GRASP), PART_GRASP)], frame="base", speed=.8)
+        # On from the rise out of the chamber without stopping, and over the box as the robot gets there.
+        motion.send(1, [(wrist_at(CARRY_TIP, PART_GRASP), PART_GRASP)], frame="base", speed=.8, blend=True)
         yield from motion.until(lambda: motion.travel_left < .8, 4.)
-        motion.send(1, [above_box], frame="base", speed=.8)
-        yield from motion.until(lambda: there() and motion.arrived(1, .03, .15), 2.5)
+        way = np.linalg.norm(above_box[0] - motion.reference(1, "base")[:3, 3])
+        arrive = motion.travel_left + BOX_ARRIVAL_LEAD
+        motion.send(1, [above_box], frame="base", speed=.8, blend=True,
+                    times=[arrive] if arrive > 1.5 * way / .8 else None)
+        yield from motion.until(lambda: there() and (motion.arrived(1, .03, .15) or
+                                                     motion.progress(1) > .9 and motion.lag(1) < .03), 2.5)
         yield from place_in_box(motion, part, box, plan["turn"])
 
     def left():
@@ -158,14 +228,15 @@ def pack_and_pick_up_sponge(motion, box, sponge, long_side, *, speed=1.1):
         yield from motion.until(lambda: there() and motion.arrived(0, .02, .12), 4.)
         if plan["reseat"] is not None:
             yield from reseat_sponge(motion, foam, sponge, *plan["reseat"])
-            yield from motion.move(0, [pinch_waypoints(sponge, *plan["grasp"])[0]], speed=.8)
-        yield from pinch_sponge(motion, foam, sponge, *plan["grasp"])
+            yield from motion.move(0, [pinch_waypoints(pinch, *plan["grasp"])[0]], speed=.8)
+        yield from pinch_sponge(motion, foam, pinch, *plan["grasp"])
 
     motion.travel(*stance, speed=speed, acceleration=2.)
     motion.run(right(), left())
     return {"packed": bool(part.get("placed")), "sponge_held": bool(foam.get("held")), "part_grip_rad": part.get("grip"),
             "sponge_grip_rad": foam.get("grip"), "stance": stance.tolist(), "joint_room_deg": plan["joint_room_deg"],
-            "handle_turn_deg": plan["turn"], "sponge_center": np.asarray(sponge, float).tolist(),
+            "handle_turn_deg": plan["turn"], "sponge_center": np.asarray(pinch, float).tolist(),
+            "sponge_seen_at": np.asarray(sponge, float).tolist(), "box_clearance_m": float(plan["box_clearance"]),
             "sponge_heading_rad": float(plan["grasp"][0]),
             "hand_rolled": bool(plan["grasp"][1]), "turned_on_table": plan["reseat"] is not None}
 

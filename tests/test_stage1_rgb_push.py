@@ -1,11 +1,14 @@
 import cv2
 import numpy as np
 import pytest
+from astra.perception.bench_fit import _project, fit_bench_position
 from astra.perception.galbot import JOINT_DEFAULT_POS
 
 from astra.perception.galbot import GalbotCalibration
+from motion_curves import invert
 from stage1_rgb_push import (
-    LEFT_ELBOW, LIFT_STANCE, LidPushPolicy, backing_off, closed_lid_anchor, planar_rotation, raised_lid_angle,
+    LEFT_ELBOW, LIFT_FIT_BIAS, LIFT_STANCE, LidPushPolicy, backing_off, closed_lid_anchor, lift_stance_fit,
+    planar_rotation, raised_lid_angle,
 )
 
 
@@ -35,6 +38,61 @@ def test_the_base_backs_off_first_where_the_left_elbow_would_catch_on_the_chambe
             assert first[0] <= x
             assert _elbow_x(first) < touching - .035
             assert first[0] > LIFT_STANCE[0]
+
+
+def test_bench_position_fit_holds_the_heading_and_finds_x_and_y():
+    camera = GalbotCalibration().cameras(JOINT_DEFAULT_POS)["head"]
+    truth = np.array([LIFT_STANCE[0], LIFT_STANCE[1], np.deg2rad(.4)])
+    rgb = np.full((camera.height, camera.width, 3), (62, 88, 120), dtype=np.uint8)
+    x0, x1, y0, y1 = -.352, .8475, -1.4215, .65
+    faces = (([[x0, y0, .687], [x0, y1, .687], [x0, y1, .718], [x0, y0, .718]], 150),       # front of the tabletop
+             ([[x0, y0, .718], [x1, y0, .718], [x1, y1, .718], [x0, y1, .718]], 235),       # tabletop
+             ([[-.355, .35, .775], [.349, .35, .775], [.349, .35, 1.118], [-.355, .35, 1.118]], 170),       # chamber
+             ([[-.355, -.35, .775], [-.355, .35, .775], [-.355, .35, 1.118], [-.355, -.35, 1.118]], 195),
+             ([[-.355, -.35, 1.118], [-.355, .35, 1.118], [-.355, .35, 1.137], [-.355, -.35, 1.137]], 120),  # lid
+             ([[-.355, -.35, 1.137], [.35, -.35, 1.137], [.35, .35, 1.137], [-.355, .35, 1.137]], 215))
+    for corners, shade in faces:
+        uv = _project(np.asarray(corners, dtype=float), truth, camera)
+        cv2.fillConvexPoly(rgb, np.rint(uv).astype(np.int32), (shade,) * 3, cv2.LINE_AA)
+
+    fit = fit_bench_position(rgb, camera, truth + [.006, -.005, 0.])
+
+    assert fit is not None
+    assert fit.stance[2] == truth[2]
+    # A pixel of the head camera is some 5 mm at the chamber.
+    np.testing.assert_allclose(fit.stance[:2], truth[:2], atol=.003)
+
+
+def test_the_lift_stance_fit_takes_the_heading_from_the_roof_and_x_and_y_from_the_bench(monkeypatch):
+    class Fit:
+        def __init__(self, stance, score=.7, rms_px=.6):
+            self.stance, self.score, self.rms_px = np.asarray(stance, dtype=float), score, rms_px
+
+    belief = np.array([-.806, .247, 0.])
+    truth = np.array([-.816, .240, np.deg2rad(.5)])
+    held = {}
+
+    def position(rgb, camera, start):
+        held["start"] = np.array(start)
+        return Fit([truth[0] + LIFT_FIT_BIAS, truth[1], start[2]])
+
+    roof = invert(truth)
+    monkeypatch.setattr("stage1_rgb_push.fit_bench", lambda *_, **__: Fit(truth + [LIFT_FIT_BIAS, .003, -.006]))
+    monkeypatch.setattr("stage1_rgb_push.closed_lid_anchor", lambda *_: (roof[:2], roof[2]))
+    monkeypatch.setattr("stage1_rgb_push.fit_bench_position", position)
+
+    stance = lift_stance_fit(None, None, belief)
+
+    np.testing.assert_allclose(stance, truth, atol=1e-9)
+    np.testing.assert_allclose(held["start"], [truth[0] + LIFT_FIT_BIAS, truth[1] + .003, truth[2]], atol=1e-9)
+    # A measurement far from the belief, or a poor fit of the bench, leaves the belief alone.
+    assert lift_stance_fit(None, None, belief + [.035, 0., 0.]) is None
+    assert lift_stance_fit(None, None, belief + [0., 0., np.deg2rad(2.5)]) is None
+    monkeypatch.setattr("stage1_rgb_push.fit_bench", lambda *_, **__: Fit(truth, score=.45))
+    assert lift_stance_fit(None, None, belief) is None
+    monkeypatch.setattr("stage1_rgb_push.fit_bench", lambda *_, **__: Fit(truth))
+    monkeypatch.setattr("stage1_rgb_push.closed_lid_anchor", lambda *_: None)
+    assert lift_stance_fit(None, None, belief) is None
 
 
 @pytest.mark.parametrize("roof_value", [58, 201, 252])

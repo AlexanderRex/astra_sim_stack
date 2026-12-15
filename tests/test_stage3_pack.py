@@ -8,7 +8,33 @@ from scipy.spatial.transform import Rotation
 from astra.perception.galbot import GalbotCalibration
 from stage2_extract import RIM_Z
 from stage2_extract import open_chamber_anchor
-from stage3_pack import BOX_HALF_WIDTH, BOX_RIM_Z, box_center, box_content_change, packed_disk_pose, packed_handle
+from stage3_pack import (
+    BOX_HALF_WIDTH, BOX_RIM_Z, SPONGE_BOX_CLEARANCE, box_center, box_clearance, box_content_change, packed_disk_pose,
+    packed_handle, sponge_grasps,
+)
+from stage4_sponge_pickup import pinch_waypoints
+
+
+def test_the_sponge_is_taken_so_that_the_open_hand_keeps_clear_of_the_packing_box():
+    # An eval episode: the sponge 23 cm from the middle of the box, lying 25 degrees off the robot's heading. Taken from
+    # its middle as planned (205 degrees), the open hand came down on the box and closed on nothing.
+    sponge, box, long_side = np.array([-.2165, -.9315]), np.array([-.1762, -1.1640]), np.deg2rad(25.)
+    assert box_clearance(pinch_waypoints(sponge, long_side + np.pi)[1:], box) < -.01
+    direct = sponge_grasps(sponge, long_side, box)[:2]
+    near, far = direct
+    # From its other end, and with the jaws 1.5 cm off its middle, away from the box, the hand keeps clear and that
+    # grasp costs nothing.
+    assert near[0] == 0. and near[5] >= SPONGE_BOX_CLEARANCE
+    shift = near[4] - sponge
+    np.testing.assert_allclose(np.linalg.norm(shift), .015, atol=1e-9)
+    jaws = np.array([-np.sin(long_side), np.cos(long_side)])
+    assert abs(shift @ jaws) > .0149 and (near[4] - box) @ shift > (sponge - box) @ shift
+    # The other way round it still reaches into the box with the most the jaws may move, and pays for it.
+    assert far[5] < 0. and far[0] > 20.
+    # Far from the box the jaws close on its middle.
+    for grasp in sponge_grasps(sponge + [0., .10], long_side, box):
+        assert grasp[0] in (0., 8.)
+    np.testing.assert_allclose(sponge_grasps(sponge + [0., .10], long_side, box)[1][4], sponge + [0., .10])
 
 
 def test_rim_fit_corrects_the_prior():
