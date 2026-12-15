@@ -132,23 +132,41 @@ def side_wrist(degrees):
     return np.array([np.interp(degrees, angles, points[:, k]) for k in range(3)]), pointing(*SIDE_TURN)
 
 
-def close_lid_from_the_side(motion, report, *, rate=40.):
+SIDE_RISEN_SHARE = .85                  # of a rise still under way, after which the hand goes on round without stopping
+
+
+def side_stance():
+    return np.array([*SIDE_STANCE[:2], np.deg2rad(SIDE_STANCE[2])])
+
+
+def head_for_the_side(motion):
+    """Start the robot toward the stance from which it closes the lid (see close_lid_from_the_side)."""
+    motion.travel(*side_stance(), speed=.9, acceleration=2., turn=1.3)
+
+
+def close_lid_from_the_side(motion, report, *, rate=40., under_way=False):
     """Behaviour: close the open lid with the right hand from beside the chamber's right side.
 
     The hand rises out of the chamber, the robot turns to face along the table and the hand comes round the lid's
     right edge to behind it. Then it sweeps toward the robot's left and down round the hinge at up to ``rate`` degrees
     per second, pushing the lid shut, holds it down a moment and rises off it. The left arm is left alone.
+    ``under_way``: the robot is already on its way (head_for_the_side) and the hand on its way up out of the
+    chamber, as high as it would rise here first; it goes on round from near the top of that rise without stopping.
     """
     start, rotation = side_wrist(SIDE_PATH[0][0])
     beside = start + [0., -SIDE_OUT, 0.]
     front = beside + [-SIDE_FRONT, 0., 0.]
-    stance = np.array([*SIDE_STANCE[:2], np.deg2rad(SIDE_STANCE[2])])
+    stance = side_stance()
     motion.grip_to(1, -1.)
-    wrist = motion.in_chamber(1)
-    motion.travel(*stance, speed=.9, acceleration=2., turn=1.3)
-    yield from motion.move(1, [(wrist[:3, 3] + [0., 0., SIDE_RAISE], None)], speed=1.)
+    if under_way:
+        yield from motion.until(lambda: motion.progress(1) >= SIDE_RISEN_SHARE, 1.5)
+    else:
+        wrist = motion.in_chamber(1)
+        head_for_the_side(motion)
+        yield from motion.move(1, [(wrist[:3, 3] + [0., 0., SIDE_RAISE], None)], speed=1.)
     # Held still in the base frame while the robot turns, the hand stays off to the right of the chamber.
-    motion.send(1, [seen_from(stance, (front, rotation))], frame="base", speed=1., turn=2.5, joint_speed=1.6)
+    motion.send(1, [seen_from(stance, (front, rotation))], frame="base", speed=1., turn=2.5, joint_speed=1.6,
+                blend=under_way)
     # (The wrist keeps about 6 degrees off its turn here: only the position matters.)
     yield from motion.until(lambda: motion.standing_at(stance, .03) and motion.arrived(1, .02, .25), 5.)
     motion.send(1, [(beside, rotation), (start, rotation)], speed=.9, joint_speed=2.)

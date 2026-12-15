@@ -51,6 +51,9 @@ TAKEOVER_ANGLE = np.deg2rad(43.)         # the left hand takes the lid over here
 # where it would bounce back onto the fingers, and within reach of the hand that closes it again: pushed to 76
 # degrees it coasts on to some 78 to 80, where the closing hand still gets behind it.
 PUSHED_OPEN_ANGLE = np.deg2rad(76.)
+PUSH_HOLD = .1                            # s at most that the left hand stays at the end of its push
+LEFT_AWAY_SHARE = .7                      # of the move back off the lid, after which the hand goes on without stopping
+LEFT_JOINT_SPEED = 1.45                   # rad/s on the way on (the simulator holds the arm joints to 1.5)
 WAITING_TIP = np.array([-.385, PUSH_Y, 1.282])   # left fingertips in front of the chamber, above its wall
 ENTRY_TIP = np.array([-.187, PUSH_Y, 1.258])     # ... and inside, below the rising lid
 # Base-frame positions that carry the hands over the corner of the chamber on the way, and how far
@@ -351,13 +354,15 @@ def open_with_both_hands(motion, right_hand_next=None, left_hand_next=(), *, sur
         lid["taken"] = True
         for lid["angle"] in motion.sweep(TAKEOVER_ANGLE - .05, PUSHED_OPEN_ANGLE, push_rate, arms={LEFT: pushing_wrist}):
             yield
-        yield from motion.until(lambda: motion.arrived(LEFT, .015, .1), .4)
-        yield from motion.move(LEFT, [pushing_wrist(PUSHED_OPEN_ANGLE, -.05)], speed=.6)
-        # One straight leg after the other: where the elbow ends up depends on the way there.
-        for pose in left_hand_next[:-1]:
-            yield from motion.move(LEFT, [pose], frame="base", speed=1., joint_speed=1.4)
+        # The lid has coasted on to where it stays by the time the push ends (the hand never quite gets to the end of
+        # it: it waited the whole 0.4 s it once had in every run).
+        yield from motion.until(lambda: motion.arrived(LEFT, .015, .1), PUSH_HOLD)
+        yield from motion.move(LEFT, [pushing_wrist(PUSHED_OPEN_ANGLE, -.05)], speed=.6,
+                               share=LEFT_AWAY_SHARE if len(left_hand_next) > 1 else 1.)
+        # Through the poses without stopping, taking over from the move back off the lid: where the elbow ends up
+        # depends on the way there (see stage4_sponge_pickup.LEFT_READY).
         if left_hand_next:
-            motion.send(LEFT, left_hand_next[-1:], frame="base", speed=1., joint_speed=1.4)
+            motion.send(LEFT, left_hand_next, frame="base", speed=1., joint_speed=LEFT_JOINT_SPEED, blend=True)
 
     def look_around():
         while motion.chamber is None and not lid["problem"]:

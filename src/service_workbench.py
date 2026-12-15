@@ -38,7 +38,7 @@ from stage5_install import (
     take_new_part,
     wait_over_new_part,
 )
-from stage6_close import PARK_RIGHT, close_lid, close_lid_from_the_side
+from stage6_close import PARK_RIGHT, close_lid, close_lid_from_the_side, head_for_the_side
 import workcell_motion
 from workcell_motion import WorkcellMotion
 
@@ -89,7 +89,8 @@ def fast_service(env, observation, report):
         carried["over"] = yield from take_new_part(motion, new, tray, turn["now"], stance=INSTALL_STANCE_IN_CHAMBER,
                                                    clear=clear)
         if carried["over"] is not None:
-            yield from install_new_part(motion, placed, stance=INSTALL_STANCE_IN_CHAMBER, over=carried["over"])
+            yield from install_new_part(motion, placed, stance=INSTALL_STANCE_IN_CHAMBER, over=carried["over"],
+                                        leave=lambda: head_for_the_side(motion))
 
     felt = wipe_with_left_hand(motion, on_the_way=LEFT_READY[-1:], right_hand=reach, take_along=along,
                                after_wiping=take, park=SPONGE_PARK)
@@ -100,12 +101,13 @@ def fast_service(env, observation, report):
     if carried.get("over") is None:
         motion.send(0, [SPONGE_PARK], frame="base", speed=1., turn=2.5, joint_speed=1.4)
         motion.travel(*INSTALL_STANCE_IN_CHAMBER, speed=.9, acceleration=2.)
-        motion.run(install_new_part(motion, placed, stance=INSTALL_STANCE_IN_CHAMBER))
+        motion.run(install_new_part(motion, placed, stance=INSTALL_STANCE_IN_CHAMBER,
+                                    leave=lambda: head_for_the_side(motion)))
     report["install"] = placed
     if motion.finished:
         return 7, motion
     closed = {}
-    motion.run(close_lid_from_the_side(motion, closed))
+    motion.run(close_lid_from_the_side(motion, closed, under_way=bool(placed.get("rising"))))
     report["close"] = closed
     if motion.finished:
         return 7, motion

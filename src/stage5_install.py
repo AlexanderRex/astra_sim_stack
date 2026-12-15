@@ -117,8 +117,8 @@ def reach_over_new_part(motion, tray, stance):
 CARRY_RISE = .13                   # m, straight up out of the box (its rim is 4 cm above the part)
 CARRY_CORNER = (.07, .09)          # m; the hand turns from rising to crossing the wall that far below and beside the top
 CARRY_SHARES = (.25, .5, .75)      # see rounded_curve: round the corners off widely
-CARRY_RATE = .6                    # of the way per second at most
-CARRY_JOINT_SPEED = 1.3            # rad/s
+CARRY_RATE = .7                    # of the way per second at most
+CARRY_JOINT_SPEED = 1.4            # rad/s
 # The robot turns no faster than that (rad/s) and speeds its turn up or down no faster than that (rad/s^2), as on its
 # own moves (see BaseCurve): pushed harder it falls behind, and the arm, making up for it, swings the part about.
 CARRY_BASE_TURN, CARRY_BASE_SPIN = .9, 2.5
@@ -269,20 +269,34 @@ SET_DOWN_BLEND_SHARE = .93     # of the fast way down after which the slow last 
 # circle, a little lower than where it set it down (see motion_curves.circling): where the hole comes over the post,
 # the part goes down over it. The circle covers parts up to some 12 mm off; the part moves about half as far as the
 # hand where it drags on the post top. (Stopping the circle where the fingertips come down let go of parts that had
-# only tipped off the post top.)
-SEAT_CIRCLE_RADIUS = .008      # m; 0 for none
+# only tipped off the post top.) It seated the part flat 86% of the time against 63% without it, but a part tilted
+# on the post top is still placed (its centre is well within 5 cm of where the old one was), and no part has failed
+# to be placed for want of it. Once it tipped a part up 22 deg on the post top instead, and the hand lifted that one
+# out of the chamber as it went up. It is left out, which saves 1.2 s.
+SEAT_CIRCLE_RADIUS = 0.        # m; 0 for none (.008 to seat the part flat more often)
 SEAT_CIRCLE_DROP = .008        # m
 SEAT_CIRCLE_SECONDS = .9
+# Letting go: the hand sets off up shortly after the fingers start to open, unless the part turned in them (the
+# reading closes further than when it was carried, up to 1.627 rad; a part tipped 22 deg on the post top read
+# 1.680 and was lifted out of the chamber by a hand that went up .15 s after letting go at .9 m/s): then it waits
+# longer and goes up slower, as it did before.
+RELEASE_SECONDS, RELEASE_RISE_SPEED = .15, .9
+TURNED_PART_GRIP = 1.635                # rad
+TURNED_RELEASE_SECONDS, TURNED_RISE_SPEED = .25, .6
+LEAVE_RAISE = .10                       # m, the rise the lid closing would otherwise start with (stage6_close.SIDE_RAISE)
 SINKING_SPEED = .03            # m/s down, at least, of a hand that comes over the support to go on down
 SINKING_STANCE_ERROR = .03     # m (+ .4 m/rad of heading), at most, of the robot from where it sets the part in then
 
 
-def install_new_part(motion, outcome, *, stance=INSTALL_STANCE_IN_CHAMBER, over=None):
+def install_new_part(motion, outcome, *, stance=INSTALL_STANCE_IN_CHAMBER, over=None, leave=None):
     """Behaviour: set the new part in the right hand on the support in the chamber, let go of it and raise the hand.
 
     The robot has to be on its way to ``stance``. ``over`` is the wrist pose over the support that the hand has been
     sent to already, if it has. If the hand has just come there on its way down (see take_new_part) with the robot
-    about there, it goes straight on down.
+    about there, it goes straight on down. With ``leave``, called once the hand has let go and sets off up (unless
+    the part turned in the fingers), the behaviour ends there: the hand goes on up LEAVE_RAISE higher than it
+    otherwise would, while whatever ``leave`` started (the robot on its way to close the lid) gets under way;
+    ``outcome["rising"]`` tells whether it did.
     """
     if over is None:
         over = turn_part_for(motion, (0., 0.), stance)
@@ -300,14 +314,23 @@ def install_new_part(motion, outcome, *, stance=INSTALL_STANCE_IN_CHAMBER, over=
     yield from motion.move(1, [(wrist_at([0., 0., SET_DOWN_TIP_Z], rotation), rotation)], speed=.12, blend=True)
     yield from motion.until(lambda: motion.arrived(1, .004, .05), .6)
     if SEAT_CIRCLE_RADIUS > 0.:
+        # The circling starts and ends at rest by itself: no need to ease the sweep in and out.
         yield from motion.sweep(0., 1., 1. / SEAT_CIRCLE_SECONDS, arms={1: circling(
-            [0., 0., SET_DOWN_TIP_Z], rotation, SEAT_CIRCLE_RADIUS, drop=SEAT_CIRCLE_DROP)})
+            [0., 0., SET_DOWN_TIP_Z], rotation, SEAT_CIRCLE_RADIUS, drop=SEAT_CIRCLE_DROP)}, acceleration=10.)
         motion.stay(1)
     outcome["grip"] = motion.grip(1)
+    turned = outcome["grip"] > TURNED_PART_GRIP
     motion.grip_to(1, 1.)
     motion.carry(1, False)
-    yield from motion.wait(.25)
-    yield from motion.move(1, [(wrist_at([0., 0., SEAT_TIP_Z + .16], rotation), rotation)], speed=.6)
+    yield from motion.wait(TURNED_RELEASE_SECONDS if turned else RELEASE_SECONDS)
+    outcome["rising"] = leave is not None and not turned
+    if outcome["rising"]:
+        motion.send(1, [(wrist_at([0., 0., SEAT_TIP_Z + .16 + LEAVE_RAISE], rotation), rotation)],
+                    speed=RELEASE_RISE_SPEED)
+        leave()
+        return
+    yield from motion.move(1, [(wrist_at([0., 0., SEAT_TIP_Z + .16], rotation), rotation)],
+                           speed=TURNED_RISE_SPEED if turned else RELEASE_RISE_SPEED)
 
 
 def find_replacement(rgb, camera, prediction, yaw):

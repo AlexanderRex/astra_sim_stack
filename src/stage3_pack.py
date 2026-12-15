@@ -255,7 +255,7 @@ def pack_and_pick_up_sponge(motion, box, sponge, long_side, *, speed=1.1):
         # Stay above the chamber until the whole hand is past its right wall.
         yield from motion.until(lambda: motion.in_chamber(0)[1, 3] < -.50 and motion.arrived(0, .10, .6), 5.)
         motion.grip_to(0, 1.)
-        motion.send(0, [above_sponge], frame="base", speed=1., joint_speed=1.4)
+        motion.send(0, [above_sponge], frame="base", speed=1., joint_speed=1.45)
         yield from motion.until(lambda: there() and motion.arrived(0, .02, .12), 4.)
         if plan["reseat"] is not None:
             yield from reseat_sponge(motion, foam, sponge, *plan["reseat"])

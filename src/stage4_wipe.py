@@ -134,7 +134,8 @@ WIPE_ROUTE =((np.array([.437, .021, 1.590]), pointing(11.0, -11.4, 170.9)),
                ((-.027, -.161, 1.022), pointing(31.4, -106.1, 144.0)),
                ((-.028, -.175, 1.035), pointing(51.9, -79.8, 63.1)),
                ((-.173, .138, .990), pointing(67.9, -96.4, 1.0))))
-WIPE_WAY_RATE = .6                 # of a way from one face to the next per second at most
+WIPE_WAY_RATE = .85                # of a way from one face to the next per second at most
+WIPE_WAY_JOINT_SPEED = 1.45        # rad/s; the sim holds arm joints to 1.5
 ABOVE_RIM = 1.16                   # m, height at which a held object passes over the walls of the chamber
 # On the way in to the first face the hand passes the poses on the way to the table and the hub, which take the arm
 # to the first face in the posture the route was planned for, but lower down, so that the sponge goes over the rim
@@ -153,7 +154,7 @@ WIPE_FORCE = 14.                   # N; the faces push back up to twice as hard,
 # late in its stroke). So the walls are pressed harder; the floor, with the arm's weight on it, never broke off.
 WALL_FORCE = 20.                   # N
 WIPE_FRICTION = .5                 # of the force, felt along a stroke
-WIPE_STROKE_SPEED = .12            # m/s at most
+WIPE_STROKE_SPEED = .15            # m/s at most
 # The floor is wiped across the front wall, and the forearm passes close over it and the left wall. The elbow of the
 # arm hangs lower than planned, more so the longer the hand presses (the arm's controller leaves it where its weight
 # takes it), and on its way down to the floor the forearm can come to rest on the walls with the sponge still off the
@@ -630,7 +631,8 @@ def wipe_with_left_hand(motion, *, on_the_way=(), right_hand=None, take_along=No
         """From one face to the next inside the chamber while the robot moves from one stance to the next."""
         def wrist(u):
             return _between(start, middle, 2. * u) if u < .5 else _between(middle, end, 2. * u - 1.)
-        yield from motion.sweep(0., 1., WIPE_WAY_RATE, arms={0: wrist}, base=lambda u: here + u * (there - here))
+        yield from motion.sweep(0., 1., WIPE_WAY_RATE, arms={0: wrist}, base=lambda u: here + u * (there - here),
+                                joint_speed=WIPE_WAY_JOINT_SPEED)
 
     def wipe():
         low = [(position - [0., 0., ENTRY_DROPS[0]], turn) for position, turn in on_the_way]
@@ -649,37 +651,32 @@ def wipe_with_left_hand(motion, *, on_the_way=(), right_hand=None, take_along=No
                 yield from motion.until(clear, 3.)
                 return
             yield from motion.until(lambda: motion.standing_at(stance), 1.)
-            planned = stance
             if face == "floor":
-                yield from motion.until(lambda: motion.arrived(0, .01, .08), .6)
+                yield from motion.until(lambda: motion.arrived(0, .01, .08), .3)
+                # The way on to the next face sets off from where the robot ends up turned.
                 stance = yield from lift_forearm(motion, report, stance)
             yield from wipe_face(motion, report, sponge, face, rotation, center, stroke)
             flags["wiped"] = number == last
             holding()
             # Off the face where the stroke ended, without sliding back along it.
             off = sponge.near(face, rotation, center + stroke)
-            yield from motion.move(0, [off], speed=.6)
-            if stance is not planned:
-                # Back to where the way on was planned from.
-                motion.stay(0)
-                motion.travel(*planned, speed=.5, acceleration=1.5, turn=.6)
-                yield from motion.until(lambda: motion.standing_at(planned), 1.5)
-                stance = planned
             if number < last:
+                yield from motion.move(0, [off], speed=.6)
                 yield from motion.until(lambda: flags["right_done"], 12.)
                 after = route[number + 1]
                 if take_along is not None:
                     take_along(after[-1], number + 1 == last)
                 yield from way(off, ways[number], after[4], stance, after[-1])
             else:
-                yield from motion.move(0, [out], speed=.6)
+                # Straight back off the face to where the hand came down, and up without stopping.
+                yield from motion.move(0, [out], speed=.8, share=.85)
                 up = seen_from(stance, (out[0] + [0., 0., lift], rotation))
                 if park is None:
                     fly(up)
                     yield from motion.until(lambda: motion.arrived(0, .03, .2), 3.)
                     fly(hub)
                 else:
-                    motion.send(0, [up, park], frame="base", speed=1., turn=3., joint_speed=1.4)
+                    motion.send(0, [up, park], frame="base", speed=1., turn=3., joint_speed=1.4, blend=True)
                 yield from motion.until(clear, 3.)
 
     def clear():

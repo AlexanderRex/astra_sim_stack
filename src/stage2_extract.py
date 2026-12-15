@@ -298,6 +298,9 @@ def find_partial_rim(rgb, camera, prior):
     return np.r_[seat, DISK_Z], float(yaws[index])
 
 
+ABOVE_JOINT_SPEED = 1.45    # rad/s on the way to over a handle (the simulator holds the arm joints to 1.5)
+
+
 def close_on_handle(motion, arm):
     """Behaviour: close a gripper until its fingers stop. Returns whether they stopped on a handle bar."""
     motion.grip_to(arm, -1.)
@@ -323,7 +326,8 @@ def lift_out_part(motion, outcome, *, arm=1, center=(0., 0.), tip_z=HANDLE_TIP_Z
     motion.grip_to(arm, 1.)
     for attempt in range(attempts):
         x, y = np.asarray(center) + (0., .006 * (-1) ** attempt * (attempt > 0))
-        yield from motion.move(arm, [(wrist_at([x, y, tip_z + approach], rotation), rotation)], speed=.9)
+        yield from motion.move(arm, [(wrist_at([x, y, tip_z + approach], rotation), rotation)], speed=.9,
+                               joint_speed=ABOVE_JOINT_SPEED)
         yield from motion.move(arm, [(wrist_at([x, y, tip_z], rotation), rotation)], speed=.5)
         yield from motion.until(lambda: motion.arrived(arm, .006, .05), .5)
         outcome["attempts"] = attempt + 1

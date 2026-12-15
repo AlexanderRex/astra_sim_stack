@@ -29,10 +29,15 @@ LIFT_Q = Rotation.from_quat([-.104, -.247, -.949, -.166])
 # Pickup with the left hand, see also SPONGE_IN_HAND.
 PINCH_HEIGHT = .225                # of the approach and of the first lift
 RESEAT_LIFT = .04                  # m, how high the hand carries the sponge while it turns it on the table
-# Base-frame poses of the left hand on the way from the lid to the table, one straight leg each. They bring the
-# elbow down, away from joint limits and from the straight shoulder. The last one is where the hand waits for the
-# robot to get to the table and where it returns to with the sponge, so that wiping always starts the same way.
-LEFT_READY = ((np.array([.424, .424, 1.226]), pointing(-12.3, -85.2, -175.3)),
+# Base-frame poses of the left hand on the way from the lid to the table. They bring the elbow down, away from joint
+# limits and from the straight shoulder. The last one is where the hand waits for the robot to get to the table and
+# where it returns to with the sponge, so that wiping always starts the same way. The hand passes the first one
+# without stopping. (Through it, the arm turns its joints to the posture over the sponge that it had after a stop at
+# the one before, at (.424, .424, 1.226) and pointing(-12.3, -85.2, -175.3), within .04 rad, and the busiest joint
+# turns half as far: 2.4 s instead of 3.9 s at 1.45 rad/s, as the IK model has it; found by a search over the first
+# pose from the postures of five dev runs. It also keeps the hand higher over the chamber, 1.40 m against 1.29 m.)
+PINCH_JOINT_SPEED = 1.45                   # rad/s, down around the sponge and up with it (the joints are held to 1.5)
+LEFT_READY = ((np.array([.417, .308, 1.401]), Rotation.from_quat([-.24076, -.35054, -.69770, -.57651])),
               (np.array([.430, .201, 1.460]), pointing(-34.3, -41.3, 16.3)))
 
 
@@ -121,13 +126,13 @@ def pinch_sponge(motion, outcome, center, heading, rolled=False, *, arm=LEFT, pi
     """
     above, around = pinch_waypoints(center, heading, rolled, pinch)
     motion.grip_to(arm, 1.)
-    yield from motion.move(arm, [around], speed=.8)
+    yield from motion.move(arm, [around], speed=.8, joint_speed=PINCH_JOINT_SPEED)
     yield from motion.until(lambda: motion.arrived(arm, .006, .05), .5)
     yield from close_jaws(motion, arm)
     motion.grip_to(arm, 1.)
     yield from motion.wait(.06)
     outcome["grip"] = yield from close_jaws(motion, arm)
-    yield from motion.move(arm, [above], speed=.8)
+    yield from motion.move(arm, [above], speed=.8, joint_speed=PINCH_JOINT_SPEED)
     outcome["grip"] = motion.grip(arm)
     outcome["held"] = SPONGE_GRIP_RAD[0] < outcome["grip"] < SPONGE_GRIP_RAD[1]
 

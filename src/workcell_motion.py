@@ -46,6 +46,12 @@ ARM_LAG = .234          # s, how far an arm trails its commanded pose
 PRESS_SHORT = .006      # m before the expected touch from which a hand that stops is taken to touch
 PRESS_BOOST = .012      # m that a hand stopped short of that may be pushed on, ...
 PRESS_BOOST_RATE = .03  # m/s ... and how fast
+# The hand eases off toward the expected touch at this rate (1/s) and comes on at its slow pace (see press) from this
+# far (m) before it: the faces were found within 6 mm of where they were expected (100 eval episodes).
+PRESS_EASE_RATE, PRESS_EASE = 6., .005
+# A push starts once what it takes to hold the hand up (see press) has kept within this much (m) for that many ticks
+# with the hand slower than that (m/s), or after the last of these seconds.
+PRESS_HOLD_SPREAD, PRESS_HOLD_TICKS, PRESS_HOLD_SPEED, PRESS_SETTLE = .0005, 5, .010, .8
 BASE_SMOOTHING = .1     # per tick, applied to base velocity commands by the interface
 ARM_SAG = np.array([0., 0., .0105])     # m, how far an arm hangs below its commanded pose under its own weight
 BASE_HEIGHT = .032      # m, height of the level base frame in the fixed frame of the reported hand poses
@@ -578,9 +584,27 @@ class WorkcellMotion:
         def advance():
             return float(direction @ ((self.in_chamber(arm) - target["pose"]) @ spot)[:3])
 
-        # What it takes to hold the hand here shows only when it is at rest. (Some hands keep a few degrees off the
-        # turn asked of them all along, which does not change that.)
-        yield from self.until(lambda: self.arrived(arm, .004, .09) and self._task(arm).speed < .006, .8)
+        # What it takes to hold the hand here: what the command is ahead of the hand along the push, apart from its
+        # speed (as _push_lead takes it when the push begins). For a few ticks after a quick move the hand swings about
+        # where it stopped and that is off by up to 10 mm; taken as the hand first passed through rest, it came out up
+        # to 5 mm off, and the hand crept up to the face and pressed it with half the force or less, or pressed it
+        # twice as hard. Then it keeps within half a millimetre, even while the hand still creeps on for a second
+        # (some hands keep a few degrees off the turn asked of them all along, which does not change that either).
+        hold = []
+
+        def settled():
+            task = self._task(arm)
+            measured = self.arm_poses()[arm][:3]
+            along = planar_matrix(self.stance)[:3, :3].T @ direction
+            ahead = self.action[0, 7 * arm:7 * arm + 3] - measured - ARM_LAG / DT * (measured - task.measured[:3, 3])
+            hold.append(float(along @ ahead))
+            return (steady(hold, PRESS_HOLD_TICKS, PRESS_HOLD_SPREAD) and task.speed < PRESS_HOLD_SPEED
+                    and self.arrived(arm, .004, .09))
+
+        # (And as near where it is sent as before: let the push begin with the hand up to 10 mm off, it touched up to
+        # 8 mm earlier or later than it should, and a face 6 mm early is taken for a misjudged hold, pushed on at 60 N
+        # for the whole patience and never counted as pressed.)
+        yield from self.until(settled, PRESS_SETTLE)
         self.follow(arm, lambda: target["pose"])
         to_base = planar_matrix(self.stance)[:3, :3].T
         wrist_now = self.arm_poses()[arm]
@@ -607,7 +631,7 @@ class WorkcellMotion:
                 target["pose"][:3, 3] += where * np.asarray(stroke)
                 drag = np.tanh(rate / .4) if sliding < span else 0.
                 push = force + friction * np.linalg.norm(force) * drag * np.asarray(stroke) / length
-            pace = max(slow, min(4. * (distance - .008 - track[-1]), .05))
+            pace = max(slow, min(PRESS_EASE_RATE * (distance - PRESS_EASE - track[-1]), .05))
             task.push = push, np.asarray(point), 0. if pressed else pace, direction
             yield
             track.append(advance())
@@ -841,6 +865,12 @@ class WorkcellMotion:
         kinematics = self._arm_kinematics(arm)
         _, jacobian = kinematics.jacobian(joints[kinematics.index])
         return jacobian @ (jacobian.T @ np.r_[force, np.cross(point, force)]) / JOINT_STIFFNESS
+
+
+def steady(values, ticks, spread):
+    """Whether the last ``ticks`` of ``values`` keep within ``spread`` of each other."""
+    recent = values[-ticks:]
+    return len(recent) == ticks and max(recent) - min(recent) < spread
 
 
 def _one_way(u):

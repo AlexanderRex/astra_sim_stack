@@ -21,7 +21,7 @@ from stage4_wipe import (
     triangulate_held_sponge, weak_right_wall_feedback, dropped_sponge_on_table, rear_edge_folding,
     steady_rear_compression, wipe_chamber, wipe_route,
 )
-from workcell_motion import _one_way
+from workcell_motion import _one_way, steady
 
 
 def test_crosswise_sponge_uses_the_same_grasp_from_either_axis_direction():
@@ -571,3 +571,13 @@ def test_the_way_in_keeps_the_sponge_low_but_clear_of_the_walls_and_the_robot_st
     # Only then does it dip into the chamber, with the robot standing.
     np.testing.assert_allclose(base(.9), first[-1])
     assert highest < 1.40
+
+
+def test_press_waits_until_the_hold_estimate_is_steady():
+    # After a quick move the hold estimate swings by millimetres for a few ticks; then it creeps by a fraction of one.
+    swing = [.018, .012, .0064, .0050]
+    assert not steady(swing, 5, .0005)
+    assert not steady(swing + [.0049], 5, .0005)
+    settled = swing + [.0049, .0050, .0049, .0048, .0049]
+    assert steady(settled, 5, .0005)
+    assert not steady(settled + [.0056], 5, .0005)
