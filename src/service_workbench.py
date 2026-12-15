@@ -9,11 +9,12 @@ from scipy.spatial.transform import Rotation
 
 from astra.perception.localization import _table
 from astra.perception.view_search import ViewSearch
+from bench_survey import BenchSurvey
 from stage1_rgb_push import (
-    LID_STOP_VIEW_DEGREES,
     PANEL_RECOVERY_MIN_DEGREES,
     LidPushPolicy,
     closed_lid_anchor,
+    open_with_both_hands,
     raised_lid_angle,
 )
 from stage2_extract import (
@@ -23,14 +24,118 @@ from stage2_extract import (
     ExtractPartPolicy,
     find_open_disk,
     find_support,
+    lift_out_part,
     open_chamber_anchor,
 )
-from stage3_pack import pack_part
-from stage4_sponge_pickup import wipe_from_table
-from stage4_wipe import TABLE_HEIGHT, find_wipe_chamber, table_chamber_estimate
-from stage5_install import install_part
-from stage6_close import close_lid
+from stage3_pack import pack_and_pick_up_sponge, pack_part
+from stage4_sponge_pickup import LEFT_READY, SPONGE_PARK, put_back_sponge, wipe_from_table
+from stage4_wipe import TABLE_HEIGHT, find_wipe_chamber, table_chamber_estimate, wipe_with_left_hand
+from stage5_install import (
+    INSTALL_STANCE_IN_CHAMBER,
+    install_new_part,
+    install_part,
+    reach_over_new_part,
+    take_new_part,
+    wait_over_new_part,
+)
+from stage6_close import PARK_RIGHT, close_lid, close_lid_from_the_side
 from workcell_motion import WorkcellMotion
+
+
+NEW_PART_BOX = np.array([-.184, -.532])    # chamber frame: where the box of the new part stands when it is not seen
+
+
+def fast_service(env, observation, report):
+    """Run the six stages with both hands at work at once, guided by the cameras; ``report`` gets what happened.
+
+    The left hand wipes the chamber with the sponge while the right one waits over the new part, which it takes when
+    the wiping is done; the left hand keeps the sponge until the lid is closed. Returns the first stage that the
+    phases of ServiceWorkbench have to take over (7 when none has to) and the motion, whose ``finished`` tells whether
+    the episode is over. ``report["sponge_in_hand"]`` tells whether the left hand then still holds the sponge.
+    """
+    motion = WorkcellMotion(env, observation)
+    part, survey = {}, BenchSurvey()
+    report["sponge_in_hand"] = False
+    problem = open_with_both_hands(motion, lambda: lift_out_part(motion, part), LEFT_READY, survey=survey)
+    report.update(open_problem=problem, part=part)
+    if motion.finished or problem is not None or not part.get("held"):
+        return 7 if motion.finished else 1, motion
+    box, sponge = survey.box(), survey.sponge()
+    report["bench"] = {"box": None if box is None else box.tolist(),
+                       "sponge": None if sponge is None else [sponge[0].tolist(), sponge[1]]}
+    if box is None or sponge is None:
+        return 3, motion
+    pack = pack_and_pick_up_sponge(motion, box, *sponge)
+    report["pack"] = pack
+    report["sponge_in_hand"] = pack["sponge_held"]
+    if motion.finished or not pack["sponge_held"]:
+        return 7 if motion.finished else 4, motion
+    tray = survey.tray()
+    tray = NEW_PART_BOX if tray is None else tray
+    new, turn, carried = {}, {}, {}
+
+    def reach(stance):
+        turn["now"] = yield from reach_over_new_part(motion, tray, stance)
+
+    def along(stance, last):
+        turn["now"] = wait_over_new_part(motion, tray, stance, take=last)
+
+    def take(clear):
+        # Out of its box and on over the support while the robot goes there, once the sponge is out of the chamber.
+        carried["over"] = yield from take_new_part(motion, new, tray, turn["now"], stance=INSTALL_STANCE_IN_CHAMBER,
+                                                   clear=clear)
+
+    felt = wipe_with_left_hand(motion, on_the_way=LEFT_READY[-1:], right_hand=reach, take_along=along,
+                               after_wiping=take, park=SPONGE_PARK)
+    report.update(wipe=felt, new_part=new, new_part_box=np.asarray(tray).tolist())
+    report["sponge_in_hand"] = not felt["sponge_lost"]
+    if motion.finished or not new.get("held"):
+        return 7 if motion.finished else 5, motion
+    placed = {}
+    if carried.get("over") is None:
+        motion.send(0, [SPONGE_PARK], frame="base", speed=1., turn=2.5, joint_speed=1.4)
+        motion.travel(*INSTALL_STANCE_IN_CHAMBER, speed=.9, acceleration=2.)
+    motion.run(install_new_part(motion, placed, stance=INSTALL_STANCE_IN_CHAMBER, over=carried.get("over")))
+    report["install"] = placed
+    if motion.finished:
+        return 7, motion
+    closed = {}
+    motion.run(close_lid_from_the_side(motion, closed))
+    report["close"] = closed
+    if motion.finished:
+        return 7, motion
+    if closed.get("lid_down"):
+        # The hand went all the way down with the lid. (From beside the chamber the camera check below cannot see
+        # the front edge of the lid.)
+        return 7, motion
+    park_right_arm(motion)
+    motion.run(motion.until(lambda: motion.arrived(1, .03, .2), 2.))
+    shut = closed_lid_anchor(*motion.head()) is not None
+    report["lid_seen_closed"] = shut
+    return 7 if shut else 6, motion
+
+
+def plain(value):
+    """JSON form of a value in a report: arrays as lists, rotations as quaternions, anything else as text."""
+    if isinstance(value, Rotation):
+        return value.as_quat().tolist()
+    array = np.asarray(value)
+    return repr(value) if array.dtype == object else array.tolist()
+
+
+def park_right_arm(motion):
+    motion.send(1, [(np.asarray(PARK_RIGHT[:3]), Rotation.from_quat(PARK_RIGHT[3:]))], frame="base", speed=1.,
+                turn=2.5, joint_speed=1.4)
+
+
+def return_sponge(motion, pack, report):
+    """Lay the sponge in the left hand back where it was taken from, with the right arm out of the way."""
+    park_right_arm(motion)
+    back = {}
+    motion.run(put_back_sponge(motion, back, pack["sponge_center"], pack["sponge_heading_rad"], pack["stance"],
+                               pack["hand_rolled"]))
+    report["sponge_returned"] = bool(back.get("returned"))
+    report["sponge_in_hand"] = False
 
 
 class ServiceWorkbench(BasePolicy):
@@ -52,6 +157,8 @@ class ServiceWorkbench(BasePolicy):
         extraction_view = None
         access_view = None
         pending_panel_view = None
+        lid_confirmed_open = False
+        left_arm_held_for_pack = False
 
         def view_landmark(rgb, camera, prior, rim=None):
             if rim is not None and (prior is None or np.linalg.norm(rim[0][:2] - prior[0][:2]) <= .35):
@@ -130,8 +237,8 @@ class ServiceWorkbench(BasePolicy):
                 return settled
             return None
 
-        def open_chamber(folder, *, part_required=True, allow_open_rim=False, minimum_degrees=LID_STOP_VIEW_DEGREES):
-            nonlocal pending_panel_view
+        def open_chamber(folder, *, part_required=True, allow_open_rim=False, minimum_degrees=82.5):
+            nonlocal pending_panel_view, extraction_view, lid_confirmed_open, left_arm_held_for_pack
             if part_required and not allow_open_rim:
                 # The third path catches farther inside the right handle.
                 # The outer edge can let the fingers slide off as the lid rises.
@@ -154,15 +261,59 @@ class ServiceWorkbench(BasePolicy):
                            "lid_push_check_existing_open_degrees": minimum_degrees if completed_push and part_required else None,
                            "lid_push_handoff": True, "lid_push_allow_open_rim": allow_open_rim or not part_required,
                            "lid_push_full_height": minimum_degrees >= 76}
-                if attempt == 0 and part_required and not allow_open_rim:
+                parallel_extract = (attempt == 0 and part_required and not allow_open_rim)
+                if parallel_extract:
                     # Use the standalone lift's stationary base until the
-                    # handle clears, then evaluate the service handoff below.
+                    # handle clears, then hand straight off to Stage 2 without
+                    # backing up or retracting the left arm yet.
                     options["lid_push_handoff"] = False
                     options["lid_push_bridge_occlusions"] = True
                     options["lid_push_full_height"] = True
+                    options["lid_push_parallel_extract"] = True
                 pushed_now = self.opener.push_once(env, env.observation, options, video_writer)
                 if self.opener.episode_finished:
                     return False, True
+                if parallel_extract and pushed_now and self.opener.active_arm == 0:
+                    # Right arm is already open & outboard in VERTICAL_GRASP_QUAT while
+                    # the lid rests against its rear stop; check the exposed disk directly
+                    # using Stage 1's tracked chamber prior when close to the rim.
+                    check_motion = WorkcellMotion(env, env.observation, grippers=(-1., 1.))
+                    rgb, camera = check_motion.head()
+                    rim = open_chamber_anchor(rgb, camera, max_rim_slope=.75, max_lateral=.54)
+                    landmark = rim or self.opener.chamber_view
+                    view = find_open_disk(rgb, camera, landmark)
+                    if view is None:
+                        check_motion.action[0, 16:] = [-.38, 0., 0.]
+                        check_motion.hold(16)
+                        check_motion.action[0, 16:] = 0.
+                        check_motion.hold(6)
+                        rgb, camera = check_motion.head()
+                        rim = open_chamber_anchor(rgb, camera, max_rim_slope=.75, max_lateral=.54)
+                        prior = landmark_after_retreat(check_motion, self.opener.chamber_view)
+                        view = find_open_disk(rgb, camera, rim or prior)
+                    if view is not None:
+                        angle = viewed_lid_angle(rgb, camera, *view, allow_partial=True)
+                        # Close-up open lid at ~90 deg extends past top of frame (angle None)
+                        # or shows >=65 deg partial panel; verify lid roof is NOT closed.
+                        roof = closed_lid_anchor(rgb, camera)
+                        lid_closed = roof is not None and np.linalg.norm(roof[0] - view[0][:2]) <= .20
+                        if not lid_closed and (angle is None or angle >= np.deg2rad(65.)):
+                            extraction_view = view
+                            lid_confirmed_open = True
+                            left_arm_held_for_pack = True
+                            opening_checks.append({
+                                "parallel_extract_handoff": True,
+                                "disk_m": view[0].tolist(),
+                                "lid_deg": None if angle is None else float(np.rad2deg(angle)),
+                            })
+                            return True, False
+                        opening_checks.append({
+                            "parallel_extract_rejected": True,
+                            "lid_closed": bool(lid_closed),
+                            "lid_deg": None if angle is None else float(np.rad2deg(angle)),
+                        })
+                    else:
+                        opening_checks.append({"parallel_extract_disk_not_found": True})
                 attempt_min_deg = min(minimum_degrees, 77.5) if (allow_open_rim and attempt >= 1) else minimum_degrees
                 if self.opener.open_view_check is not None:
                     opening_checks.append(self.opener.open_view_check)
@@ -224,7 +375,7 @@ class ServiceWorkbench(BasePolicy):
             orientation = Rotation.from_quat(wrist[3:])
             retreat_x = .18 if prepare_extraction else .28
             retracted = np.array([min(retreat_x, wrist[0]), wrist[1], max(wrist[2], 1.37)])
-            if not motion.wrist(arm, retracted, orientation, 92 if prepare_extraction else 78):
+            if not motion.wrist(arm, retracted, orientation, 42 if prepare_extraction else 38):
                 return False
             side = 1. if arm == 0 else -1.
             outboard = False
@@ -240,7 +391,7 @@ class ServiceWorkbench(BasePolicy):
                     # stopped. Backing up with the arm over the rim can tip
                     # the base and take the chamber out of the camera view.
                     clearance = [.25, side * .49, np.clip(retracted[2], 1.45, 1.56)]
-                    if not (motion.wrist(arm, clearance, orientation, 67) and motion.hold(20)):
+                    if not (motion.wrist(arm, clearance, orientation, 36) and motion.hold(8)):
                         return False
                     measured = motion.arm_poses()[arm]
                     opening_checks.append({"withdrawal_wrist_m": measured[:3].tolist()})
@@ -255,10 +406,16 @@ class ServiceWorkbench(BasePolicy):
                     pending_panel_view = partial_panel_view(motion, panel_recovery_degrees)
                     if pending_panel_view is not None:
                         return True
+            # Tuck the cleared arm toward the torso simultaneously while backing out.
+            tuck_goal = (
+                np.array([.18, side * .36, 1.37]) if outboard
+                else np.array([.22, side * max(side * wrist[1], .39), retracted[2]])
+            )
+            motion.start_wrists([(arm, tuck_goal, orientation)], 42)
             # Clear the table before changing heading.
             motion.start_tracking()
-            retreat_speed = -.14 if prepare_extraction else -.17
-            retreat_ticks = 105 if prepare_extraction else 61
+            retreat_speed = -.42 if prepare_extraction else -.46
+            retreat_ticks = 48 if prepare_extraction else 32
             motion.action[0, 16] = retreat_speed
             start_tick = motion.tick
             cleared = motion.hold(retreat_ticks, track=True)
@@ -275,26 +432,8 @@ class ServiceWorkbench(BasePolicy):
                 # Pause if floor tracking is lost during the retreat.
                 # The next camera search starts from the last measured pose.
                 motion.start_tracking()
-                cleared = motion.hold(18)
-            if outboard:
-                if not cleared:
-                    return False
-                # The base is clear of the rim now. Bring the high outboard
-                # arm back toward the torso before steering across the aisle.
-                return (motion.wrist(arm, [.18, side * .36, 1.37], orientation, 72)
-                        and motion.hold(24))
-            if cleared and prepare_extraction:
-                actual = motion.arm_poses()[arm]
-                if actual[0] <= .25 and actual[2] >= 1.37:
-                    rgb, camera = motion.head()
-                    view = self.opener.observed_open_lid(rgb, camera)
-                    if view is not None and view[0][0] < EXTRACTION_START_DISTANCE and view[2] >= np.deg2rad(77.5):
-                        # The wrist is already clear. Preserve the close view
-                        # while the base backs out to the extraction stance.
-                        opening_checks.append({"retained_retracted_wrist_m": actual[:3].tolist()})
-                        return True
-            tucked = np.array([.25, side * max(side * wrist[1], .39), retracted[2]])
-            return cleared and motion.wrist(arm, tucked, orientation, 52) and motion.hold(18)
+                cleared = motion.hold(12)
+            return cleared and motion.finish_wrists() and motion.hold(8)
 
         def chamber_contents(rgb, camera, rim, part_required):
             if not part_required:
@@ -341,7 +480,7 @@ class ServiceWorkbench(BasePolicy):
                     and abs(yaw) <= EXTRACTION_START_HEADING)
 
         def face_open_chamber(motion, *, part_required=True, prior=None, minimum_degrees=60):
-            nonlocal extraction_view, access_view, pending_panel_view
+            nonlocal extraction_view, access_view, pending_panel_view, lid_confirmed_open
             pending_panel_view = None
             minimum_angle = np.deg2rad(minimum_degrees)
             motion.start_tracking()
@@ -379,7 +518,7 @@ class ServiceWorkbench(BasePolicy):
                         break
                     if angle is not None and angle >= minimum_angle and stance_ready:
                         motion.action[0, 16:] = 0.
-                        if not motion.hold(250 if part_required else 55):
+                        if not motion.hold(58 if part_required else 24):
                             return False
                         rgb, camera = motion.head()
                         settled = viewed_lid_angle(rgb, camera, disk, yaw, allow_partial=not part_required)
@@ -394,6 +533,8 @@ class ServiceWorkbench(BasePolicy):
                         if settled is not None and seen is not None and np.linalg.norm(seen[:2] - disk[:2]) < .07:
                             lid_held = settled >= minimum_angle and angle - settled <= np.deg2rad(7.5)
                             if lid_held:
+                                if settled >= np.deg2rad(82.5):
+                                    lid_confirmed_open = True
                                 if not part_required:
                                     access_view = np.r_[seen, DISK_Z], yaw
                                     return True
@@ -428,30 +569,30 @@ class ServiceWorkbench(BasePolicy):
                                 and (prior[0][0] < .69 or (prior[0][0] < .85
                                      and (visible is None or abs(prior[1]) > .13))))
                 if back_for_wrist_clearance or back_for_lid_view or close_to_rim:
-                    velocity = [-.17, 0., 0.]
+                    velocity = [-.32, 0., 0.]
                 elif prior is None:
                     if not part_required and sample >= 14:
                         break
                     if part_required and blind_samples >= 9:
                         velocity = search.velocity({"head": rgb}, {})
                     else:
-                        velocity = [-.11, 0., 0.]
+                        velocity = [-.22, 0., 0.]
                 else:
                     center, yaw = prior
                     # Leave the old disk within sight while the right wrist
                     # unfolds. A distant lateral view can disappear in that move.
                     target = Rotation.from_euler("z", yaw).apply([.87, -.08, 0.] if part_required else [1.02, 0., 0.])
-                    xy = np.clip(1.5 * (center[:2] - target[:2]), [-.15, -.17], [.08, .17])
+                    xy = np.clip(2.4 * (center[:2] - target[:2]), [-.30, -.34], [.18, .34])
                     if part_required and abs(yaw) > .22:
                         # Keep the chamber in frame while bringing the front
                         # view back. Sideways travel can lose the old disk.
                         xy[:] = 0.
                     elif abs(yaw) > .38 or abs(center[1]) > .35:
                         xy[0] = min(xy[0], 0.)
-                    velocity = [*xy, np.clip(1.45 * yaw, -.24, .24)]
+                    velocity = [*xy, np.clip(2.4 * yaw, -.46, .46)]
                 motion.action[0, 16:] = velocity
                 previous_pose = motion.pose.copy()
-                tracked = motion.hold(10, track=True)
+                tracked = motion.hold(6, track=True)
                 if motion.finished:
                     return False
                 prior = predict_landmark(prior, motion, previous_pose, np.asarray(velocity))
@@ -466,10 +607,12 @@ class ServiceWorkbench(BasePolicy):
             retry_stances = (None, (.61, -.245), (.685, -.300))
             for attempt, stance in enumerate(retry_stances):
                 report_path = folder if attempt == 0 else folder / f"attempt_{attempt + 1}"
-                # Approach from above if the inclined path did not produce a grasp.
+                # Always approach vertically first so the gripper descends straight
+                # onto the handle without sweeping sideways against the disk rim.
                 options = {**config, "save_path": str(report_path), "extraction_camera_prior": extraction_view,
-                           "extraction_vertical_first": attempt > 0, "extraction_retry_stance": stance,
+                           "extraction_vertical_first": True, "extraction_retry_stance": stance,
                            "extraction_pitch_retry": attempt == len(retry_stances) - 1,
+                           "extraction_keep_left_arm": left_arm_held_for_pack and attempt == 0,
                            "extraction_secure_handoff": True}
                 held = self.extractor.eval(env, env.observation, options, video_writer)
                 if held or self.extractor.episode_finished or attempt == len(retry_stances) - 1:
@@ -478,7 +621,7 @@ class ServiceWorkbench(BasePolicy):
                 if not withdraw_opening_wrist(motion):
                     return False, motion.finished
                 prior = landmark_after_retreat(motion, self.extractor.chamber_view)
-                if not face_open_chamber(motion, prior=prior, minimum_degrees=LID_STOP_VIEW_DEGREES):
+                if not face_open_chamber(motion, prior=prior, minimum_degrees=82.5):
                     if motion.finished:
                         return False, True
                     recovered, finished = open_chamber(folder / "reopen", allow_open_rim=True)
@@ -488,29 +631,33 @@ class ServiceWorkbench(BasePolicy):
         def pack(folder):
             return pack_part(env, env.observation, self.extractor.chamber_anchor, folder,
                              visual_grasp=self.extractor.visual_grasp,
+                             vertical_grasp=self.extractor.vertical_grasp,
                              require_placement_confirmation=False)
 
         def wipe(folder):
-            opened, finished = ensure_access(folder, minimum_degrees=81)
-            if not opened:
-                return False, finished
+            if not lid_confirmed_open:
+                opened, finished = ensure_access(folder, minimum_degrees=81)
+                if not opened:
+                    return False, finished
             # When a bounded repeat still leaves a contact ambiguous, or sponge
             # return fails after wiping, hand off best-effort to installation so
             # Stage 5 and Stage 6 can still score.
             return wipe_from_table(env, env.observation, folder, require_contact_confirmation=False,
-                                   require_sponge_return=False, chamber_view=access_view)
+                                   require_sponge_return=False,
+                                   chamber_view=None if lid_confirmed_open else access_view)
 
         def ensure_access(folder, *, minimum_degrees=60):
             motion = WorkcellMotion(env, env.observation, grippers=(-1., 1.))
-            for arm, wrist in enumerate(motion.arm_poses()):
-                tucked = [.16, wrist[1], max(1.31, wrist[2])]
-                if not motion.wrist(arm, tucked, Rotation.from_quat(wrist[3:]), 50):
-                    return False, motion.finished
+            arm_targets = [
+                (arm, [.16, wrist[1], max(1.31, wrist[2])], Rotation.from_quat(wrist[3:]))
+                for arm, wrist in enumerate(motion.arm_poses())
+            ]
+            motion.start_wrists(arm_targets, 30)
 
             # Observe the roof from the front before picking up the next tool.
             motion.pose = np.eye(3)
             prior = table_chamber_estimate(_table(*motion.head(), TABLE_HEIGHT))
-            if prior is None and motion.drive(np.array([-.19, 0.]), 0., speed_limit=.14):
+            if prior is None and motion.drive(np.array([-.19, 0.]), 0., speed_limit=.42):
                 rgb, camera = motion.head()
                 measured = table_chamber_estimate(_table(rgb, camera, TABLE_HEIGHT))
                 if measured is not None:
@@ -519,9 +666,9 @@ class ServiceWorkbench(BasePolicy):
             if prior is not None:
                 center, yaw = prior
                 target = center[:2] - Rotation.from_euler("z", yaw).apply([.97, 0., 0.])[:2]
-                motion.drive(target, yaw, tolerance=.045, heading_tolerance=.10, speed_limit=.19)
-            if motion.finished:
-                return False, True
+                motion.drive(target, yaw, tolerance=.045, heading_tolerance=.10, speed_limit=.50)
+            if not motion.finish_wrists() or motion.finished:
+                return False, motion.finished
             fresh_prior = table_chamber_estimate(_table(*motion.head(), TABLE_HEIGHT))
             if face_open_chamber(motion, part_required=False, prior=fresh_prior, minimum_degrees=minimum_degrees):
                 return True, False
@@ -530,11 +677,22 @@ class ServiceWorkbench(BasePolicy):
             return open_chamber(folder / "reopen", part_required=False, minimum_degrees=minimum_degrees)
 
         def install(folder):
-            opened, finished = ensure_access(folder)
-            if not opened:
-                return False, finished
-            return install_part(env, env.observation, folder, refine_seating=False, require_open_lid=True,
-                                chamber_view=access_view)
+            if not lid_confirmed_open:
+                opened, finished = ensure_access(folder)
+                if not opened:
+                    return False, finished
+            ok, finished = install_part(
+                env, env.observation, folder, refine_seating=False, require_open_lid=True,
+                chamber_view=None if lid_confirmed_open else access_view,
+            )
+            if not ok and not finished and lid_confirmed_open:
+                # Fallback safety: if the lid somehow dropped during wiping, verify/reopen and retry.
+                opened, finished = ensure_access(folder / "recheck")
+                if not opened:
+                    return False, finished
+                return install_part(env, env.observation, folder / "retry", refine_seating=False,
+                                    require_open_lid=True, chamber_view=access_view)
+            return ok, finished
 
         phases = (
             ("open_lid", open_chamber),
@@ -546,8 +704,19 @@ class ServiceWorkbench(BasePolicy):
         )
         if type(first_stage) is not int or not 1 <= first_stage <= len(phases):
             raise ValueError(f"first_stage must be an integer from 1 to {len(phases)}")
-        phases = phases[first_stage - 1:]
         self.episode_finished = False
+        fast = {}
+        if first_stage == 1:
+            first_stage, motion = fast_service(env, env.observation, fast)
+            self.episode_finished = motion.finished
+            trace.append({"phase": "fast", "handed_over_at_stage": first_stage, "episode_finished": motion.finished})
+            print(f"Service: fast stages {'ended the episode' if motion.finished else f'handed over at stage {first_stage}'}",
+                  flush=True)
+            if not motion.finished and fast["sponge_in_hand"] and first_stage >= 5:
+                # Once the lid is closed, or when the phases below need the left hand.
+                return_sponge(motion, fast["pack"], fast)
+                self.episode_finished = motion.finished
+        phases = phases[first_stage - 1:] if not self.episode_finished else ()
         for name, run in phases:
             success, self.episode_finished = run(output / name)
             trace.append({"phase": name, "motion_completed": bool(success), "episode_finished": self.episode_finished})
@@ -555,8 +724,13 @@ class ServiceWorkbench(BasePolicy):
             print(f"Service: {name} {status}", flush=True)
             if not success or self.episode_finished:
                 break
-        completed = len(trace) == len(phases) and trace[-1]["motion_completed"]
+        legacy = [entry for entry in trace if "motion_completed" in entry]
+        if phases:
+            completed = len(legacy) == len(phases) and legacy[-1]["motion_completed"]
+        else:
+            completed = "closed_at_s" in fast.get("close", {})
         output.mkdir(parents=True, exist_ok=True)
-        result = {"motion_completed": completed, "phases": trace, "opening_checks": opening_checks}
+        result = {"motion_completed": completed, "phases": trace, "opening_checks": opening_checks,
+                  "fast": json.loads(json.dumps(fast, default=plain))}
         (output / "service.json").write_text(json.dumps(result, indent=2) + "\n")
         return completed

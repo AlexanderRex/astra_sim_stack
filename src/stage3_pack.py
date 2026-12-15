@@ -1,5 +1,6 @@
 """Place the held old part into the packing box."""
 
+import itertools
 import json
 from pathlib import Path
 
@@ -10,7 +11,18 @@ from astra.perception.localization import _table
 from astra.perception.planar_odometry import PlanarOdometry
 from scipy.spatial.transform import Rotation, Slerp
 
-from stage2_extract import HELD_DISK_CENTER, VISUAL_GRASP_LIMIT_RAD, find_lifted_disk, fit_circle, open_chamber_anchor
+from motion_curves import seen_from, wrist_at
+from stage2_extract import (
+    HELD_DISK_CENTER,
+    PART_GRASP,
+    PART_HELD_RAD,
+    VERTICAL_DISK_CENTER,
+    VISUAL_GRASP_LIMIT_RAD,
+    find_lifted_disk,
+    fit_circle,
+    open_chamber_anchor,
+)
+from stage4_sponge_pickup import LEFT_READY, pinch_sponge, pinch_waypoints, reseat_sponge, reseat_waypoints
 
 
 BOX_RIM_Z = .773
@@ -23,9 +35,139 @@ DISK_TO_BOX = np.array([-.174, -1.220])
 BOX_FROM_TABLE = np.array([-.432, -.698])
 # The wrist orientation places the held disk parallel to the box floor.
 HELD_DROP_QUAT = np.array([.1878, -.7465, .6170, .1636])
+# Near-0 deg vertical drop-off orientation (~4 deg from straight down) keeps the
+# vertically held disk flat and centered parallel to the packing box floor.
+VERTICAL_DROP_QUAT = np.array([.4822, -.5172, .5172, .4822])
 # The shallow extraction pinch shifts the disk toward the left side of the
 # tool. Compensate in the box frame when there is no clear overhead outline.
 EXTRACTED_DROP_OFFSET = np.array([.025, -.043, 0.])
+
+# Release of a part held by its handle in PART_GRASP. The part hangs 2 cm below the fingertips.
+RELEASE_TIP_Z = PACKED_DISK_Z + .032
+ABOVE_BOX_TIP_Z = .900
+CARRY_TIP = np.array([.50, -.20, 1.25])      # base frame, over the walls of the chamber
+# Where the robot can stand to reach the box with the right hand and the sponge with the left one (chamber
+# frame, heading in degrees) when both are at their nominal places. Which one suits the arms best depends on
+# the direction in which the sponge lies.
+SHARED_STANCES = ((-.62, -1.35, 30.), (-.68, -1.00, 10.), (-.62, -1.45, 30.), (-.68, -1.15, 20.), (-.68, -.85, -10.),
+                  (-.62, -1.25, 30.), (-.68, -1.05, 20.), (-.68, -.75, -20.), (-.68, -.90, 0.), (-.68, -1.20, 20.))
+NOMINAL_SPONGE = np.array([-.252, -.892])
+RESEAT_COST = 8.                   # degrees of joint room that turning the sponge on the table first is worth
+
+
+def release_waypoints(box, turn):
+    """Right wrist above the box and at the release, with the handle turned left by ``turn`` degrees."""
+    rotation = Rotation.from_euler("z", turn, degrees=True) * PART_GRASP
+    return [(wrist_at([*box, z], rotation), rotation) for z in (ABOVE_BOX_TIP_Z, RELEASE_TIP_Z)]
+
+
+def closest_stance(heading):
+    """How far forward the torso may stand in front of the box and the sponge."""
+    return -.49 - .05 * abs(heading) / 30.
+
+
+def sponge_grasps(sponge, long_side):
+    """Ways for the left hand to end up with the sponge held with the steep lean: (penalty in degrees of joint room,
+    final grasp (heading, rolled), turn first (heading, rolled, turn) or None, waypoints)."""
+    out = []
+    for back in (0, 1):
+        heading = long_side + np.pi * back
+        out.append((0., (heading, False), None, pinch_waypoints(sponge, heading)))
+    for back, rolled, turn, back2 in itertools.product((0, 1), (False, True), (-1, 1), (0, 1)):
+        first = long_side + np.pi * back
+        final = first + turn * np.pi / 2 + np.pi * back2
+        out.append((RESEAT_COST, (final, False), (first, rolled, turn),
+                    [*reseat_waypoints(sponge, first, rolled, turn), *pinch_waypoints(sponge, final)]))
+    return out
+
+
+def plan_shared_stance(motion, box, sponge, long_side):
+    """Choose where to stand and how to turn the hands to pack the part and pick up the sponge at once.
+
+    Rehearses both arms for each candidate and keeps the one that leaves the joints the most room. A sponge that
+    lies in line with the robot is turned on the table first, when that leaves more room.
+    """
+    shift = .5 * ((box - DISK_TO_BOX) + (sponge - NOMINAL_SPONGE))
+    carry = motion.rehearse(1, [(wrist_at(CARRY_TIP, PART_GRASP), PART_GRASP)])
+    ready = motion.rehearse(0, LEFT_READY[-1:])
+    grasps = sponge_grasps(sponge, long_side)
+    best = None
+    for x, y, heading in SHARED_STANCES:
+        stance = np.array([min(x + shift[0], closest_stance(heading)), y + shift[1], np.deg2rad(heading)])
+        choices = []
+        for turn in (-60., -40., -20., 0., 20.):
+            after = motion.rehearse(1, release_waypoints(box, turn), stance=stance, start=carry[2])
+            choices.append((np.rad2deg(min(carry[0], after[0])) - 2. * max(after[1] - 3., 0.), turn))
+        right = max(choices)
+        left = None
+        for penalty, grasp, first, waypoints in grasps:
+            if left is not None and penalty > 0. and left[0] >= 14.:
+                break                  # no need to turn the sponge
+            after = motion.rehearse(0, waypoints, stance=stance, start=ready[2])
+            room = np.rad2deg(min(ready[0], after[0])) - 2. * max(after[1] - (3. if first is None else 6.), 0.) - penalty
+            if left is None or room > left[0]:
+                left = room, grasp, first
+        score = min(right[0] + 4., left[0], 20.)
+        if best is None or score > best["score"]:
+            best = {"score": float(score), "stance": stance, "turn": right[1], "grasp": left[1], "reseat": left[2],
+                    "joint_room_deg": [float(left[0]), float(right[0])]}
+    return best
+
+
+def place_in_box(motion, outcome, box, turn, *, arm=1):
+    """Behaviour: lower the held part into the box, let go and raise the hand clear of the rim."""
+    above, release = release_waypoints(box, turn)
+    yield from motion.move(arm, [release], speed=.8)
+    yield from motion.until(lambda: motion.arrived(arm, .010, .06), .4)
+    outcome["grip"] = motion.grip(arm)
+    outcome["placed"] = .15 < outcome["grip"] < PART_HELD_RAD
+    motion.grip_to(arm, 1.)
+    motion.carry(arm, False)
+    yield from motion.wait(.14)
+    yield from motion.move(arm, [above], speed=.8)
+
+
+def pack_and_pick_up_sponge(motion, box, sponge, long_side, *, speed=1.1):
+    """Carry the part to the box in the right hand while the left hand goes for the sponge next to it.
+
+    The left hand has to be at the last pose of ``LEFT_READY`` or on its way there.
+    ``box`` and ``sponge`` are positions in the chamber frame and ``long_side`` the direction in which
+    the sponge lies. Returns a report; ``packed`` and ``sponge_held`` tell what worked.
+    """
+    plan = plan_shared_stance(motion, box, sponge, long_side)
+    stance, part, foam = plan["stance"], {}, {}
+    above_box = seen_from(stance, release_waypoints(box, plan["turn"])[0])
+    above_sponge = seen_from(stance, pinch_waypoints(sponge, *plan["grasp"])[0] if plan["reseat"] is None else
+                             reseat_waypoints(sponge, *plan["reseat"])[0])
+
+    def there():
+        return not motion.travelling and motion.base_error < .015
+
+    def right():
+        motion.send(1, [(wrist_at(CARRY_TIP, PART_GRASP), PART_GRASP)], frame="base", speed=.8)
+        yield from motion.until(lambda: motion.travel_left < .8, 4.)
+        motion.send(1, [above_box], frame="base", speed=.8)
+        yield from motion.until(lambda: there() and motion.arrived(1, .03, .15), 2.5)
+        yield from place_in_box(motion, part, box, plan["turn"])
+
+    def left():
+        # Stay above the chamber until the whole hand is past its right wall.
+        yield from motion.until(lambda: motion.in_chamber(0)[1, 3] < -.50 and motion.arrived(0, .10, .6), 5.)
+        motion.grip_to(0, 1.)
+        motion.send(0, [above_sponge], frame="base", speed=1., joint_speed=1.4)
+        yield from motion.until(lambda: there() and motion.arrived(0, .02, .12), 4.)
+        if plan["reseat"] is not None:
+            yield from reseat_sponge(motion, foam, sponge, *plan["reseat"])
+            yield from motion.move(0, [pinch_waypoints(sponge, *plan["grasp"])[0]], speed=.8)
+        yield from pinch_sponge(motion, foam, sponge, *plan["grasp"])
+
+    motion.travel(*stance, speed=speed, acceleration=2.)
+    motion.run(right(), left())
+    return {"packed": bool(part.get("placed")), "sponge_held": bool(foam.get("held")), "part_grip_rad": part.get("grip"),
+            "sponge_grip_rad": foam.get("grip"), "stance": stance.tolist(), "joint_room_deg": plan["joint_room_deg"],
+            "handle_turn_deg": plan["turn"], "sponge_center": np.asarray(sponge, float).tolist(),
+            "sponge_heading_rad": float(plan["grasp"][0]),
+            "hand_rolled": bool(plan["grasp"][1]), "turned_on_table": plan["reseat"] is not None}
 
 
 def box_center(rgb, camera, prediction, yaw):
@@ -176,12 +318,13 @@ def packing_view_wrist(wrist, camera, box, *, elevated=False):
     return look_from - tool_rotation.apply(tool_from_camera[:3, 3]), tool_rotation.as_quat()
 
 
-def pack_part(env, observation, anchor, output, *, visual_grasp=False, require_placement_confirmation=True):
+def pack_part(env, observation, anchor, output, *, visual_grasp=False, vertical_grasp=False,
+              require_placement_confirmation=True):
     """Transport a held part from the extraction pose and release it over the empty box."""
     calibration = GalbotCalibration()
     odometry = PlanarOdometry()
     pose = np.eye(3)
-    measure_period = 5
+    measure_period = 2
     tick = 0
     finished = False
     lost = 0
@@ -197,6 +340,15 @@ def pack_part(env, observation, anchor, output, *, visual_grasp=False, require_p
         pose_targets = calibration.arm_poses(joints).ravel()
         action = np.r_[pose_targets, -1., -1., 0., 0., 0.][None].astype(np.float32)
     action[0, 16:] = 0.
+    # If Stage 1 left the left arm extended above the chamber while Stage 2 grabbed
+    # the disk, retract the left arm smoothly in parallel while shifting right!
+    left_retract = None
+    _, init_joints = read_sensors(observation)
+    left_cur = calibration.arm_poses(init_joints)[0]
+    if left_cur[0] > .24:
+        left_goal = np.array([.15, .40, 1.37])
+        left_retract = [0, 44, left_cur[:3].copy(), left_goal]
+    fast_vertical_seated = False
 
     def gripping():
         return float(array(observation["policy"]["gripper_pos"])[0, 1])
@@ -206,9 +358,15 @@ def pack_part(env, observation, anchor, output, *, visual_grasp=False, require_p
         return images["head"], calibration.cameras(joints)["head"]
 
     def step(track=False):
-        nonlocal observation, finished, tick, lost, pose
+        nonlocal observation, finished, tick, lost, pose, left_retract
         if finished:
             return False
+        if left_retract is not None:
+            left_retract[0] += 1
+            frac = min(1., left_retract[0] / float(left_retract[1]))
+            action[0, :3] = left_retract[2] + frac * (left_retract[3] - left_retract[2])
+            if left_retract[0] >= left_retract[1]:
+                left_retract = None
         observation, terminated, truncated = env.step(action)
         finished = bool(np.asarray(terminated).any() or np.asarray(truncated).any())
         tick += 1
@@ -237,20 +395,20 @@ def pack_part(env, observation, anchor, output, *, visual_grasp=False, require_p
         wrist = calibration.arm_poses(joints)[1]
         return find_lifted_disk(images["head"], camera, wrist) is not None
 
-    def drive(target, tolerance, *, speed_limit=.19):
-        for _ in range(70):
+    def drive(target, tolerance, *, speed_limit=.40):
+        for _ in range(100):
             current_yaw = float(np.arctan2(pose[1, 0], pose[0, 0]))
             change = pose[:2, :2].T @ (target - pose[:2, 2])
             yaw = forward_yaw - current_yaw
             if np.linalg.norm(change) < tolerance and abs(yaw) < .045:
                 action[0, 16:] = 0.
-                return hold(22, track=True)
-            speed = np.clip(1.65 * change, -speed_limit, speed_limit)
-            action[0, 16:] = [*speed, np.clip(1.6 * yaw, -.30, .30)]
+                return hold(12, track=True)
+            speed = np.clip(2.8 * change, -speed_limit, speed_limit)
+            action[0, 16:] = [*speed, np.clip(2.8 * yaw, -.55, .55)]
             if tick % 20 == 0:
                 trace.append({"step": tick, "base_xy_m": pose[:2, 2].tolist(), "yaw_rad": current_yaw,
                               "goal_xy_m": target.tolist(), "gripper_rad": gripping()})
-            if not hold(10, track=True):
+            if not hold(6, track=True):
                 trace.append({"step": tick, "transport_tracking_lost": lost})
                 return False
             if not part_still_held():
@@ -269,11 +427,11 @@ def pack_part(env, observation, anchor, output, *, visual_grasp=False, require_p
         return True
 
     def reach_box_from_held_start(center, heading):
-        action[0, 16:] = [-.17, 0., 0.]
-        if not hold(58):
+        action[0, 16:] = [-.40, 0., 0.]
+        if not hold(24):
             return None
         center = np.asarray(center) + [.19, 0.]
-        for _ in range(68):
+        for _ in range(85):
             rgb, camera = images_and_camera()
             table = _table(rgb, camera, .718)
             if table is not None and table.score >= .35:
@@ -290,28 +448,32 @@ def pack_part(env, observation, anchor, output, *, visual_grasp=False, require_p
             error = center - rotation @ [.70 + shift, -.34]
             if found is not None and np.linalg.norm(error) < .033 and abs(heading) < .080:
                 action[0, 16:] = 0.
-                if not hold(18):
+                if not hold(10):
                     return None
                 final = box_center(*images_and_camera(), center, heading)
                 if final is not None and np.linalg.norm(final - center) < .05:
                     return final, heading
-            speed = np.clip(1.55 * error, [-.14, -.19], [.14, .19])
+            speed = np.clip(3.0 * error, [-.36, -.44], [.36, .44])
             if shift:
                 speed[0] = min(0., speed[0])
-            yaw_rate = float(np.clip(1.65 * heading, -.22, .22))
+            yaw_rate = float(np.clip(3.0 * heading, -.48, .48))
             action[0, 16:] = [*speed, yaw_rate]
-            if not hold(10):
+            if not hold(6):
                 break
             if gripping() <= .15 or not (part_still_held() if visual_grasp else gripping() < 1.65):
                 break
-            turn = Rotation.from_euler("z", -.20 * yaw_rate).as_matrix()[:2, :2]
-            center = turn @ (center - .20 * speed)
-            heading -= .20 * yaw_rate
+            turn = Rotation.from_euler("z", -.12 * yaw_rate).as_matrix()[:2, :2]
+            center = turn @ (center - .12 * speed)
+            heading -= .12 * yaw_rate
         action[0, 16:] = 0.
         return None
 
     def level_release_pose(found, relative_yaw, offset=None):
         turn = Rotation.from_euler("z", relative_yaw)
+        if vertical_grasp:
+            wrist = turn * Rotation.from_quat(VERTICAL_DROP_QUAT)
+            goal = np.r_[found, BOX_RIM_Z - .015] - wrist.apply(VERTICAL_DISK_CENTER)
+            return goal, wrist
         wrist = turn * Rotation.from_quat(HELD_DROP_QUAT)
         goal = np.r_[found, BOX_RIM_Z - .019] - wrist.apply(HELD_DISK_CENTER)
         if offset is not None:
@@ -351,7 +513,7 @@ def pack_part(env, observation, anchor, output, *, visual_grasp=False, require_p
         wrist = calibration.arm_poses(encoders)[1]
         camera = calibration.cameras(encoders)["right_wrist"]
         point, orientation = packing_view_wrist(wrist, camera, box)
-        if not (move_wrist(point, orientation, 65) and hold(24)):
+        if not (move_wrist(point, orientation, 44) and hold(14)):
             return box, None
         # Release can slide the box on the table. Confirm the new rim center
         # from two stopped views before measuring the disk against it.
@@ -388,7 +550,7 @@ def pack_part(env, observation, anchor, output, *, visual_grasp=False, require_p
         # slide off without taking the disk away with the retracting wrist.
         axis = np.cross(tool.apply([-1., 0., 0.]), [0., 0., -1.])
         tipped = Rotation.from_rotvec(.74 * axis / np.linalg.norm(axis)) * tool
-        unhook = np.r_[box, BOX_RIM_Z + .085] - tipped.apply(HELD_DISK_CENTER)
+        unhook = np.r_[box, BOX_RIM_Z + .085] - tipped.apply(VERTICAL_DISK_CENTER if vertical_grasp else HELD_DISK_CENTER)
         q = tipped.as_quat()
         trace.append({"step": tick, "unhook_wrist_m": unhook.tolist()})
         return (move_wrist(unhook + [0., 0., .07], q, 78)
@@ -396,41 +558,49 @@ def pack_part(env, observation, anchor, output, *, visual_grasp=False, require_p
                 and move_wrist(unhook + [0., 0., .18], q, 68) and hold(28))
 
     def withdraw_open_gripper(goal, rotation, box, *, reference_box=None):
+        nonlocal fast_vertical_seated
         unloaded = gripping() >= unloaded_at
         action[0, 15] = 1.
-        if not hold(25 if unloaded else 47):
+        if not hold(18 if unloaded else 24):
             return False
         tool = Rotation.from_quat(rotation)
         withdrawal = tool.apply([.185, 0., 0.])
         if unloaded:
             trace.append({"step": tick, "disk_released_before_gripper_opened": True})
-            return move_wrist(goal + withdrawal + [-.025, 0., .142], rotation, 62) and hold(16)
+            return move_wrist(goal + withdrawal + [-.025, 0., .142], rotation, 44) and hold(12)
 
-        # The handle can remain threaded around an open finger. Slide the
-        # fingers out parallel to the box floor before lifting the wrist.
         opening_at_release = gripping()
         trace.append({"step": tick, "release_gripper_rad": opening_at_release})
-        planar = np.r_[withdrawal[:2], 0.]
-        slide = .052 * planar / np.linalg.norm(planar)
-        relief = goal + [0., 0., .050]
-        if opening_at_release < .18:
-            retreat = goal + slide
-            if not (move_wrist(retreat, rotation, 58) and hold(30)):
+        if vertical_grasp:
+            # Lift straight up vertically above the box, leaving the open gripper
+            # poised right above the box so Stage 4a can immediately pick up the sponge!
+            raised = goal + [0., 0., .22]
+            if not (move_wrist(raised, rotation, 30) and hold(10)):
                 return False
-            relief = retreat + [0., 0., .050]
-        if not (move_wrist(relief, rotation, 50) and hold(34)):
-            return False
-        opening_after_relief = gripping()
-        if opening_at_release >= .18 and opening_after_relief < .18:
-            # Let a bound finger open with the part still supported, then
-            # slide out before a vertical move can catch the handle again.
-            relief += slide
-            if not (move_wrist(relief, rotation, 58) and hold(30)):
+        else:
+            # The handle can remain threaded around an open finger. Slide the
+            # fingers out parallel to the box floor before lifting the wrist.
+            planar = np.r_[withdrawal[:2], 0.]
+            slide = .052 * planar / np.linalg.norm(planar)
+            relief = goal + [0., 0., .050]
+            if opening_at_release < .18:
+                retreat = goal + slide
+                if not (move_wrist(retreat, rotation, 42) and hold(18)):
+                    return False
+                relief = retreat + [0., 0., .050]
+            if not (move_wrist(relief, rotation, 36) and hold(20)):
                 return False
-        trace.append({"step": tick, "gripper_rad_after_shallow_relief": opening_after_relief})
-        raised = relief + [0., 0., .150]
-        if not (move_wrist(raised, rotation, 70) and hold(24)):
-            return False
+            opening_after_relief = gripping()
+            if opening_at_release >= .18 and opening_after_relief < .18:
+                # Let a bound finger open with the part still supported, then
+                # slide out before a vertical move can catch the handle again.
+                relief += slide
+                if not (move_wrist(relief, rotation, 42) and hold(18)):
+                    return False
+            trace.append({"step": tick, "gripper_rad_after_shallow_relief": opening_after_relief})
+            raised = relief + [0., 0., .150]
+            if not (move_wrist(raised, rotation, 48) and hold(16)):
+                return False
         current = images_and_camera()
         change = box_content_change(empty_box_view, current, box, reference_box=reference_box)
         disk = packed_disk(*current, box)
@@ -443,27 +613,32 @@ def pack_part(env, observation, anchor, output, *, visual_grasp=False, require_p
                       "gripper_rad_after_vertical_release": opening_after_lift,
                       "release_fingertip_m": fingertip.tolist()})
         centered_disk = disk is not None and np.max(np.abs(disk - box)) <= .045
+        if vertical_grasp and not require_placement_confirmation and .075 <= change <= .42 and centered_disk:
+            # Disk is confirmed centered in the box from the head view; keep the
+            # open gripper right above the box so Stage 4a can grab the sponge directly!
+            fast_vertical_seated = True
+            return True
         # A large change across the box means the arm or a raised disk may
         # still block the view. Keep the fingertips over the box in that case.
-        if .075 <= change <= .34 and centered_disk:
-            return move_wrist(raised + withdrawal, rotation, 65) and hold(28)
+        if vertical_grasp or (.075 <= change <= .34 and centered_disk):
+            return move_wrist(raised + withdrawal, rotation, 42) and hold(24)
 
         return unhook_over_box(box, tool)
 
     def deposit(goal, orientation, box, *, reference_box=None):
         hover = goal + [0., 0., .13]
-        if not (move_wrist(goal + [0., 0., .30], orientation, 105)
-                and move_wrist(hover, orientation, 55) and hold(34)):
+        if not (move_wrist(goal + [0., 0., .25], orientation, 46)
+                and move_wrist(hover, orientation, 26) and hold(12)):
             return False
         if gripping() >= unloaded_at:
             return withdraw_open_gripper(hover, orientation, box, reference_box=reference_box)
-        return (move_wrist(goal, orientation, 65) and hold(40)
+        return (move_wrist(goal, orientation, 34) and hold(14)
                 and withdraw_open_gripper(goal, orientation, box, reference_box=reference_box))
 
     def recover_disk(disk, goal, rotation, box, reference_box):
         # The round part was released with this handle orientation. Approach
         # the observed landing point with the fingers open before regrasping.
-        wrist = disk - [0., 0., .005] - rotation.apply(HELD_DISK_CENTER)
+        wrist = disk - [0., 0., .005] - rotation.apply(VERTICAL_DISK_CENTER if vertical_grasp else HELD_DISK_CENTER)
         orientation = rotation.as_quat()
         action[0, 15] = 1.
         if not (move_wrist(wrist + [0., 0., .24], orientation, 85)
@@ -785,12 +960,11 @@ def pack_part(env, observation, anchor, output, *, visual_grasp=False, require_p
         else:
             odometry.update(*images_and_camera())
             reason = "transport_failed"
-            # Move backwards first to clear the chamber rim, cross in the aisle,
-            # then approach the box. Keep the part's lift height during transport.
-            backward = chamber_frame @ np.array([-.20, 0.])
+            # Disk is already lifted cleanly above the chamber rim; shift straight
+            # right directly to the packing box stance without backing up first.
             desired_box = chamber_frame @ np.array([.70, -.34])
-            transport = box - desired_box + chamber_frame @ np.array([-.12, 0.])
-            if drive(backward, .027, speed_limit=.09 if visual_grasp else .19) and drive(transport, .035):
+            direct_goal = box - desired_box
+            if drive(direct_goal, .035, speed_limit=.18 if visual_grasp else .44):
                 relative_yaw = forward_yaw - float(np.arctan2(pose[1, 0], pose[0, 0]))
                 estimate = pose[:2, :2].T @ (box - pose[:2, 2])
                 found = box_center(*images_and_camera(), estimate, relative_yaw)
@@ -801,11 +975,13 @@ def pack_part(env, observation, anchor, output, *, visual_grasp=False, require_p
                         found, relative_yaw = ready
                 else:
                     box = pose[:2, :2] @ found + pose[:2, 2]
-                    found = None
-                    if drive(box - desired_box, .020):
-                        relative_yaw = forward_yaw - float(np.arctan2(pose[1, 0], pose[0, 0]))
-                        estimate = pose[:2, :2].T @ (box - pose[:2, 2])
-                        found = box_center(*images_and_camera(), estimate, relative_yaw)
+                    fine_goal = box - desired_box
+                    if np.linalg.norm(pose[:2, :2].T @ (fine_goal - pose[:2, 2])) > .028:
+                        found = None
+                        if drive(fine_goal, .022, speed_limit=.36):
+                            relative_yaw = forward_yaw - float(np.arctan2(pose[1, 0], pose[0, 0]))
+                            estimate = pose[:2, :2].T @ (box - pose[:2, 2])
+                            found = box_center(*images_and_camera(), estimate, relative_yaw)
                 reason = "box_not_visible"
                 if found is not None:
                     reference, camera = images_and_camera()
@@ -815,49 +991,52 @@ def pack_part(env, observation, anchor, output, *, visual_grasp=False, require_p
                     trace.append({"step": tick, "box_xy_m": found.tolist(), "release_target_m": goal.tolist()})
                     reason = "release_interrupted"
                     if deposit(goal, q, found):
-                        reason = "part_not_seen_in_box"
-                        placed, disk, observed_box = verify_release(found, relative_yaw)
-                        last_disk, last_box = (disk, observed_box) if disk is not None else (None, None)
-                        if not placed and disk is None and not finished and gripping() < .18:
-                            # An open encoder reading also occurs with a handle
-                            # hanging from one finger. Reseat it over the last
-                            # unobscured box center before looking again.
-                            if unhook_over_box(found, rotation):
-                                placed, disk, observed_box = verify_release(found, relative_yaw)
-                                if disk is not None:
-                                    last_disk, last_box = disk, observed_box
-                        if not placed and disk is not None and not finished:
-                            reason = "placement_not_confirmed"
-                            nudged, blocked = nudge_disk(disk, observed_box)
-                            if nudged:
-                                placed, disk, observed_box = verify_release(found, relative_yaw)
-                                if disk is not None:
-                                    last_disk, last_box = disk, observed_box
-                            if not placed and disk is not None and blocked and not finished:
-                                nudged, _ = nudge_disk(disk, observed_box, alternate=True)
-                                if nudged:
+                        if fast_vertical_seated:
+                            reason = "release_finished"
+                        else:
+                            reason = "part_not_seen_in_box"
+                            placed, disk, observed_box = verify_release(found, relative_yaw)
+                            last_disk, last_box = (disk, observed_box) if disk is not None else (None, None)
+                            if not placed and disk is None and not finished and gripping() < .18:
+                                # An open encoder reading also occurs with a handle
+                                # hanging from one finger. Reseat it over the last
+                                # unobscured box center before looking again.
+                                if unhook_over_box(found, rotation):
                                     placed, disk, observed_box = verify_release(found, relative_yaw)
                                     if disk is not None:
                                         last_disk, last_box = disk, observed_box
                             if not placed and disk is not None and not finished:
-                                recovery_goal = goal + np.r_[observed_box - found, 0.]
-                                if recover_disk(disk, recovery_goal, rotation, observed_box, found):
+                                reason = "placement_not_confirmed"
+                                nudged, blocked = nudge_disk(disk, observed_box)
+                                if nudged:
                                     placed, disk, observed_box = verify_release(found, relative_yaw)
                                     if disk is not None:
                                         last_disk, last_box = disk, observed_box
-                        candidate_disk = disk if disk is not None else last_disk
-                        candidate_box = observed_box if disk is not None else last_box
-                        if placed:
-                            reason = "release_finished"
-                        elif (not require_placement_confirmation and not finished and gripping() < .18
-                              and candidate_disk is not None and candidate_box is not None):
-                            lateral_error = float(np.max(np.abs(candidate_disk[:2] - candidate_box)))
-                            height_limit = BOX_RIM_Z + (.038 if lateral_error <= .050 else .006)
-                            if candidate_disk[2] <= height_limit and lateral_error <= BOX_HALF_WIDTH:
-                                trace.append({"step": tick, "placement_best_effort_accepted": True,
-                                              "disk_m": candidate_disk.tolist(),
-                                              "observed_box_xy_m": candidate_box.tolist()})
-                                reason = "release_best_effort"
+                                if not placed and disk is not None and blocked and not finished:
+                                    nudged, _ = nudge_disk(disk, observed_box, alternate=True)
+                                    if nudged:
+                                        placed, disk, observed_box = verify_release(found, relative_yaw)
+                                        if disk is not None:
+                                            last_disk, last_box = disk, observed_box
+                                if not placed and disk is not None and not finished:
+                                    recovery_goal = goal + np.r_[observed_box - found, 0.]
+                                    if recover_disk(disk, recovery_goal, rotation, observed_box, found):
+                                        placed, disk, observed_box = verify_release(found, relative_yaw)
+                                        if disk is not None:
+                                            last_disk, last_box = disk, observed_box
+                            candidate_disk = disk if disk is not None else last_disk
+                            candidate_box = observed_box if disk is not None else last_box
+                            if placed:
+                                reason = "release_finished"
+                            elif (not require_placement_confirmation and not finished and gripping() < .18
+                                  and candidate_disk is not None and candidate_box is not None):
+                                lateral_error = float(np.max(np.abs(candidate_disk[:2] - candidate_box)))
+                                height_limit = BOX_RIM_Z + (.038 if lateral_error <= .050 else .006)
+                                if candidate_disk[2] <= height_limit and lateral_error <= BOX_HALF_WIDTH:
+                                    trace.append({"step": tick, "placement_best_effort_accepted": True,
+                                                  "disk_m": candidate_disk.tolist(),
+                                                  "observed_box_xy_m": candidate_box.tolist()})
+                                    reason = "release_best_effort"
 
     path = Path(output)
     path.mkdir(parents=True, exist_ok=True)

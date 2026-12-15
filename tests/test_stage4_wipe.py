@@ -12,11 +12,16 @@ from astra.perception.localization import Detection
 from stage2_extract import DISK_Z, OUTLINE_RING
 import stage4_sponge_pickup as pickup
 from stage4_sponge_pickup import find_recovery_sponge, find_table_sponge, pickup_axis, scan_for_sponge
+from motion_curves import planar_matrix, pose_matrix
+from stage4_sponge_pickup import LEFT_READY
 from stage4_wipe import (
-    HALF_SPONGE, PRESSES, SPONGE_ROTATION, TABLE_HEIGHT, exposed_sponge_edge, find_wipe_chamber, press_targets,
-    foam_deformation, held_sponge_mask, hold_landmark_velocity, triangulate_held_sponge, weak_right_wall_feedback,
-    dropped_sponge_on_table, rear_edge_folding, steady_rear_compression, wipe_chamber,
+    ABOVE_RIM, CAVITY, ENTRY_DROPS, HALF_SPONGE, PINCH_REACH, PRESSES, SPONGE_ROTATION, STEEP_PINCH, TABLE_HEIGHT,
+    HeldSponge, entry_way,
+    exposed_sponge_edge, find_wipe_chamber, press_targets, foam_deformation, held_sponge_mask, hold_landmark_velocity,
+    triangulate_held_sponge, weak_right_wall_feedback, dropped_sponge_on_table, rear_edge_folding,
+    steady_rear_compression, wipe_chamber, wipe_route,
 )
+from workcell_motion import _one_way
 
 
 def test_crosswise_sponge_uses_the_same_grasp_from_either_axis_direction():
@@ -486,3 +491,67 @@ def test_wipe_uses_the_support_inside_the_chamber(monkeypatch):
 
     np.testing.assert_allclose(center, [.82, .31, DISK_Z], atol=.012)
     np.testing.assert_allclose(heading, 0., atol=.01)
+
+
+def test_route_lays_the_black_side_flat_on_every_face_and_strokes_along_it():
+    sponge = HeldSponge()
+    _, route, ways = wipe_route(sponge)
+    assert sorted(face for face, *_ in route) == sorted(CAVITY) and len(ways) == len(route) - 1
+    for number, (face, rotation, center, stroke, inside, out, lift, _) in enumerate(route):
+        normal, offset = CAVITY[face]
+        assert -rotation.apply(sponge.axes[:, 2]) @ normal > np.cos(np.deg2rad(1.))
+        assert abs(stroke @ normal) < 1e-9 and np.linalg.norm(stroke) == pytest.approx(.06)
+        assert center @ normal + sponge.reach(rotation, normal) == pytest.approx(offset)
+        np.testing.assert_allclose(out[0] - inside[0], stroke)
+        # Straight down from over the rim to the first face and straight up from the last, the whole sponge above it.
+        if number in (0, len(route) - 1):
+            start = inside if number == 0 else out
+            assert sponge.bottom(pose_matrix(start[0] + [0., 0., lift], rotation)) > ABOVE_RIM
+    for position, rotation in ways:
+        # Half way from one face to the next the sponge is in the chamber, below its rim.
+        middle = position + rotation.apply(sponge.center)
+        assert np.abs(middle[:2]).max() < .26 and .87 < middle[2] < 1.06
+
+
+@pytest.mark.parametrize("heading", [0., .7, -2.3])
+def test_steep_pinch_holds_the_middle_of_the_sponge_with_the_tips_off_the_table(heading):
+    above, around = STEEP_PINCH.waypoints([.1, -.2], heading)
+    tip = around[0] - PINCH_REACH * around[1].as_matrix()[:, 0]
+    assert tip[2] == pytest.approx(STEEP_PINCH.tip_z) and tip[2] > TABLE_HEIGHT
+    center = around[0] + around[1].apply(STEEP_PINCH.in_hand[0][0])
+    np.testing.assert_allclose(center, [.1, -.2, TABLE_HEIGHT + HALF_SPONGE[2]], atol=1e-9)
+    assert above[0][2] > around[0][2]
+
+
+def test_a_stroke_goes_one_way_smoothly():
+    assert _one_way(0.) == (0., 0.)
+    assert _one_way(.5) == (pytest.approx(.5), pytest.approx(1.875))
+    assert _one_way(1.)[0] == pytest.approx(1.) and _one_way(1.)[1] == pytest.approx(0., abs=1e-9)
+    assert all(_one_way(u)[1] > 0. for u in (.1, .3, .7, .9))
+
+
+@pytest.mark.parametrize("start, here", [
+    (((.289, .271, 1.124), (-.858, -2.413, -.256)), (-.661, -1.194, .351)),
+    (((.391, .377, 1.123), (-.287, -2.522, -.083)), (-.620, -1.444, .527)),
+])
+def test_the_way_in_keeps_the_sponge_low_but_clear_of_the_walls_and_the_robot_still_as_it_dips_in(start, here):
+    sponge = HeldSponge()
+    hub, route, _ = wipe_route(sponge)
+    first, ready = route[0], LEFT_READY[-1]
+    legs = [(ready[0] - [0., 0., ENTRY_DROPS[0]], ready[1]), (hub[0] - [0., 0., ENTRY_DROPS[1]], hub[1])]
+    start, here = (np.array(start[0]), Rotation.from_rotvec(start[1])), np.array(here)
+    wrist, base = entry_way(start, here, legs, first)
+    np.testing.assert_allclose(pose_matrix(*wrist(0.)), planar_matrix(here) @ pose_matrix(*start), atol=1e-9)
+    np.testing.assert_allclose(wrist(1.)[0], first[4][0], atol=1e-9)
+    np.testing.assert_allclose(base(0.), here)
+    highest = 0.
+    for u in np.linspace(0., 1., 401):
+        pose = pose_matrix(*wrist(u))
+        center, bottom = pose[:3, :3] @ sponge.center + pose[:3, 3], sponge.bottom(pose)
+        if np.abs(center[:2]).max() < .372 + .1 and base(u) is not None and not np.allclose(base(u), first[-1]):
+            # Over the walls while the robot is still on its way, the whole sponge is above them.
+            assert bottom > ABOVE_RIM
+        highest = max(highest, bottom)
+    # Only then does it dip into the chamber, with the robot standing.
+    np.testing.assert_allclose(base(.9), first[-1])
+    assert highest < 1.40

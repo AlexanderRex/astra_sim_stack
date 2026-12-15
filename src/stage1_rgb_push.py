@@ -18,19 +18,71 @@ from stage2_extract import (
     DISK_Z,
     EXTRACTION_START_DISTANCE,
     EXTRACTION_START_HEADING,
+    VERTICAL_GRASP_QUAT,
     find_disk,
     find_open_disk,
     find_support,
     open_chamber_anchor,
 )
+from motion_curves import FINGER, pointing, seen_from, smooth, wrist_at
 from stage4_wipe import TABLE_HEIGHT, find_wipe_chamber, table_chamber_estimate
-from workcell_motion import WorkcellMotion
+from workcell_motion import LEFT, RIGHT, WorkcellMotion
 
 
 # The vision fit uses a 2.5-degree grid. Allow its last bin before the 90-degree stop.
 LID_STOP_VIEW_DEGREES = 87.5
 LID_STOP_OVERTRAVEL_M = .060
 PANEL_RECOVERY_MIN_DEGREES = 36.
+
+
+# Two-handed opening, in the chamber frame (x away from the robot, y to its left). The stances and
+# hand angles keep both arms about 15 degrees away from their joint limits from start to finish.
+LID_HINGE_X, LID_HINGE_Z = .359, 1.090
+LIFT_STANCE = np.array([-.806, .247])    # base while the fingers go under the handle
+OPEN_STANCE = np.array([-.543, .062])    # base once the lid is up; the part is in reach from here
+HANDLE_Y = -.248                         # on the right handle
+HOOK_DEPTH = .027                        # fingertips beyond the handle bar; deeper, the palm meets the lid edge
+HOOK_BELOW = .021                        # the fingers are 14 mm thick above their axis: 6 mm of room below the bar
+PUSH_Y = .273                            # near the left edge of the lid, clear of the part on its way out
+PUSH_RADIUS = .436
+TAKEOVER_ANGLE = np.deg2rad(43.)         # the left hand takes the lid over here
+# The hinge friction holds the lid wherever it is left above some 60 degrees. It stays clear of its stop,
+# where it would bounce back onto the fingers, and within reach of the hand that closes it again: pushed to 76
+# degrees it coasts on to some 78 to 80, where the closing hand still gets behind it.
+PUSHED_OPEN_ANGLE = np.deg2rad(76.)
+WAITING_TIP = np.array([-.385, PUSH_Y, 1.282])   # left fingertips in front of the chamber, above its wall
+ENTRY_TIP = np.array([-.187, PUSH_Y, 1.258])     # ... and inside, below the rising lid
+# Base-frame positions that carry the hands over the corner of the chamber on the way, and how far
+# the hands are turned from the start orientation towards the one they need at the lid.
+CARRY = (((.332, .292, 1.295), .999), ((.379, -.283, 1.341), .762))
+RIGHT_OUT_EARLY = 2.5                     # s before the base arrives (or as it sets off): the right hand goes out over the handle
+OVER_HANDLE = .12                         # m above the place beside the handle, until the base is nearly there
+
+
+def lid_point(angle, radius, above, y):
+    """Point fixed to the lid: distance from the hinge and height above the hinge plane."""
+    c, s = np.cos(angle), np.sin(angle)
+    return np.array([LID_HINGE_X - radius * c + above * s, y, LID_HINGE_Z + radius * s + above * c])
+
+
+def lifting_wrist(angle, depth=HOOK_DEPTH):
+    """Right wrist with the closed fingers under the handle bar, ``depth`` beyond it.
+
+    The fingers tilt along with the lid, because the palm would otherwise wedge against its edge.
+    """
+    u = min(angle / TAKEOVER_ANGLE, 1.1)
+    rotation = pointing(28.7 + 10.5 * u, 2.1 - 7.9 * u, -140.5 + 49.7 * u)
+    fingers = -rotation.as_matrix()[:, 0]
+    below = np.array([0., 0., 1.]) - fingers[2] * fingers
+    contact = lid_point(angle, .655, .088, HANDLE_Y) - HOOK_BELOW * below / np.linalg.norm(below)
+    return contact + (depth - FINGER) * fingers, rotation
+
+
+def pushing_wrist(angle, depth=0.):
+    """Left wrist with the closed fingertips on the underside of the raised lid."""
+    u = np.clip((np.rad2deg(angle) - 33.) / 59., 0., 1.)
+    rotation = pointing(-25.9 + 10.2 * u, -50. + 39.1 * u, 96.6 + 60.5 * u)
+    return wrist_at(lid_point(angle, PUSH_RADIUS, .033, PUSH_Y), rotation, FINGER + .004 - depth), rotation
 
 
 def planar_rotation(yaw):
@@ -158,6 +210,104 @@ def closed_lid_anchor(rgb, camera, *, require_panel=True):
                 yaw = float(np.arctan2(forward[1], forward[0]))
                 best = score, front + .339 * forward, yaw
     return None if best is None or best[0] < .40 else best[1:]
+
+
+def open_with_both_hands(motion, right_hand_next=None, left_hand_next=(), *, survey=None,
+                         lift_rate=.9, push_rate=1.1):
+    """Raise the lid by its right handle, hand it to the left arm and push it to its stop.
+
+    The arms get into position while the base drives up, and the base closes in while the lid rises.
+    ``right_hand_next`` is called once the right hand has let go and returns its next behaviour,
+    which runs while the left hand is still pushing; ``left_hand_next`` are (position, rotation) pairs
+    in the base frame through which the left hand goes afterwards. ``survey`` takes in the rest of the bench
+    while the base drives past it. Returns the reason for giving up, or None on success.
+    """
+    lid = {"angle": 0., "problem": None}
+    entry = pushing_wrist(np.deg2rad(33.))[1]
+    waiting = wrist_at(WAITING_TIP, entry), entry
+    beside_handle = lifting_wrist(0., -.07)
+    motion.grip_to(LEFT, -1.)
+    motion.grip_to(RIGHT, -1.)
+    for arm, (_, rotation) in ((LEFT, waiting), (RIGHT, beside_handle)):
+        position, turned = CARRY[arm]
+        start = Rotation.from_matrix(motion.reference(arm, "base")[:3, :3])
+        rotation = start * Rotation.from_rotvec(turned * (start.inv() * rotation).as_rotvec())
+        motion.send(arm, [(position, rotation)], frame="base", speed=1., turn=2.5, acceleration=5., joint_speed=1.4)
+
+    def closing_in(angle):
+        return np.r_[LIFT_STANCE + smooth(angle, np.deg2rad(4.), TAKEOVER_ANGLE) * (OPEN_STANCE - LIFT_STANCE), 0.]
+
+    def right():
+        if not motion.locate():
+            lid["problem"] = "chamber_not_visible"
+            return
+        yield from motion.wait(.2)
+        motion.travel(*LIFT_STANCE, speed=1., acceleration=2.)
+        # The base drives to the left past the handle. Sent out to the right only at the end, the right hand would
+        # be carried past the handle and come back: it goes out early, high over the lid, and comes down at the end.
+        yield from motion.until(lambda: motion.travel_left < RIGHT_OUT_EARLY, 5.)
+        over_handle = beside_handle[0] + [0., 0., OVER_HANDLE], beside_handle[1]
+        motion.send(RIGHT, [seen_from(LIFT_STANCE, over_handle)], frame="base", speed=1., turn=2.5, acceleration=5.,
+                    joint_speed=1.4)
+        yield from motion.until(lambda: motion.travel_left < .7, 5.)
+        # Relative to the robot, so that the arms bend the same way however the base gets there.
+        motion.send(LEFT, [seen_from(LIFT_STANCE, waiting)], frame="base", speed=.9, acceleration=4.)
+        motion.send(RIGHT, [seen_from(LIFT_STANCE, beside_handle)], frame="base", speed=.9, acceleration=4.)
+        yield from motion.until(lambda: not motion.travelling and motion.arrived(RIGHT, .02), 1.5)
+        yield from motion.until(lambda: motion.base_error < .015, .5)
+        motion.send(LEFT, [waiting], speed=.5)
+        for attempt in range(3):
+            yield from motion.move(RIGHT, [lifting_wrist(0.)], speed=.4)
+            yield from motion.until(lambda: motion.arrived(RIGHT), .3)
+            caught = 0
+            for angle in motion.sweep(0., TAKEOVER_ANGLE, lift_rate, arms={RIGHT: lifting_wrist}, base=closing_in):
+                # The fingers trail far behind when their tips press against the bar instead of lifting it.
+                caught = caught + 1 if motion.lag(RIGHT) > .05 and angle < .25 else 0
+                if caught > 10:
+                    break
+                lid["angle"] = angle
+                yield
+            else:
+                break
+            lid["retries"] = attempt + 1
+            motion.travel(*LIFT_STANCE, speed=.6)
+            yield from motion.move(RIGHT, [lifting_wrist(0., -.07)], speed=.5)
+            yield from motion.until(lambda: not motion.travelling and motion.base_error < .015, 1.5)
+        if not (yield from motion.until(lambda: lid.get("taken"), 2.)):
+            lid["problem"] = "left_hand_late"
+            return
+        yield from motion.move(RIGHT, [lifting_wrist(TAKEOVER_ANGLE + .05, -.09)], speed=.8)
+        if right_hand_next is not None:
+            yield from right_hand_next()
+
+    def left():
+        yield from motion.until(lambda: lid["angle"] > .26 or lid["problem"], 12.)
+        if lid["problem"]:
+            return
+        motion.send(LEFT, [(wrist_at(ENTRY_TIP, entry), entry), pushing_wrist(TAKEOVER_ANGLE - .05)],
+                    speed=.9, acceleration=5.)
+        yield from motion.until(lambda: lid["angle"] >= TAKEOVER_ANGLE and motion.arrived(LEFT, .03, .2), 4.)
+        lid["taken"] = True
+        for lid["angle"] in motion.sweep(TAKEOVER_ANGLE - .05, PUSHED_OPEN_ANGLE, push_rate, arms={LEFT: pushing_wrist}):
+            yield
+        yield from motion.until(lambda: motion.arrived(LEFT, .015, .1), .4)
+        yield from motion.move(LEFT, [pushing_wrist(PUSHED_OPEN_ANGLE, -.05)], speed=.6)
+        # One straight leg after the other: where the elbow ends up depends on the way there.
+        for pose in left_hand_next[:-1]:
+            yield from motion.move(LEFT, [pose], frame="base", speed=1., joint_speed=1.4)
+        if left_hand_next:
+            motion.send(LEFT, left_hand_next[-1:], frame="base", speed=1., joint_speed=1.4)
+
+    def look_around():
+        while motion.chamber is None and not lid["problem"]:
+            yield
+        while lid["angle"] == 0. and not lid["problem"] and not survey.complete:
+            survey.look(motion)
+            yield from motion.wait(.06)
+
+    if not motion.run(right(), left(), *([] if survey is None else [look_around()])):
+        return "episode_finished"
+    return lid["problem"]
 
 
 class LidPushPolicy(BasePolicy):
@@ -458,7 +608,10 @@ class LidPushPolicy(BasePolicy):
             raise ValueError("Lid push requires one Galbot-Mobile with native velocity actions")
         _, joints = read_sensors(observation)
         arms = self.localizer.calibration.arm_poses(joints)
-        action = np.r_[arms.ravel(), 1., 1., 0., 0., 0.][None].astype(np.float32)
+        # Close both grippers right from tick 0 so they close in parallel with
+        # initial base search/approach rather than waiting before pushing the lid!
+        action = np.r_[arms.ravel(), -1., -1., 0., 0., 0.][None].astype(np.float32)
+        bg_arm_plan = None
         steps = 0
         trace = []
         done = False
@@ -520,9 +673,18 @@ class LidPushPolicy(BasePolicy):
             return roof
 
         def move():
-            nonlocal observation, done, steps, pose, missed_tracking, predicted_delta
+            nonlocal observation, done, steps, pose, missed_tracking, predicted_delta, bg_arm_plan
             if done:
                 return False
+            if bg_arm_plan is not None:
+                bg_arm_plan[0] += 1
+                idx_b, total_b, start_b, target_b, rots_b = bg_arm_plan
+                frac_b = min(1., idx_b / float(total_b))
+                for i, (arm_v, orient) in enumerate(zip(action[0, :14].reshape(2, 7), rots_b)):
+                    arm_v[:3] = start_b[i, :3] + frac_b * (target_b[i, :3] - start_b[i, :3])
+                    arm_v[3:] = orient(frac_b).as_quat()
+                if idx_b >= total_b:
+                    bg_arm_plan = None
             if recover_handoff or bridge_occlusions:
                 filtered_velocity[:] += .1 * (action[0, 16:] - filtered_velocity)
                 increment = np.eye(3)
@@ -533,7 +695,7 @@ class LidPushPolicy(BasePolicy):
             observation, terminated, truncated = env.step(action)
             steps += 1
             done = bool(np.asarray(terminated).any() or np.asarray(truncated).any())
-            if pose is not None and not done and not contact_base_locked and steps % 5 == 0:
+            if pose is not None and not done and not contact_base_locked and steps % 2 == 0:
                 images, _, camera = vision()
                 rgb = images["head"]
                 delta = odometry.update(rgb, camera)
@@ -574,7 +736,7 @@ class LidPushPolicy(BasePolicy):
                             pose[:2, 2] += weight * (xy - pose[:2, 2])
                             missed_tracking = 0
                 predicted_delta = np.eye(3)
-            elif steps % 5 == 0:
+            elif steps % 2 == 0:
                 predicted_delta = np.eye(3)
             return not done and missed_tracking < tracking_limit()
 
@@ -591,6 +753,8 @@ class LidPushPolicy(BasePolicy):
             return True
 
         def prepare(goal, ticks):
+            nonlocal bg_arm_plan
+            bg_arm_plan = None
             start = action[0, :14].reshape(2, 7).copy()
             target = np.asarray(goal).reshape(2, 7)
             rotations = [Slerp([0., 1.], Rotation.from_quat([start[i, 3:], target[i, 3:]]))
@@ -608,27 +772,31 @@ class LidPushPolicy(BasePolicy):
             rotation = pose[:2, :2].T
             xy = rotation @ (target[:2] - pose[:2, 2])
             yaw_error = np.arctan2(np.sin(target[2] - yaw), np.cos(target[2] - yaw))
-            command = np.r_[2.4 * xy, 2.2 * yaw_error]
+            command = np.r_[3.2 * xy, 3.0 * yaw_error]
             if feedforward is not None:
                 command[:2] += planar_rotation(yaw_error) @ feedforward[:2]
                 command[2] += feedforward[2]
-            maximum = .23 if approaching else .44
-            action[0, 16:] = np.clip(command, [-maximum, -.30, -.42], [maximum, .30, .42])
+            maximum = .52 if approaching else .34
+            lat_max = .55 if approaching else .32
+            yaw_max = .70 if approaching else .42
+            action[0, 16:] = np.clip(command, [-maximum, -lat_max, -yaw_max], [maximum, lat_max, yaw_max])
             return float(np.linalg.norm(xy)), float(abs(yaw_error))
 
-        def drive(target, *, stop_at_roof=False):
-            for attempt in range(70):
+        def drive(target, *, stop_at_roof=False, tolerance=.022, stop_at_goal=True):
+            for attempt in range(95):
                 if stop_at_roof and measure_roof():
                     action[0, 16:] = 0.
-                    return hold(18)
+                    return hold(10)
                 distance, heading = velocity(target)
                 if attempt % 5 == 0:
                     trace.append({"step": steps, "target": target.tolist(), "base_xy_m": pose[:2, 2].tolist(),
                                   "position_error_m": distance, "yaw_error_rad": heading})
-                if distance < .022 and heading < .035:
+                if distance < tolerance and heading < (.035 if stop_at_goal else .12):
+                    if not stop_at_goal:
+                        return True
                     action[0, 16:] = 0.
-                    return hold(18)
-                if not hold(8):
+                    return hold(10)
+                if not hold(5):
                     return False
             action[0, 16:] = 0.
             return False
@@ -727,17 +895,24 @@ class LidPushPolicy(BasePolicy):
             action[0, 16:] = 0.
             return False
 
-        def wrist_under_handle(angle, behind=0., *, under_panel=False):
+        def wrist_under_handle(angle, behind=0., *, under_panel=False, lateral_override=None):
             base_yaw = np.arctan2(pose[1, 0], pose[0, 0])
-            lateral = -.24 + handle_lateral
-            if under_panel:
+            if lateral_override is not None:
+                lateral = lateral_override
+            elif under_panel:
                 lateral = .135 - .4 * handle_lateral
-            elif use_left:
-                lateral = -lateral
+            else:
+                lateral = -.24 + handle_lateral
+                if use_left:
+                    lateral = -lateral
             hinge = np.array([.3592, lateral, 1.122])
             arc = Rotation.from_euler("y", angle)
             if under_panel:
-                tip = hinge + arc.apply([-.605, 0., -.018]) - [behind, 0., .18 * behind]
+                if lateral_override is not None:
+                    # Match the height of the lid propped by the right hand at handoff.
+                    tip = hinge + arc.apply([-.625, 0., .010]) - [behind, 0., .10 * behind]
+                else:
+                    tip = hinge + arc.apply([-.605, 0., -.018]) - [behind, 0., .18 * behind]
             else:
                 tip = hinge + arc.apply([-.6442 - behind, 0., .032])
             pivot = angle
@@ -785,20 +960,26 @@ class LidPushPolicy(BasePolicy):
                 poses[0] = [.22, .416, 1.43, -.339, .863, .367, .078]
             poses[arm, 2] = max(poses[arm, 2], 1.31)
             action[0, 14:16] = -1.
-            if not prepare(poses, 65):
+            if not prepare(poses, 56):
                 return False
             poses[arm] = wrist_under_handle(start_angle, behind=.12, under_panel=under_panel)
-            if not prepare(poses, 90):
+            if not prepare(poses, 80):
                 return False
             poses[arm] = wrist_under_handle(start_angle, behind=contact_depth, under_panel=under_panel)
-            if not prepare(poses, 72) or not hold(24):
+            if not prepare(poses, 65) or not hold(20):
                 return False
 
-            angles = np.linspace(0., 1.565, 455) if recover_handoff else np.linspace(0., 1.48, 365)
-            if full_height or under_panel:
-                rate = 247 if bridge_occlusions and not under_panel else 320
-                angles = np.linspace(start_angle, 1.635, int(rate * (1.635 - start_angle)))
-            base_follow = .307 if full_height else .27
+            handoff_to_left = (not under_panel and not use_left and full_height
+                               and config.get("lid_push_two_arm_handoff", True))
+            handoff_angle = np.deg2rad(55.)
+            base_follow = .335 if handoff_to_left else (.307 if full_height else .27)
+            if handoff_to_left:
+                angles = np.linspace(0., handoff_angle, int(247 * handoff_angle))
+            else:
+                angles = np.linspace(0., 1.565, 410) if recover_handoff else np.linspace(0., 1.48, 330)
+                if full_height or under_panel:
+                    rate = 235 if bridge_occlusions and not under_panel else 280
+                    angles = np.linspace(start_angle, 1.635, int(rate * (1.635 - start_angle)))
             lag_samples = 0
             for angle in angles:
                 sweep_angle = angle
@@ -841,6 +1022,73 @@ class LidPushPolicy(BasePolicy):
                             lag_samples = 0
                 if not move():
                     return False
+
+            if handoff_to_left:
+                # Right arm holds the lid propped at ~55 deg while the left arm
+                # immediately enters from the left and finishes opening to 93.7 deg
+                # without backing up. The right arm keeps supporting for 22 ticks
+                # while the left arm takes load, then opens its gripper and moves
+                # directly into VERTICAL_GRASP_QUAT outboard ready to extract the disk!
+                action[0, 16:] = 0.
+                left_lat = .20
+                parallel_extract = bool(config.get("lid_push_parallel_extract", False))
+                poses = action[0, :14].reshape(2, 7).copy()
+                poses[0] = wrist_under_handle(handoff_angle - .06, behind=.12,
+                                              under_panel=True, lateral_override=left_lat)
+                if not prepare(poses, 36):
+                    return False
+                poses[0] = wrist_under_handle(handoff_angle, behind=contact_depth,
+                                              under_panel=True, lateral_override=left_lat)
+                if not prepare(poses, 30):
+                    return False
+                # Refresh ground odometry right before the left-arm sweep.
+                images, _, camera = vision()
+                odometry = PlanarOdometry()
+                odometry.update(images["head"], camera)
+                missed_tracking = 0
+                arm = 0
+                self.active_arm = 0
+                wrist_slice = slice(0, 7)
+                under_panel = True
+                right_start = action[0, 7:14].copy()
+                base_yaw = float(np.arctan2(pose[1, 0], pose[0, 0]))
+                if parallel_extract:
+                    right_goal_xyz = np.array([.30, -.46, 1.48])
+                    right_goal_q = (Rotation.from_euler("z", -base_yaw)
+                                    * Rotation.from_quat(VERTICAL_GRASP_QUAT)).as_quat()
+                else:
+                    right_goal_xyz = np.array([.20, -.40, 1.40])
+                    right_goal_q = right_start[3:].copy()
+                right_slerp = Slerp([0., 1.], Rotation.from_quat([right_start[3:], right_goal_q]))
+                left_angles = np.linspace(handoff_angle, 1.635, int(235 * (1.635 - handoff_angle)))
+                hold_right_ticks = 22
+                retract_ticks = 52
+                trace.append({"step": steps, "two_arm_handoff_rad": float(handoff_angle),
+                              "parallel_extract_prep": parallel_extract})
+                for idx, angle in enumerate(left_angles):
+                    sweep_angle = angle
+                    target = initial.copy()
+                    target[0] += base_follow * np.clip((angle - .61) / .87, 0., 1.)
+                    distance, heading = velocity(target)
+                    action[0, wrist_slice] = wrist_under_handle(
+                        angle, behind=contact_depth, under_panel=True, lateral_override=left_lat
+                    )
+                    if idx == hold_right_ticks and parallel_extract:
+                        # Open right gripper in parallel with positioning right arm for Stage 2!
+                        action[0, 15] = 1.
+                    if hold_right_ticks <= idx < hold_right_ticks + retract_ticks:
+                        frac = (idx - hold_right_ticks + 1) / float(retract_ticks)
+                        action[0, 7:10] = right_start[:3] + frac * (right_goal_xyz - right_start[:3])
+                        action[0, 10:14] = right_slerp(frac).as_quat()
+                    if steps % 25 == 0:
+                        _, joints = read_sensors(observation)
+                        measured = self.localizer.calibration.arm_poses(joints)[arm]
+                        trace.append({"step": steps, "arc_rad": float(angle), "position_error_m": distance,
+                                      "yaw_error_rad": heading, "wrist_m": measured[:3].tolist(),
+                                      "target_wrist_m": action[0, wrist_slice][:3].tolist(), "arm": arm})
+                    if not move():
+                        return False
+
             action[0, 16:] = 0.
             sweep_angle = 0.
             if bridge_occlusions:
@@ -853,8 +1101,8 @@ class LidPushPolicy(BasePolicy):
                     forward = np.r_[pose[:2, :2].T[:, 0], 0.]
                     # Continue through the stop with bounded wrist lead,
                     # then give the joints time to take up their tracking lag.
-                    press = np.linspace(0., LID_STOP_OVERTRAVEL_M, 91)[1:]
-                    for advance in np.r_[press, np.full(65, LID_STOP_OVERTRAVEL_M)]:
+                    press = np.linspace(0., LID_STOP_OVERTRAVEL_M, 61)[1:]
+                    for advance in np.r_[press, np.full(40, LID_STOP_OVERTRAVEL_M)]:
                         target = end_position + advance * forward
                         _, joints = read_sensors(observation)
                         measured = self.localizer.calibration.arm_poses(joints)[arm, :3]
@@ -874,24 +1122,31 @@ class LidPushPolicy(BasePolicy):
                         # The open panel can occlude floor features during
                         # this short straight press. Reobserve on withdrawal.
                         contact_base_locked = True
-                        advanced = hold(42)
+                        advanced = hold(36)
                         contact_base_locked = False
                         action[0, 16:] = 0.
                         if not advanced:
                             return False
                     trace.append({"step": steps, "lid_stop_press_m": LID_STOP_OVERTRAVEL_M,
                                   "wrist_forward_error_m": lead})
-            if (recover_handoff or full_height) and not hold(30):
+            if handoff_to_left and config.get("lid_push_parallel_extract", False):
+                # Pull left fingers 16 cm off the lid so the lid rests undisturbed on
+                # its stop while Stage 2 immediately grabs the disk with the right arm;
+                # Stage 3 finishes retracting the left arm while shifting right!
+                poses = action[0, :14].reshape(2, 7).copy()
+                poses[arm, 0] -= .16
+                return prepare(poses, 22)
+            if (recover_handoff or full_height) and not hold(14):
                 return False
             poses = action[0, :14].reshape(2, 7).copy()
             poses[arm, 0] -= .13
-            if not prepare(poses, 65):
+            if not prepare(poses, 32):
                 return False
             if arm == 0:
                 poses[arm, :2] = [.25, .40]
-                if not prepare(poses, 70):
+                if not prepare(poses, 34):
                     return False
-            return hold(105)
+            return hold(54)
 
         def open_disk_in_view(rgb, camera):
             rim = open_chamber_anchor(rgb, camera, max_rim_slope=.70, max_lateral=.54)
@@ -948,7 +1203,10 @@ class LidPushPolicy(BasePolicy):
         tucked = arms.copy()
         tucked[:, 0] = .14
         tucked[:, 2] += .07
-        if prepare(tucked, 65):
+        # Tuck arms and close grippers in parallel with initial search & base approach!
+        tuck_rots = [Slerp([0., 1.], Rotation.from_quat([arms[i, 3:], tucked[i, 3:]])) for i in range(2)]
+        bg_arm_plan = [0, 34, arms.copy(), tucked.copy(), tuck_rots]
+        if not done:
             search = ViewSearch(.52, 12)
             reason = "chamber_not_visible"
             for _ in range(50):
@@ -981,6 +1239,8 @@ class LidPushPolicy(BasePolicy):
                 action[0, 16:] = search.velocity(images, hits)
                 if not hold(12):
                     break
+        while bg_arm_plan is not None and not done and pose is None:
+            move()
 
         if pose is not None:
             reason = "approach_failed"
@@ -990,7 +1250,7 @@ class LidPushPolicy(BasePolicy):
                 initial[1] *= -1.
             clearance = min(pose[0, 2], -1.02)
             nearby = np.linalg.norm(initial[:2] - pose[:2, 2]) < .13 and abs(pose[1, 0]) < .16
-            clear = nearby or (drive(np.array([clearance, pose[1, 2], 0.]))
+            clear = nearby or (drive(np.array([clearance, pose[1, 2], 0.]), tolerance=.075, stop_at_goal=False)
                                and drive(np.array([clearance, initial[1], 0.]), stop_at_roof=True))
             prepared = False
             if clear and dock_for_push(initial):

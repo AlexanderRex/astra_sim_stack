@@ -8,8 +8,24 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from astra.perception.localization import _table
+from motion_curves import rounded_curve, seen_from, smooth, wrap, wrist_at
 from stage1_rgb_push import closed_lid_anchor, raised_lid_angle
-from stage2_extract import DISK_Z, find_lifted_disk, find_partial_rim, find_support, fit_circle, open_chamber_anchor
+from stage2_extract import (
+    HANDLE_TIP_Z,
+    PART_GRASP,
+    PART_HELD_RAD,
+    DISK_Z,
+    GRIPPER_TIP,
+    VERTICAL_DISK_CENTER,
+    VERTICAL_GRASP_QUAT,
+    VERTICAL_HANDLE_TIP,
+    find_lifted_disk,
+    find_partial_rim,
+    find_support,
+    fit_circle,
+    open_chamber_anchor,
+    lift_out_part,
+)
 from stage3_pack import box_center
 from stage4_wipe import TABLE_HEIGHT, TABLE_TO_CHAMBER, front_heading, table_center_from_chamber
 from workcell_motion import WorkcellMotion
@@ -19,18 +35,202 @@ TRAY_FROM_TABLE = np.array([-.432, -.010])
 REPLACEMENT_Z = .733
 PICKUP_STANCE = np.array([.532, -.128])
 INSTALL_STANCE = np.array([.678, -.150])
-INSERT_Q = Rotation.from_quat([.252, -.664, .699, .083])
-SEATED_Q = Rotation.from_quat([.301, -.645, .691, .125])
+# Pure vertical pickup & drop-off orientations (~13 deg from straight down,
+# jaws closing front-to-back perpendicular to the left-right handle bar).
+INSERT_Q = Rotation.from_quat(VERTICAL_GRASP_QUAT)
+SEATED_Q = INSERT_Q
+# +2.2 cm above seat so above_seat sits at DISK_Z + 1.2 cm and final target seats cleanly.
+INSERT_OFFSET = np.array([-.056, 0., .324])
+_VERT_Q = tuple(float(v) for v in VERTICAL_GRASP_QUAT)
 TRAY_GRASP = (
-    ((-.100, -.072, .490), (.466, -.584, .587, .310), 70),
-    ((-.085, -.072, .323), (.453, -.594, .592, .307), 55),
-    ((-.044, -.071, .299), (.432, -.601, .602, .300), 35),
+    ((-.062, 0., .475), _VERT_Q, 34),
+    ((-.062, 0., .370), _VERT_Q, 22),
+    ((-.062, 0., .290), _VERT_Q, 22),
 )
 TRAY_LIFT = (
-    ((-.052, -.068, .304), (.370, -.593, .688, .196), 45),
-    ((-.110, -.033, .414), (.315, -.593, .724, .156), 35),
-    ((-.111, -.129, .666), (.114, -.684, .720, -.038), 70),
+    ((-.056, 0., .345), _VERT_Q, 18),
+    ((-.056, 0., .470), _VERT_Q, 22),
+    ((-.080, -.090, .640), _VERT_Q, 36),
 )
+
+# The new part lies in its box 22 cm lower than the old one does in the chamber.
+NEW_PART_TIP_Z = HANDLE_TIP_Z - .2235
+OVER_WALL_TIP_Z = 1.24             # carries a held part over the chamber wall
+
+
+# While the left hand wipes the chamber, the right one waits open over the new part, which it takes once the wiping
+# is done. It may wait turned any way about the vertical, but its jaws have to close across the handle bar.
+WAIT_TURNS = tuple(range(-140, 81, 20))
+TAKE_TURNS = (-40, -20, 0, 20)
+
+
+def new_part_poses(tray, turn):
+    """Wrist poses over the new part, around its handle, and up out of its box along a path that bends away from the
+    chamber wall: the part just fits between the box and the chamber."""
+    rotation = Rotation.from_euler("z", turn, degrees=True) * PART_GRASP
+    places = ([*tray, NEW_PART_TIP_Z + .15], [*tray, NEW_PART_TIP_Z], [tray[0], tray[1] - .05, 1.02],
+              [tray[0], tray[1] - .05, OVER_WALL_TIP_Z])
+    return [(wrist_at(place, rotation), rotation) for place in places]
+
+
+def new_part_turn(motion, tray, stance, *, take=False):
+    """How to turn the hand over the new part for the right arm at ``stance``; with ``take`` also to take it."""
+    rooms = {}
+    for turn in TAKE_TURNS if take else WAIT_TURNS:
+        poses = new_part_poses(tray, turn)
+        room, travel, _ = motion.rehearse(1, poses if take else poses[:1], stance=stance)
+        rooms[turn] = min(np.rad2deg(room), 20.) - 2. * max(travel - 3., 0.)
+    return max(rooms, key=rooms.get)
+
+
+def wait_over_new_part(motion, tray, stance, *, take=False):
+    """Send the open right hand over the new part, where it stays while the robot goes to ``stance``; returns the
+    turn of the hand (see new_part_turn)."""
+    turn = new_part_turn(motion, tray, stance, take=take)
+    motion.grip_to(1, 1.)
+    motion.send(1, new_part_poses(tray, turn)[:1], speed=.9, turn=1.5)
+    return turn
+
+
+def reach_over_new_part(motion, tray, stance):
+    """Behaviour: bring the open right hand over the new part while the robot is on its way to ``stance``."""
+    turn = new_part_turn(motion, tray, stance)
+    motion.grip_to(1, 1.)
+    # Relative to the robot until it stands there: the part may be out of reach on the way.
+    motion.send(1, [seen_from(stance, new_part_poses(tray, turn)[0])], frame="base", speed=.9)
+    yield from motion.until(lambda: motion.standing_at(stance), 8.)
+    motion.send(1, new_part_poses(tray, turn)[:1], speed=.5, turn=1.)
+    return turn
+
+
+# With the part, the hand goes on over the chamber wall to above the support in one move, while the robot goes to
+# where it sets the part in: straight up out of the box, bending away from the wall as before, up over it and on over
+# the support. At the end of the rise it makes sure that it holds the part; the robot sets off only after that.
+CARRY_RISE = .13                   # m, straight up out of the box (its rim is 4 cm above the part)
+CARRY_CORNER = (.07, .09)          # m; the hand turns from rising to crossing the wall that far below and beside the top
+CARRY_SHARES = (.25, .5, .75)      # see rounded_curve: round the corners off widely
+CARRY_RATE = .6                    # of the way per second at most
+CARRY_JOINT_SPEED = 1.3            # rad/s
+
+
+def carry_way(start, over, here, stance):
+    """The way from ``start`` (the right wrist around the handle of the new part in its box) to ``over`` (a wrist pose
+    over the support), as functions of one variable from 0 to 1: the wrist (position, rotation in the chamber frame)
+    and the stance, from ``here`` to ``stance``. Also the value of the variable at the end of the rise."""
+    rotation = start[1]
+    tip = start[0] - wrist_at(np.zeros(3), rotation)
+    down, aside = CARRY_CORNER
+    tips = (tip + [0., 0., CARRY_RISE], [tip[0], tip[1] - .05, 1.02], [tip[0], tip[1] - .05, OVER_WALL_TIP_Z - down])
+    top = np.r_[tip[:2] + [0., -.05], OVER_WALL_TIP_Z]
+    across = over[0] - wrist_at(np.zeros(3), over[1]) - top
+    tips += (top + aside * across / np.linalg.norm(across),)
+    curve, passing = rounded_curve([start, *[(wrist_at(place, rotation), rotation) for place in tips], over],
+                                   CARRY_SHARES)
+    risen = passing[1] / passing[-1]
+    shift = np.r_[np.asarray(stance[:2]) - here[:2], wrap(stance[2] - here[2])]
+
+    def base(u):
+        return here + smooth(u, risen, 1.) * shift
+
+    def wrist(u):
+        pose = curve.at(u * curve.duration)
+        return pose[:3, 3], Rotation.from_matrix(pose[:3, :3])
+
+    return wrist, base, risen
+
+
+def take_new_part(motion, outcome, tray, turn, *, stance=None, clear=None):
+    """Behaviour: take the new part out of its box with the right hand waiting over it, turned by ``turn``, and raise
+    it above the chamber wall. ``outcome["held"]`` tells whether the hand has it.
+
+    With a ``stance``, the hand carries the part on over the support in the chamber in the same move while the robot
+    goes to ``stance``, once ``clear()``; the value of the behaviour is then the wrist pose it ends at (for
+    install_new_part), else None. (If ``clear()`` does not come true in time, the hand raises the part as without a
+    ``stance``.)
+    """
+    if turn not in TAKE_TURNS:
+        turn = wait_over_new_part(motion, tray, motion.stance, take=True)
+    above, around, *up = new_part_poses(tray, turn)
+    # Roughly over the part is enough: the hand goes down to it from there and settles before it closes.
+    yield from motion.until(lambda: motion.arrived(1, .015, .15), 1.)
+    if stance is None:
+        yield from lift_out_part(motion, outcome, center=tray, tip_z=NEW_PART_TIP_Z, rotation=around[1], approach=.15,
+                                 rise=.12)
+        if outcome["held"]:
+            yield from motion.move(1, [(position, None) for position, _ in up], speed=.8)
+        return
+    for _ in range(2):
+        yield from lift_out_part(motion, outcome, center=tray, tip_z=NEW_PART_TIP_Z, rotation=around[1], approach=.15,
+                                 rise=None)
+        if not outcome["held"]:
+            return None
+        if clear is not None and not (yield from motion.until(clear, 4.)):
+            tip = motion.reference(1)[:3, 3] - wrist_at(np.zeros(3), around[1])
+            yield from motion.move(1, [(wrist_at(tip + [0., 0., .12], around[1]), None),
+                                       *[(position, None) for position, _ in up]], speed=.8)
+            return None
+        over = turn_part_for(motion, (0., 0.), stance)
+        start = motion.reference(1)
+        wrist, base, risen = carry_way((start[:3, 3], Rotation.from_matrix(start[:3, :3])), over, motion.stance,
+                                       stance)
+
+        def slipped(u):
+            if u < risen or "carry_grip" in outcome:
+                return False
+            outcome["carry_grip"] = outcome["grip"] = motion.grip(1)
+            return not .15 < outcome["grip"] < PART_HELD_RAD
+
+        end = yield from motion.sweep(0., 1., CARRY_RATE, arms={1: wrist}, base=base, joint_speed=CARRY_JOINT_SPEED,
+                                      stop=slipped)
+        motion.stay(1)
+        if end >= 1.:
+            outcome["carried"] = True
+            return over
+        # The part slipped out of the fingers on the way up, before the robot set off: take it again.
+        outcome["held"] = False
+        outcome.pop("carry_grip")
+        motion.carry(1, False)
+
+
+def turn_part_for(motion, place, stance, *, height=OVER_WALL_TIP_Z):
+    """Wrist pose that holds the part over ``place``, with the handle turned to suit the right arm at ``stance``."""
+    options = []
+    for turn in np.arange(-80., 61., 20.):
+        rotation = Rotation.from_euler("z", turn, degrees=True) * PART_GRASP
+        pose = wrist_at([*place, height], rotation), rotation
+        room, travel, _ = motion.rehearse(1, [pose], stance=stance)
+        options.append((min(np.rad2deg(room), 25.) - 4. * travel, turn, pose))
+    return max(options, key=lambda option: option[:2])[2]
+
+
+# Setting the new part in with the right hand, from in front of the chamber, as the old one came out.
+INSTALL_STANCE_IN_CHAMBER = np.array([-.543, .062, 0.])     # x, y, heading (rad) in the chamber frame
+SEAT_TIP_Z = HANDLE_TIP_Z + .004   # fingertips on the handle of a part resting on its support
+# As a part hangs from the fingers, it touches its support with the fingertips 15 to 23 mm higher than that. The
+# hand stops at about that height and lets go: lower down it pushes the part onto the support and the fingers slide
+# up the handle until the part tips over.
+SET_DOWN_TIP_Z = SEAT_TIP_Z + .019
+
+
+def install_new_part(motion, outcome, *, stance=INSTALL_STANCE_IN_CHAMBER, over=None):
+    """Behaviour: set the new part in the right hand on the support in the chamber, let go of it and raise the hand.
+
+    The robot has to be on its way to ``stance``. ``over`` is the wrist pose over the support that the hand has been
+    sent to already, if it has.
+    """
+    if over is None:
+        over = turn_part_for(motion, (0., 0.), stance)
+        motion.send(1, [over], speed=.8, turn=1.5)
+    rotation = over[1]
+    yield from motion.until(lambda: motion.standing_at(stance) and motion.arrived(1, .01, .06), 6.)
+    yield from motion.move(1, [(wrist_at([0., 0., SET_DOWN_TIP_Z + .025], rotation), rotation)], speed=.7)
+    yield from motion.move(1, [(wrist_at([0., 0., SET_DOWN_TIP_Z], rotation), rotation)], speed=.12)
+    yield from motion.until(lambda: motion.arrived(1, .004, .05), .6)
+    outcome["grip"] = motion.grip(1)
+    motion.grip_to(1, 1.)
+    motion.carry(1, False)
+    yield from motion.wait(.25)
+    yield from motion.move(1, [(wrist_at([0., 0., SEAT_TIP_Z + .16], rotation), rotation)], speed=.6)
 
 
 def find_replacement(rgb, camera, prediction, yaw):
@@ -81,6 +281,7 @@ def install_part(env, observation, output, *, refine_seating=True, require_open_
     pinch_offset = np.zeros(3)
 
     def tuck():
+        targets = []
         for arm, wrist in enumerate(motion.arm_poses()):
             q = Rotation.from_quat(wrist[3:])
             if arm == 1 and (wrist[1] > -.34 or wrist[2] > 1.38):
@@ -89,9 +290,8 @@ def install_part(env, observation, output, *, refine_seating=True, require_open_
                 target = np.array([.17, min(wrist[1], -.42), 1.26])
             else:
                 target = np.array([.17, wrist[1], max(1.32, wrist[2])])
-            if not motion.wrist(arm, target, q, 56):
-                return False
-        return motion.hold(15)
+            targets.append((arm, target, q))
+        return motion.wrists(targets, 36) and motion.hold(8)
 
     table_prior = None
     if chamber_view is not None:
@@ -163,13 +363,13 @@ def install_part(env, observation, output, *, refine_seating=True, require_open_
                                       "pickup_heading_error_rad": stopped_yaw})
                         return measured, heading
                     continue
-                speed = np.clip(1.6 * error, [-.115, -.14], [.115, .14])
+                speed = np.clip(3.0 * error, [-.32, -.38], [.32, .38])
                 if abs(error[1]) > .12:
                     speed[0] = min(speed[0], 0.)
-            motion.action[0, 16:] = [*speed, np.clip(1.6 * yaw_error, -.25, .25)]
+            motion.action[0, 16:] = [*speed, np.clip(3.0 * yaw_error, -.50, .50)]
             if invisible >= 9:
                 break
-            if not motion.hold(10, track=True):
+            if not motion.hold(6, track=True):
                 if motion.finished:
                     break
                 # A fresh disk observation still controls the next local move
@@ -180,15 +380,12 @@ def install_part(env, observation, output, *, refine_seating=True, require_open_
 
     def grasp(target, heading):
         frame = Rotation.from_euler("z", heading - motion.yaw)
-        # The tray presents the handle along the table's long axis. Use a
-        # low, oblique pinch so the handle seats between the fingers in transit.
-        frame *= Rotation.from_euler("z", -.115)
 
         def move_waypoint(xyz, quat, ticks):
             return motion.wrist(1, target + frame.apply(xyz), frame * Rotation.from_quat(quat), ticks)
 
         reference = target.copy()
-        for attempt, bias in enumerate(((0., 0., 0.), (-.018, .018, -.012), (.015, -.018, -.008)), start=1):
+        for attempt, bias in enumerate(((0., 0., 0.), (-.012, .014, -.008), (.012, -.014, -.008)), start=1):
             if attempt > 1:
                 # The wrist is clear after the failed lift. Reacquire the
                 # disk before applying a small correction to the pinch.
@@ -206,8 +403,8 @@ def install_part(env, observation, output, *, refine_seating=True, require_open_
             def unfold_at_clearance():
                 actual = motion.arm_poses()[1]
                 clearance = np.array([.25, -.46, 1.44])
-                return (motion.wrist(1, clearance, Rotation.from_quat(actual[3:]), 50)
-                        and motion.wrist(1, clearance, entry_rot, 55))
+                return (motion.wrist(1, clearance, Rotation.from_quat(actual[3:]), 36)
+                        and motion.wrist(1, clearance, entry_rot, 40))
 
             if attempt > 1 and not unfold_at_clearance():
                 return False
@@ -223,17 +420,38 @@ def install_part(env, observation, output, *, refine_seating=True, require_open_
                     return False
             if not all(move_waypoint(*waypoint) for waypoint in TRAY_GRASP[1:]):
                 return False
+            # Trim any low-Z arm reach droop so the vertical fingertips straddle the handle.
+            tip_target = target + frame.apply(VERTICAL_HANDLE_TIP)
+            wrist_cmd = target + frame.apply(TRAY_GRASP[-1][0])
+            wrist_rot = frame * Rotation.from_quat(TRAY_GRASP[-1][1])
+            correction = np.zeros(3)
+            for _ in range(3):
+                actual = motion.arm_poses()[1]
+                tip = actual[:3] + Rotation.from_quat(actual[3:]).apply(GRIPPER_TIP)
+                err = tip_target - tip
+                if abs(err[2]) <= .008 and np.linalg.norm(err[:2]) <= .014:
+                    break
+                correction = np.clip(
+                    correction + np.clip(.8 * err, -.025, .025),
+                    [-.055, -.045, -.055], [.055, .045, .055],
+                )
+                if not motion.wrist(1, wrist_cmd + correction, wrist_rot, 16):
+                    return False
             motion.action[0, 15] = -1.
             if not motion.hold(16):
                 return False
-            for waypoint in TRAY_LIFT:
+            for waypoint in TRAY_LIFT[:-1]:
                 if not move_waypoint(*waypoint):
                     return False
                 trace.append({"tick": motion.tick, "contact_wrist_m": motion.arm_poses()[1, :3].tolist(),
                               "gripper_rad": motion.grip()})
-            if not motion.hold(20):
+            if not motion.hold(12):
                 return False
             if holding_disk():
+                # Queue the final high-carry lift so it runs simultaneously with transfer backup!
+                carry_xyz, carry_q, carry_ticks = TRAY_LIFT[-1]
+                motion.start_wrists([(1, target + frame.apply(carry_xyz), frame * Rotation.from_quat(carry_q))],
+                                    carry_ticks)
                 # Preserve the retry's off-center pinch in wrist coordinates.
                 pinch_offset[:] = Rotation.from_quat(TRAY_GRASP[-1][1]).inv().apply(bias)
                 return True
@@ -241,11 +459,11 @@ def install_part(env, observation, output, *, refine_seating=True, require_open_
 
     def transfer(chamber, frame, heading):
         behind = frame @ np.array([-.20, 0.])
-        backed_up = motion.drive(motion.pose[:2, 2] + behind, heading, heading_tolerance=.11, speed_limit=.16)
-        if motion.finished or not holding_disk():
+        backed_up = motion.drive(motion.pose[:2, 2] + behind, heading, heading_tolerance=.11, speed_limit=.46)
+        if not motion.finish_wrists() or motion.finished or not holding_disk():
             return None
         motion.start_tracking()
-        if not backed_up and not motion.hold(18):
+        if not backed_up and not motion.hold(12):
             return None
         last_seen = None
         for _ in range(68):
@@ -284,13 +502,13 @@ def install_part(env, observation, output, *, refine_seating=True, require_open_
                 if motion.tick - last_seen <= 32:
                     return np.r_[prior, DISK_Z], yaw
 
-            velocity = np.clip(1.65 * error, [-.11, -.17], [.11, .17])
+            velocity = np.clip(2.8 * error, [-.26, -.36], [.26, .36])
             if last_seen is not None and abs(yaw) > .20:
                 velocity[:] = 0.
-            motion.action[0, 16:] = [*velocity, np.clip(1.65 * yaw, -.25, .25)]
+            motion.action[0, 16:] = [*velocity, np.clip(2.8 * yaw, -.45, .45)]
             if not holding_disk():
                 break
-            if not motion.hold(10, track=True):
+            if not motion.hold(6, track=True):
                 if motion.finished:
                     break
                 motion.start_tracking()
@@ -314,14 +532,14 @@ def install_part(env, observation, output, *, refine_seating=True, require_open_
         return False
 
     def release_replacement(position, orientation, center):
-        if not (motion.settle_gripper(1, 1., 34)
-                and motion.wrist(1, position + [-.105, 0., .201], orientation, 72) and motion.hold(72)):
+        if not (motion.settle_gripper(1, 1., 20)
+                and motion.wrist(1, position + [0., 0., .21], orientation, 34) and motion.hold(54)):
             return "insertion_interrupted"
         if require_open_lid and not confirm_seated_replacement(center):
             rgb, camera = motion.head()
             support = find_support(rgb, camera, center[:2])
             wrist = motion.arm_poses()[1]
-            raised_disk = find_lifted_disk(rgb, camera, wrist)
+            raised_disk = find_lifted_disk(rgb, camera, wrist, held_offset=VERTICAL_DISK_CENTER)
             still_at_wrist = raised_disk is not None and bool(np.linalg.norm(raised_disk - center[:2]) <= .21)
             exposed_support = support is not None and np.linalg.norm(support - center[:2]) <= .050
             if still_at_wrist or exposed_support:
@@ -352,14 +570,14 @@ def install_part(env, observation, output, *, refine_seating=True, require_open_
         if refined is not None:
             center[:2] = refined
         q = frame * INSERT_Q
-        position = center + frame.apply([-.220, -.095, .209])
+        position = center + frame.apply(INSERT_OFFSET)
         # The tool turns between pickup and insertion. Compensate the pinch
         # in the seating plane without driving the wrist below release height.
         position[:2] += q.apply(pinch_offset)[:2]
-        high = position + np.array([0., 0., .235])
+        high = position + np.array([0., 0., .20])
         trace.append({"tick": motion.tick, "seat_m": center.tolist(), "support_visible": refined is not None,
                       "insert_wrist_m": position.tolist()})
-        if not motion.wrist(1, high, q, 95):
+        if not motion.wrist(1, high, q, 44):
             return "insertion_interrupted"
         if require_open_lid:
             rgb, camera = motion.head()
@@ -368,7 +586,7 @@ def install_part(env, observation, output, *, refine_seating=True, require_open_
                 angle = raised_lid_angle(rgb, camera, center, heading, clipped=True)
                 if angle is None:
                     return "lid_closed_at_insertion"
-        if not (motion.wrist(1, position, q, 95) and motion.hold(37) and holding_disk()):
+        if not (motion.wrist(1, position, q, 42) and motion.hold(14) and holding_disk()):
             return "insertion_interrupted"
 
         if not refine_seating:
@@ -398,11 +616,17 @@ def install_part(env, observation, output, *, refine_seating=True, require_open_
         return release_replacement(target, flat, center)
 
     def run():
-        if not tuck():
-            return "installation_initialization_failed"
+        # Overlap arm tuck with table lookup / initial drive to save time!
+        tuck_targets = [
+            (arm, np.array([.17, wrist[1], max(1.30, wrist[2])]), Rotation.from_quat(wrist[3:]))
+            for arm, wrist in enumerate(motion.arm_poses())
+        ]
+        motion.start_wrists(tuck_targets, 32)
         table = table_pose() or table_prior
-        if table is None and motion.drive(np.array([-.17, 0.]), 0.):
+        if table is None and motion.drive(np.array([-.17, 0.]), 0., speed_limit=.48):
             table = table_pose()
+        if not motion.finish_wrists():
+            return "installation_initialization_failed"
         if table is None:
             return "table_not_visible_at_pickup"
         table_center, heading = table
@@ -416,7 +640,7 @@ def install_part(env, observation, output, *, refine_seating=True, require_open_
             viewing_stance = np.array([distance, PICKUP_STANCE[1]])
             viewing_position = expected - frame @ viewing_stance
             if not motion.drive(viewing_position, heading, tolerance=.040,
-                                heading_tolerance=.090, speed_limit=.17) and motion.finished:
+                                heading_tolerance=.090, speed_limit=.55) and motion.finished:
                 return None
             latest = table_pose()
             if latest is not None:

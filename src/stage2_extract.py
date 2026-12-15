@@ -9,6 +9,7 @@ from policy.base import BasePolicy
 from scipy.spatial.transform import Rotation, Slerp
 
 from astra.perception.galbot import JOINT_DEFAULT_POS, GalbotCalibration, array, read_sensors
+from motion_curves import pointing_down, wrist_at
 
 # The disk rests on the chamber support. The heights are relative to base_link
 # with the table and robot in their calibrated operating stance.
@@ -27,6 +28,17 @@ HANDLE_APPROACH_TIP = np.array([.055, .032, .070])
 # can rest near that stop, which requires a separate camera check.
 VISUAL_GRASP_LIMIT_RAD = 1.69
 HELD_DISK_CENTER = np.array([-.2614, .0449, .0147])
+# Pure vertical grasp orientation (~13 deg lean toward +X, jaws closing
+# front-to-back perpendicular to the left-right handle bar) keeps the disk
+# level on pickup/drop-off without sweeping sideways against the rim.
+VERTICAL_GRASP_QUAT = np.array([.4402, -.5534, .5534, .4402])
+VERTICAL_HANDLE_TIP = np.array([.002, 0., .012])
+VERTICAL_DISK_CENTER = np.array([-.3066, .0132, 0.])
+# Grasp from the two-handed opening stance: the fingers lean 28 degrees along the handle bar, which keeps
+# the right arm off its joint limits, while their pads close flat on the front and the back of the bar.
+HANDLE_TIP_Z = .980
+PART_HELD_RAD = 1.67     # the fingers stop short of this on the handle and near 1.70 when they miss it
+PART_GRASP = pointing_down(27.9, 90., 0.)
 # Keep the arm clear of the front rim as it rotates into the grasp posture.
 EXTRACTION_START_DISTANCE = .74
 EXTRACTION_START_HEADING = .28
@@ -208,9 +220,9 @@ def seated_disk_outline(rgb, camera, center):
     return None if outline is None else np.r_[outline, DISK_Z]
 
 
-def find_lifted_disk(rgb, camera, wrist):
+def find_lifted_disk(rgb, camera, wrist, *, held_offset=HELD_DISK_CENTER):
     """Look for the part outline near its expected position in the raised wrist."""
-    center = wrist[:3] + Rotation.from_quat(wrist[3:]).apply(HELD_DISK_CENTER)
+    center = wrist[:3] + Rotation.from_quat(wrist[3:]).apply(held_offset)
     for height in center[2] + np.array([0., .030, .060, -.030]):
         if height < DISK_Z + .18:
             continue
@@ -285,6 +297,50 @@ def find_partial_rim(rgb, camera, prior):
     return np.r_[seat, DISK_Z], float(yaws[index])
 
 
+def close_on_handle(motion, arm):
+    """Behaviour: close a gripper until its fingers stop. Returns whether they stopped on a handle bar."""
+    motion.grip_to(arm, -1.)
+    last, still = motion.grip(arm), 0
+    for tick in range(45):
+        yield
+        grip = motion.grip(arm)
+        still = still + 1 if tick > 8 and abs(grip - last) < .006 else 0
+        last = grip
+        if still >= 3:
+            break
+    return .15 < last < PART_HELD_RAD
+
+
+def lift_out_part(motion, outcome, *, arm=1, center=(0., 0.), tip_z=HANDLE_TIP_Z, rotation=PART_GRASP,
+                  approach=.135, rise=.32, attempts=3):
+    """Behaviour: pinch the handle of a part from above and lift the part straight up by ``rise``; with ``rise`` None,
+    end as soon as the fingers close on the handle.
+
+    ``outcome["held"]`` tells whether the gripper closed on the handle.
+    """
+    motion.grip_to(arm, 1.)
+    for attempt in range(attempts):
+        x, y = np.asarray(center) + (0., .006 * (-1) ** attempt * (attempt > 0))
+        yield from motion.move(arm, [(wrist_at([x, y, tip_z + approach], rotation), rotation)], speed=.9)
+        yield from motion.move(arm, [(wrist_at([x, y, tip_z], rotation), rotation)], speed=.5)
+        yield from motion.until(lambda: motion.arrived(arm, .006, .05), .5)
+        outcome["attempts"] = attempt + 1
+        outcome["held"] = yield from close_on_handle(motion, arm)
+        outcome["grip"] = motion.grip(arm)
+        if outcome["held"]:
+            motion.carry(arm)
+            if rise is None:
+                return
+            yield from motion.move(arm, [(wrist_at([x, y, tip_z + rise], rotation), rotation)], speed=.8)
+            outcome["grip"] = motion.grip(arm)
+            outcome["held"] = .15 < outcome["grip"] < PART_HELD_RAD
+            if outcome["held"]:
+                return
+            motion.carry(arm, False)
+        motion.grip_to(arm, 1.)
+        yield from motion.wait(.2)
+
+
 class ExtractPartPolicy(BasePolicy):
     def get_model(self, config):
         self.calibration = GalbotCalibration()
@@ -293,6 +349,7 @@ class ExtractPartPolicy(BasePolicy):
     def reset_model(self):
         self.chamber_anchor = None
         self.visual_grasp = False
+        self.vertical_grasp = False
         self.chamber_view = None
 
     def get_action(self):
@@ -308,11 +365,41 @@ class ExtractPartPolicy(BasePolicy):
         tick = 0
         finished = False
         recovered_pinch_view = False
+        bg_segments = []  # queued (arm, start_xyz, end_xyz, slerp, gripper, total, done)
+
+        def enqueue_arm(arm, waypoints):
+            """Queue non-blocking arm waypoints that advance in parallel with base alignment."""
+            offset = arm * 7
+            prev = action[0, offset:offset + 7].copy()
+            for xyz, quat, gripper, count in waypoints:
+                goal_xyz = np.asarray(xyz, dtype=float)
+                slerp = Slerp([0., 1.], Rotation.from_quat([prev[3:], quat]))
+                bg_segments.append([arm, prev[:3].copy(), goal_xyz, slerp, float(gripper), int(count), 0])
+                prev = np.r_[goal_xyz, quat]
 
         def advance():
             nonlocal observation, finished, tick
             if finished:
                 return False
+            if bg_segments:
+                # Advance one active segment per arm in parallel with base motion.
+                seen_arms = set()
+                remaining = []
+                for seg in bg_segments:
+                    arm = seg[0]
+                    if arm in seen_arms:
+                        remaining.append(seg)
+                        continue
+                    seen_arms.add(arm)
+                    seg[6] += 1
+                    frac = min(1., seg[6] / float(seg[5]))
+                    offset = arm * 7
+                    action[0, 14 + arm] = seg[4]
+                    action[0, offset:offset + 3] = seg[1] + frac * (seg[2] - seg[1])
+                    action[0, offset + 3:offset + 7] = seg[3](frac).as_quat()
+                    if seg[6] < seg[5]:
+                        remaining.append(seg)
+                bg_segments[:] = remaining
             observation, terminated, truncated = env.step(action)
             finished = bool(np.asarray(terminated).any() or np.asarray(truncated).any())
             tick += 1
@@ -412,10 +499,10 @@ class ExtractPartPolicy(BasePolicy):
                 return True
             return False
 
-        def align_handle(center, frame, *, allow_shallow_probe=False):
+        def align_handle(center, frame, *, allow_shallow_probe=False, handle_tip=HANDLE_APPROACH_TIP):
             nominal = action[0, 7:10].copy()
             orientation = action[0, 10:14].copy()
-            target = center + frame.apply(HANDLE_APPROACH_TIP)
+            target = center + frame.apply(handle_tip)
             correction = np.zeros(3)
             bounds = np.array([.043, .035, .075 if allow_shallow_probe else .055])
             for correction_attempt in range(7 if allow_shallow_probe else 6):
@@ -440,7 +527,7 @@ class ExtractPartPolicy(BasePolicy):
                     break
             return None
 
-        def verify_part_at_wrist(center):
+        def verify_part_at_wrist(center, *, held_offset=HELD_DISK_CENTER):
             previous = None
             stable_samples = 0
             for _ in range(4):
@@ -460,7 +547,8 @@ class ExtractPartPolicy(BasePolicy):
                     previous = support, grip
                     # Glare can erase the lifted outline. In that case require
                     # the bare support and loaded encoder gap to stay steady.
-                    lifted = find_lifted_disk(rgb, camera, wrist) if stable_samples >= 2 else None
+                    lifted = (find_lifted_disk(rgb, camera, wrist, held_offset=held_offset)
+                              if stable_samples >= 2 else None)
                     if lifted is not None or stable_samples >= 3:
                         trace.append({"tick": tick,
                                       "verified_lifted_disk_xy_m": None if lifted is None else lifted.tolist(),
@@ -511,22 +599,33 @@ class ExtractPartPolicy(BasePolicy):
             frame = Rotation.from_euler("z", yaw)
             result = "pinch_pose_blocked"
             retry_pitch = config.get("extraction_pitch_retry", False)
-            approaches = (
-                ((0., 0., 0.), vertical_retry),
-                ((-.019, .006, -.008), False),
-                ((.009, -.018, -.010), True),
-            )
+            if vertical_retry:
+                approaches = (
+                    ((0., 0., 0.), True),
+                    ((-.008, -.014, -.006), True),
+                    ((-.019, .006, -.008), False),
+                )
+            else:
+                approaches = (
+                    ((0., 0., 0.), False),
+                    ((-.019, .006, -.008), False),
+                    ((.009, -.018, -.010), True),
+                )
             if retry_pitch:
                 # A shifted chamber or an empty pinch gets one new approach.
                 approaches += (((.009, -.018, -.010), True),)
             for attempt, (bias, vertical_approach) in enumerate(approaches):
-                pitched_grasp = vertical_approach and attempt >= 2 and retry_pitch
+                vertical_orient = vertical_retry and vertical_approach and attempt < 2
+                pitched_grasp = vertical_orient or (vertical_approach and attempt >= 2 and retry_pitch)
                 prepare_outboard = outboard_start or attempt > 0 or vertical_approach
                 if prepare_outboard:
                     current = self.calibration.arm_poses(read_sensors(observation)[1])[1]
                     clear = [.30, -.47, 1.48]
-                    if not move_arm(((clear, current[3:], 1., 85),), np.zeros(3), 0.):
-                        return "interrupted"
+                    already_at_clear = (attempt == 0 and vertical_orient
+                                        and np.linalg.norm(current[:3] - clear) <= .07)
+                    if not already_at_clear:
+                        if not move_arm(((clear, current[3:], 1., 42),), np.zeros(3), 0.):
+                            return "interrupted"
                     latest = detect_or_settle(prior=(center, yaw))
                     if latest is None:
                         return "part_not_visible_after_withdrawal"
@@ -545,36 +644,48 @@ class ExtractPartPolicy(BasePolicy):
                     frame = Rotation.from_euler("z", yaw)
                 grip_center = center + frame.apply(bias)
                 if vertical_approach:
-                    # Align the hand with the handle well above the part and
-                    # descend vertically from outboard. Turning beside the disk
-                    # can sweep the open fingers against its edge.
+                    # Align the hand vertically over the handle and descend
+                    # straight down without sweeping fingers against the disk edge.
                     offset, quat, _, _ = GRASP_AND_LIFT[0]
-                    tool = frame * Rotation.from_quat(quat)
-                    if pitched_grasp:
-                        # Put the fingertips lower without lowering the
-                        # wrist into the rim when the usual descent stalls.
-                        pitch = -.25
-                        if attempt == len(approaches) - 1 and result == "grasp_failed":
-                            # An empty shallow pinch can leave the fingertips
-                            # above the handle with shoulder yaw at its limit.
-                            # Change the pitch before retrying the same handle.
-                            pitch = -.60
-                        tool *= Rotation.from_euler("z", pitch)
-                    target = grip_center + frame.apply(HANDLE_APPROACH_TIP) - tool.apply(GRIPPER_TIP)
-                    overhead = target + [0., 0., .14]
+                    if vertical_orient:
+                        tool = frame * Rotation.from_quat(VERTICAL_GRASP_QUAT)
+                        handle_tip = VERTICAL_HANDLE_TIP
+                    else:
+                        tool = frame * Rotation.from_quat(quat)
+                        if attempt >= 2 and retry_pitch:
+                            pitch = -.60 if result == "grasp_failed" else -.25
+                            tool *= Rotation.from_euler("z", pitch)
+                        handle_tip = HANDLE_APPROACH_TIP
+                    target = grip_center + frame.apply(handle_tip) - tool.apply(GRIPPER_TIP)
+                    overhead = target + [0., 0., .16]
                     orientation = tool.as_quat()
-                    if not move_arm(((clear, orientation, 1., 80),), np.zeros(3), 0.):
+                    cur_arm = self.calibration.arm_poses(read_sensors(observation)[1])[1]
+                    orient_err = (Rotation.from_quat(cur_arm[3:]).inv() * tool).magnitude()
+                    if np.linalg.norm(cur_arm[:3] - clear) > .08 or orient_err > .22:
+                        if not move_arm(((clear, orientation, 1., 40),), np.zeros(3), 0.):
+                            return "interrupted"
+                        if not settle_right_wrist(.07, .30, 36):
+                            continue
+                    if not move_arm(((overhead, orientation, 1., 42),), np.zeros(3), 0.):
                         return "interrupted"
-                    if not settle_right_wrist(.07, .30, 65):
+                    if not settle_right_wrist(.044, .26, 36):
                         continue
-                    if not move_arm(((overhead, orientation, 1., 95),), np.zeros(3), 0.):
-                        return "interrupted"
-                    if not settle_right_wrist(.044, .26, 80):
-                        continue
-                    if not move_arm(((target, tool.as_quat(), 1., 74),), np.zeros(3), 0.):
+                    if vertical_orient and attempt == 0:
+                        # Refresh the disk center once the base is completely stationary
+                        # and the wrist is overhead clear of the head view.
+                        fresh_oh = detect(allow_rim=False, prior=(center, yaw))
+                        if fresh_oh is not None and np.linalg.norm(fresh_oh[0][:2] - center[:2]) <= .045:
+                            center, yaw = fresh_oh
+                            self.chamber_view = fresh_oh
+                            frame = Rotation.from_euler("z", yaw)
+                            grip_center = center + frame.apply(bias)
+                            tool = frame * Rotation.from_quat(VERTICAL_GRASP_QUAT)
+                            target = grip_center + frame.apply(handle_tip) - tool.apply(GRIPPER_TIP)
+                    if not move_arm(((target, tool.as_quat(), 1., 34),), np.zeros(3), 0.):
                         return "interrupted"
                     command_shift = target - (grip_center + frame.apply(offset))
                 else:
+                    handle_tip = HANDLE_APPROACH_TIP
                     if prepare_outboard:
                         # Change pitch at clearance, then use the same pinch
                         # approach that seats the fingers from the travel pose.
@@ -608,7 +719,11 @@ class ExtractPartPolicy(BasePolicy):
                     command_shift = np.zeros(3)
                 if not settle_right_wrist(.063, .31, 42):
                     continue
-                correction = align_handle(grip_center, frame, allow_shallow_probe=pitched_grasp)
+                correction = align_handle(
+                    grip_center, frame,
+                    allow_shallow_probe=(pitched_grasp and not vertical_orient),
+                    handle_tip=handle_tip,
+                )
                 if correction is None:
                     continue
                 if pitched_grasp:
@@ -634,7 +749,7 @@ class ExtractPartPolicy(BasePolicy):
                 lift_path = GRASP_AND_LIFT[1:]
                 if pitched_grasp:
                     wrist = action[0, 7:14].copy()
-                    close = (wrist[:3], wrist[3:], -1., 32)
+                    close = (wrist[:3], wrist[3:], -1., 24)
                     if not move_arm((close,), np.zeros(3), 0.):
                         return "interrupted"
                 elif not move_arm(GRASP_AND_LIFT[:1], grip_center, yaw):
@@ -643,40 +758,54 @@ class ExtractPartPolicy(BasePolicy):
                     trace.append({"tick": tick, "missed_grasp_at_offset_m": list(bias)})
                     if pitched_grasp and attempt + 1 < len(approaches):
                         raised = wrist[:3] + [0., 0., .16]
-                        if not move_arm(((raised, wrist[3:], 1., 58),), np.zeros(3), 0.):
+                        if not move_arm(((raised, wrist[3:], 1., 42),), np.zeros(3), 0.):
                             return "interrupted"
                     continue
-                if pitched_grasp:
+                if vertical_orient:
+                    # Lift straight up vertically while keeping the vertical grasp
+                    # orientation so Stage 3 drops off vertically over the box.
+                    rise = (wrist[:3] + [0., 0., .24], wrist[3:], -1., 30)
+                    if not move_arm((rise,), np.zeros(3), 0.):
+                        return "interrupted"
+                    # Carry outboard to the right so the hanging disk never blocks
+                    # the head camera's view of the packing box rim in Stage 3!
+                    carry = (np.array([.28, -.46, max(1.50, float(wrist[2] + .24))]), wrist[3:], -1., 30)
+                    if not move_arm((carry,), np.zeros(3), 0.):
+                        return "interrupted"
+                    lift_path = ()
+                elif pitched_grasp:
                     # Keep the pinch angle until the part is above the rim.
-                    rise = (wrist[:3] + [0., 0., .16], wrist[3:], -1., 58)
+                    rise = (wrist[:3] + [0., 0., .16], wrist[3:], -1., 42)
                     if not move_arm((rise,), np.zeros(3), 0.):
                         return "interrupted"
                     lift_path = GRASP_AND_LIFT[3:]
-                if not move_arm(lift_path, grip_center, yaw):
+                if lift_path and not move_arm(lift_path, grip_center, yaw):
                     return "interrupted"
-                for _ in range(50):
+                for _ in range(18):
                     if not advance():
                         return "interrupted"
                 if .15 < grasp_status() < 1.62:
+                    self.vertical_grasp = bool(vertical_orient)
                     return "holding_part"
-                if verify_part_at_wrist(center):
+                if verify_part_at_wrist(center, held_offset=VERTICAL_DISK_CENTER if vertical_orient else HELD_DISK_CENTER):
                     if config.get("extraction_secure_handoff") and grasp_status() >= 1.67:
                         # The disk is visible, but the jaws are too close to
                         # their empty stop to carry it across the table.
                         trace.append({"tick": tick, "weak_lift_return_gripper_rad": grasp_status()})
-                        lower = tuple((xyz, quat, -1., 40) for xyz, quat, _, _ in reversed(GRASP_AND_LIFT[:-1]))
+                        lower = tuple((xyz, quat, -1., 32) for xyz, quat, _, _ in reversed(GRASP_AND_LIFT[:-1]))
                         if not move_arm(lower, grip_center, yaw):
                             return "interrupted"
                         action[0, 15] = 1.
-                        for _ in range(25):
+                        for _ in range(18):
                             if not advance():
                                 return "interrupted"
                         continue
                     self.visual_grasp = True
+                    self.vertical_grasp = bool(vertical_orient)
                     return "holding_part"
             return result
 
-        for _ in range(12):
+        for _ in range(6):
             if not advance():
                 break
 
@@ -693,45 +822,59 @@ class ExtractPartPolicy(BasePolicy):
         vertical_retry = bool(config.get("extraction_vertical_first"))
         retry_stance = config.get("extraction_retry_stance")
         if retry_stance is None:
-            retry_stance = (.61, -.245) if vertical_retry else (.63, -.145)
+            retry_stance = (.62, -.195) if vertical_retry else (.63, -.145)
         stance = [*retry_stance, 0.]
         if not finished:
-            # Retract before raising the wrist. The fingers sweep forward when
-            # the tool rotates into its grasp orientation.
             left = action[0, :7].copy()
             left[0] = .14
-            if move_arm(((left[:3], left[3:], -1., 48),), np.zeros(3), 0., arm=0):
+            if vertical_retry:
+                # Pre-position the right arm outboard in VERTICAL_GRASP_QUAT while the
+                # base aligns to the chamber. When Stage 1 left the left arm up after
+                # pushing the lid, leave it there so Stage 3 retracts it while shifting right!
                 current = action[0, 7:14].copy()
-                retreat = current[:3].copy()
-                retreat[0] = .15
-                raised = retreat.copy()
-                raised[2] = 1.31
-                travel_quat = self.travel_wrist[3:]
-                mismatch = Rotation.from_quat(current[3:]).inv() * Rotation.from_quat(travel_quat)
-                if mismatch.magnitude() > .32:
-                    # The lid push can leave the wrist tilted upward. Rotate
-                    # alongside the torso before approaching the disk handle.
-                    clear = np.array([.31, min(retreat[1], -.48), max(1.52, current[2])])
-                    lowered = np.array([.30, clear[1], 1.39])
-                    waypoints = [(clear, current[3:], 1., 70), (clear, travel_quat, 1., 90),
-                                 (lowered, travel_quat, 1., 74)]
-                    raised[1] = self.travel_wrist[1]
+                clear = np.array([.30, -.46, 1.48])
+                init_yaw = 0. if detection is None else float(detection[1])
+                vert_q = (Rotation.from_euler("z", init_yaw) * Rotation.from_quat(VERTICAL_GRASP_QUAT)).as_quat()
+                if not config.get("extraction_keep_left_arm", False):
+                    enqueue_arm(0, ((left[:3], left[3:], -1., 28),))
+                if (np.linalg.norm(current[:3] - clear) > .08
+                        or (Rotation.from_quat(current[3:]).inv() * Rotation.from_quat(vert_q)).magnitude() > .20):
+                    enqueue_arm(1, ((clear, current[3:], 1., 30), (clear, vert_q, 1., 38)))
                 else:
-                    waypoints = [(retreat, current[3:], 1., 40)]
-                    travel_quat = current[3:]
-                waypoints.append((raised, travel_quat, 1., 60))
-                wrist_ready = (move_arm(waypoints, np.zeros(3), 0.)
-                               and settle_right_wrist(.075, .30, 75))
-                if not wrist_ready and not finished:
-                    outboard_start = park_wrist_outboard()
-                    wrist_ready = outboard_start
-                    if outboard_start:
-                        trace.append({"tick": tick, "outboard_travel": True})
-            if not wrist_ready:
-                reason = "travel_wrist_blocked"
+                    action[0, 15] = 1.
+                wrist_ready = True
+                outboard_start = True
+            else:
+                if move_arm(((left[:3], left[3:], -1., 32),), np.zeros(3), 0., arm=0):
+                    current = action[0, 7:14].copy()
+                    retreat = current[:3].copy()
+                    retreat[0] = .15
+                    raised = retreat.copy()
+                    raised[2] = 1.31
+                    travel_quat = self.travel_wrist[3:]
+                    mismatch = Rotation.from_quat(current[3:]).inv() * Rotation.from_quat(travel_quat)
+                    if mismatch.magnitude() > .32:
+                        clear = np.array([.31, min(retreat[1], -.48), max(1.52, current[2])])
+                        lowered = np.array([.30, clear[1], 1.39])
+                        waypoints = [(clear, current[3:], 1., 48), (clear, travel_quat, 1., 60),
+                                     (lowered, travel_quat, 1., 50)]
+                        raised[1] = self.travel_wrist[1]
+                    else:
+                        waypoints = [(retreat, current[3:], 1., 28)]
+                        travel_quat = current[3:]
+                    waypoints.append((raised, travel_quat, 1., 42))
+                    wrist_ready = (move_arm(waypoints, np.zeros(3), 0.)
+                                   and settle_right_wrist(.075, .30, 50))
+                    if not wrist_ready and not finished:
+                        outboard_start = park_wrist_outboard()
+                        wrist_ready = outboard_start
+                        if outboard_start:
+                            trace.append({"tick": tick, "outboard_travel": True})
+                if not wrist_ready:
+                    reason = "travel_wrist_blocked"
 
         alignment_views = []
-        for sample in range(34):
+        for sample in range(65):
             if finished or not wrist_ready:
                 break
             # The previous camera fix narrows the disk search after a short
@@ -751,7 +894,7 @@ class ExtractPartPolicy(BasePolicy):
             if vertical_retry:
                 alignment_views.append([*error, yaw])
                 recent = np.asarray(alignment_views[-5:])
-                if (sample >= 17 and np.linalg.norm(error) <= .045 and abs(yaw) <= .125
+                if (sample >= 15 and np.linalg.norm(error) <= .045 and abs(yaw) <= .125
                         and np.all(np.ptp(recent, axis=0) <= [.055, .035, .045])
                         and np.linalg.norm(np.median(recent[:, :2], axis=0)) <= .035):
                     # The overhead wrist path follows the measured yaw.
@@ -760,14 +903,17 @@ class ExtractPartPolicy(BasePolicy):
                     reason = "aligned"
                     break
             reason = "base_alignment_failed"
-            speed_limit = .22 if center[0] > .90 else .15
-            translation = np.zeros(2) if abs(yaw) > .14 else np.clip(2.0 * error, -speed_limit, speed_limit)
-            action[0, 16:] = np.r_[translation, np.clip(2.4 * yaw, -.35, .35)]
-            for _ in range(12):
+            speed_limit = .50 if center[0] > .85 else .32
+            translation = np.zeros(2) if abs(yaw) > .14 else np.clip(2.6 * error, -speed_limit, speed_limit)
+            action[0, 16:] = np.r_[translation, np.clip(2.8 * yaw, -.55, .55)]
+            for _ in range(5):
                 if not advance():
                     break
 
         action[0, 16:] = 0.
+        while bg_segments and not finished:
+            if not advance():
+                break
         if reason == "aligned" and not finished:
             for _ in range(24):
                 if not advance():

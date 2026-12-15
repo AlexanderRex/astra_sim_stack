@@ -9,21 +9,127 @@ from scipy.spatial.transform import Rotation
 
 from astra.perception.galbot import read_sensors
 from astra.perception.localization import _table
+from motion_curves import pointing
 from stage2_extract import DISK_Z, find_support, open_chamber_anchor
 from stage4_wipe import (
-    PRESSES, SPONGE_IN_TOOL, TABLE_HEIGHT, TABLE_TO_CHAMBER, dock_chamber_measurement, find_table_sponge,
-    find_wipe_chamber,
+    PRESSES, SHALLOW_PINCH, SPONGE_GRIP_RAD, SPONGE_IN_TOOL, STEEP_PINCH, TABLE_HEIGHT, TABLE_TO_CHAMBER,
+    dock_chamber_measurement, find_table_sponge, find_wipe_chamber,
     find_partial_rim, front_heading, held_sponge_mask, sponge_color, table_center_from_chamber,
     table_chamber_estimate, triangulate_held_sponge, wipe_chamber,
 )
-from workcell_motion import WorkcellMotion
+from workcell_motion import LEFT, WorkcellMotion
 
 
 SPONGE_TO_TABLE_CENTER = np.array([.48, .37])
 CAVITY_FLOOR_Z = DISK_Z - .183
-PICKUP_STANCES = ((.64, -.20), (.615, -.246), (.675, -.265))
+PICKUP_STANCES = ((.620, -.220), (.600, -.255), (.655, -.270))
 PICKUP_Q = Rotation.from_quat([-.36, -.039, .929, .077])
 LIFT_Q = Rotation.from_quat([-.104, -.247, -.949, -.166])
+
+# Pickup with the left hand, see also SPONGE_IN_HAND.
+PINCH_HEIGHT = .225                # of the approach and of the first lift
+RESEAT_LIFT = .04                  # m, how high the hand carries the sponge while it turns it on the table
+# Base-frame poses of the left hand on the way from the lid to the table, one straight leg each. They bring the
+# elbow down, away from joint limits and from the straight shoulder. The last one is where the hand waits for the
+# robot to get to the table and where it returns to with the sponge, so that wiping always starts the same way.
+LEFT_READY = ((np.array([.424, .424, 1.226]), pointing(-12.3, -85.2, -175.3)),
+              (np.array([.430, .201, 1.460]), pointing(-34.3, -41.3, 16.3)))
+
+
+def pinch_waypoints(center, heading, rolled=False, pinch=STEEP_PINCH):
+    """Left wrist above the sponge and around it.
+
+    ``heading`` is either direction of the sponge's long side and ``rolled`` swaps the two fingers.
+    """
+    return pinch.waypoints(center, heading, rolled, PINCH_HEIGHT)
+
+
+def reseat_waypoints(center, heading, rolled, turn):
+    """Left wrist poses to turn the sponge on the table by a quarter (``turn`` +1 to the left, -1 to the right).
+
+    The hand takes it with the shallow lean, lifts it a little, turns it about its middle and lays it down: above,
+    around, lifted, three poses on the turn and down.
+    """
+    above, around = pinch_waypoints(center, heading, rolled, SHALLOW_PINCH)
+    turning = [SHALLOW_PINCH.waypoints(center, heading + turn * np.pi / 2 * u, rolled, RESEAT_LIFT)[0] for u in (1 / 3, 2 / 3, 1.)]
+    down = SHALLOW_PINCH.waypoints(center, heading + turn * np.pi / 2, rolled, .003)[0]
+    return [above, around, (around[0] + [0., 0., RESEAT_LIFT], around[1]), *turning, down]
+
+
+def reseat_sponge(motion, outcome, center, heading, rolled, turn, *, arm=LEFT):
+    """Behaviour: turn the sponge on the table by a quarter, for a sponge that cannot be taken with the steep lean.
+
+    The hand has to be above it, at the first pose of ``reseat_waypoints``.
+    """
+    _, around, lifted, *turning, down = reseat_waypoints(center, heading, rolled, turn)
+    motion.grip_to(arm, 1.)
+    yield from motion.move(arm, [around], speed=.8)
+    yield from motion.until(lambda: motion.arrived(arm, .006, .05), .5)
+    yield from close_jaws(motion, arm)
+    motion.grip_to(arm, 1.)
+    yield from motion.wait(.06)
+    outcome["first_grip"] = yield from close_jaws(motion, arm)
+    yield from motion.move(arm, [lifted], speed=.4)
+    yield from motion.move(arm, turning, speed=.5, turn=1.5)
+    yield from motion.move(arm, [down], speed=.3)
+    yield from motion.until(lambda: motion.arrived(arm, .006, .05), .4)
+    motion.grip_to(arm, 1.)
+    yield from motion.wait(.2)
+    yield from motion.move(arm, [(down[0] + [0., 0., .06], down[1])], speed=.5)
+
+
+# Where the left hand keeps the sponge, relative to the robot, while the right one sets the new part in and closes the
+# lid: up on the left, clear of the chamber and of the lid on its way down from every stance on the way.
+SPONGE_PARK = (np.array([.10, .70, 1.42]), pointing(-45., 30., 75.))
+
+
+def put_back_sponge(motion, outcome, center, heading, stance, rolled=False, *, arm=LEFT, pinch=STEEP_PINCH):
+    """Behaviour: lay the sponge in the left hand back on the table, black side down, where it was taken from with
+    ``pinch``, and raise the hand. The robot goes to ``stance`` (x, y, heading in the chamber frame) for it."""
+    above, _ = pinch_waypoints(center, heading, rolled, pinch)
+    down = pinch.waypoints(center, heading, rolled, .003)[0]
+    motion.travel(*stance, speed=.9, acceleration=2.)
+    yield from motion.until(lambda: motion.standing_at(stance, .05), 8.)
+    motion.send(arm, [above], speed=1., turn=2.5, joint_speed=1.4)
+    yield from motion.until(lambda: motion.standing_at(stance) and motion.arrived(arm, .01, .06), 5.)
+    yield from motion.move(arm, [down], speed=.4)
+    yield from motion.until(lambda: motion.arrived(arm, .006, .05), .4)
+    motion.grip_to(arm, 1.)
+    yield from motion.wait(.2)
+    yield from motion.move(arm, [above], speed=.8)
+    outcome["returned"] = True
+
+
+def close_jaws(motion, arm):
+    """Behaviour: close the hand until the fingers stop; its value is the reading of the gripper."""
+    motion.grip_to(arm, -1.)
+    yield from motion.wait(.14)
+    grip, last = motion.grip(arm), None
+    for _ in range(25):
+        yield
+        grip, last = motion.grip(arm), grip
+        if abs(grip - last) < .006:
+            break
+    return motion.grip(arm)
+
+
+def pinch_sponge(motion, outcome, center, heading, rolled=False, *, arm=LEFT, pinch=STEEP_PINCH):
+    """Behaviour: close the hand around the sponge on the table and lift it.
+
+    The finger that touches first pushes the sponge across and can leave it a little turned between the pads, from
+    where it creeps out on the way. So the jaws let go of it once it is in the middle and close on it again.
+    """
+    above, around = pinch_waypoints(center, heading, rolled, pinch)
+    motion.grip_to(arm, 1.)
+    yield from motion.move(arm, [around], speed=.8)
+    yield from motion.until(lambda: motion.arrived(arm, .006, .05), .5)
+    yield from close_jaws(motion, arm)
+    motion.grip_to(arm, 1.)
+    yield from motion.wait(.06)
+    outcome["grip"] = yield from close_jaws(motion, arm)
+    yield from motion.move(arm, [above], speed=.8)
+    outcome["grip"] = motion.grip(arm)
+    outcome["held"] = SPONGE_GRIP_RAD[0] < outcome["grip"] < SPONGE_GRIP_RAD[1]
 
 
 def pickup_axis(direction, table_heading):
@@ -34,6 +140,18 @@ def pickup_axis(direction, table_heading):
     if relative < -1.10:
         relative += np.pi
     return relative
+
+
+def tabletop_pinch_rotation(sponge_heading):
+    """Pure-vertical (~8.6 deg) tabletop sponge pinch minimizing roll from Stage 3/4b."""
+    facing = Rotation.from_euler("z", sponge_heading)
+    cands = (
+        Rotation.from_euler("y", -.15) * facing * Rotation.from_euler("y", -np.pi / 2) * Rotation.from_euler("x", np.pi),
+        Rotation.from_euler("y", -.15) * facing * Rotation.from_euler("y", -np.pi / 2),
+    )
+    ref_s3 = Rotation.from_quat([.4822, -.5172, .5172, .4822])
+    ref_floor = Rotation.from_quat([.7673, -.291, .4722, .3219])
+    return min(cands, key=lambda r: (ref_s3.inv() * r).magnitude() + .35 * (ref_floor.inv() * r).magnitude())
 
 
 def cavity_pinch_height(foam_z, surface_z, *, upright):
@@ -101,13 +219,14 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
     tabletop_joint1_limited = False
     tabletop_pregrasp_blocked = False
 
-    def tuck_arms():
-        arms = motion.arm_poses()
-        for arm, wrist in enumerate(arms):
-            q = Rotation.from_quat(wrist[3:])
-            position = np.array([.19, wrist[1], max(1.32, wrist[2])])
-            if not motion.wrist(arm, position, q, 60):
-                return False
+    def tuck_arms(*, blocking=True):
+        targets = [
+            (arm, np.array([.19, wrist[1], max(1.32, wrist[2])]), Rotation.from_quat(wrist[3:]))
+            for arm, wrist in enumerate(motion.arm_poses())
+        ]
+        if blocking:
+            return motion.wrists(targets, 30)
+        motion.start_wrists(targets, 30)
         return True
 
     def observe_sponge(prediction, forward, *, partial=False, **options):
@@ -151,7 +270,7 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
             expected = center - frame @ SPONGE_TO_TABLE_CENTER if observed is None else observed
             target = expected - frame @ [distance, -.23]
             if not motion.drive(target, heading, tolerance=.042,
-                                heading_tolerance=.090, speed_limit=.19) and motion.finished:
+                                heading_tolerance=.090, speed_limit=.55) and motion.finished:
                 return None
             measured = table_pose(*motion.head())
             if measured is not None:
@@ -239,7 +358,7 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
                 return None
         return None
 
-    def align_sponge(heading, initial, surface_z, stance):
+    def align_sponge(heading, initial, surface_z, stance, *, preorient_vertical=False):
         center, direction = initial
         position = motion.pose[:2, :2] @ center[:2] + motion.pose[:2, 2]
         in_cavity = recover and surface_z > TABLE_HEIGHT + .03
@@ -254,10 +373,16 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
                     # A deep sponge beside the right wall needs a shorter,
                     # more outboard reach so the forearm clears the rim.
                     stance = np.array([.655, -.315])
+        # Pure-vertical tabletop pickup spins the wrist directly around vertical,
+        # eliminating base yaw turning before grasping!
         turn = 0.
-        if not in_cavity:
-            axis = pickup_axis(direction + motion.yaw, heading)
-            turn = np.clip(axis, -.32, .85 if axis > 1.10 else .32)
+        if preorient_vertical and not in_cavity:
+            yaw_now = heading - motion.yaw
+            canonical = yaw_now + (direction - yaw_now + np.pi / 2) % np.pi - np.pi / 2
+            pre_pinch = tabletop_pinch_rotation(canonical)
+            # Keep the open right wrist raised and outboard of the head camera's
+            # sightline to the sponge while rotating into vertical pinch alignment!
+            motion.start_wrists([(1, np.array([.56, -.34, 1.32]), pre_pinch)], 36)
         motion.start_tracking()
         missing = 0
         for sample in range(58):
@@ -306,7 +431,7 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
                     ready = abs(error[0]) <= .035 and abs(error[1]) <= (.030 if near_lip else .065)
                 if ready:
                     motion.action[0, 16:] = 0.
-                    if not motion.hold(15):
+                    if not motion.hold(10 if not in_cavity else 15):
                         return None
                     measured = observe_sponge(center[:2], frame[:, 0], surface_z=surface_z,
                                               partial=last_pickup is not None or recover)
@@ -320,13 +445,14 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
                     if ready:
                         if not in_cavity:
                             center, direction = measured
-                            expected = yaw + axis
-                            direction = expected + (direction - expected + np.pi / 2) % np.pi - np.pi / 2
+                            direction = yaw + (direction - yaw + np.pi / 2) % np.pi - np.pi / 2
                             measured = center, direction
+                        if preorient_vertical and not motion.finish_wrists():
+                            return None
                         return measured, yaw
                     continue
-                velocity = np.clip(1.7 * error, [-.115, -.17], [.115, .17])
-                yaw_rate = float(np.clip(1.5 * heading_error, -.24, .24))
+                velocity = np.clip(3.2 * error, [-.36, -.44], [.36, .44]) if not in_cavity else np.clip(2.8 * error, [-.26, -.36], [.26, .36])
+                yaw_rate = float(np.clip(2.8 * heading_error, -.48, .48))
                 if abs(error[1]) > .15:
                     velocity[0] = min(velocity[0], 0.)
                     # Translate down the aisle while the sponge remains
@@ -336,14 +462,14 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
             motion.action[0, 16:] = [*velocity, yaw_rate]
             if missing >= 7:
                 break
-            if not motion.hold(10, track=True):
+            if not motion.hold(6, track=True):
                 if motion.finished:
                     break
                 motion.start_tracking()
         motion.action[0, 16:] = 0.
         return None
 
-    def grasp(center, heading, surface_z, attempt):
+    def grasp(center, heading, surface_z, attempt, *, preoriented=False):
         nonlocal tabletop_joint1_limited, tabletop_pregrasp_blocked
         inside_cavity = recover and surface_z > TABLE_HEIGHT + .03
         wide_table_stance = not inside_cavity and tabletop_pregrasp_blocked and attempt == len(PICKUP_STANCES)
@@ -370,11 +496,10 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
         facing = Rotation.from_euler("z", heading)
         item = facing * Rotation.from_euler("x", np.pi)
         pinch = item * PICKUP_Q
-        if not inside_cavity and attempt > 1:
-            # Reach down more steeply without forcing the tabletop wrist into
-            # the vertical cavity posture, which can turn the fingers upward.
-            pitch = Rotation.from_euler("y", .22 * (attempt - 1))
-            pinch = facing * pitch * facing.inv() * pinch
+        if not inside_cavity:
+            # Pure-vertical (~8.6 deg) tabletop pinch with minimal wrist roll from
+            # Stage 3's drop pose: eliminates joint1 limits and horizontal slip!
+            pinch = tabletop_pinch_rotation(heading)
         if upright:
             tilt = .12 if near_lip else -.28
             pinch = (Rotation.from_euler("y", tilt) * facing
@@ -396,13 +521,14 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
         stereo_pinch = False
         stereo_target = None
         # In a vertical pinch the target is the midpoint between the open pads.
-        jaw_offset = np.array([SPONGE_IN_TOOL[0], 0., 0.]) if upright else SPONGE_IN_TOOL
-        contact = center - pinch.apply(jaw_offset) - [0., 0., .004]
-        high = contact + [0., 0., .34] if inside_cavity or upright else center + item.apply([-.24, .02, -.34])
+        jaw_offset = np.array([SPONGE_IN_TOOL[0], 0., 0.]) if (upright or not inside_cavity) else SPONGE_IN_TOOL
+        contact = center - pinch.apply(jaw_offset) - [0., 0., .008 if not inside_cavity else .004]
+        # Approach directly from above so the vertical gripper descends straight onto the sponge.
+        high = contact + [0., 0., .30 if inside_cavity or upright else .22]
         if wide_table_stance:
             high = contact + [0., 0., .19]
         pregrasp = contact + [0., 0., .100 if inside_cavity else .070]
-        lift = center + item.apply([-.246, .046, -.59])
+        lift = np.array([.28, -.38, 1.45]) if not inside_cavity else center + item.apply([-.246, .046, -.59])
         trace.append({"tick": motion.tick, "grasp_wrist_m": contact.tolist()})
 
         def sponge_at_fingers():
@@ -483,16 +609,18 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
                     aisle = np.array([.38, -.48, 1.46])
                     turn = pinch
                 elif tabletop_joint1_limited:
-                    aisle = np.array([.50, -.45, 1.45])
-                    turn = pinch * Rotation.from_euler("y", 135., degrees=True)
+                    aisle = np.array([.44, -.44, 1.44])
+                    turn = pinch
                 else:
                     aisle = np.array([.28, -.55, 1.47])
                     turn = pinch * Rotation.from_euler("z", -np.pi / 2)
-                if not (motion.wrist(1, aisle, Rotation.from_quat(wrist[3:]), 55)
-                        and motion.wrist(1, aisle, turn, 85) and motion.hold(15)):
+                if not (motion.wrist(1, aisle, Rotation.from_quat(wrist[3:]), 36)
+                        and motion.wrist(1, aisle, turn, 52) and motion.hold(10)):
                     return False
                 trace.append({"tick": motion.tick, "tabletop_wrist_reoriented": True})
-        if not (motion.wrist(1, high, pinch, 75) and motion.wrist(1, pregrasp, pinch, 46) and motion.hold(16)):
+        high_ticks = 30 if preoriented and not inside_cavity else 48
+        pregrasp_ticks = 26 if not inside_cavity else 34
+        if not (motion.wrist(1, high, pinch, high_ticks) and motion.wrist(1, pregrasp, pinch, pregrasp_ticks) and motion.hold(8)):
             return False
         # Recheck centering at clearance height. Lateral corrections made
         # during the final descent can push the sponge along the tabletop.
@@ -520,7 +648,7 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
 
         if inside_cavity:
             contact[2] = pinch_height - pinch.apply(jaw_offset)[2]
-        if not (motion.wrist(1, contact, pinch, 50) and motion.hold(15)):
+        if not (motion.wrist(1, contact, pinch, 36) and motion.hold(10)):
             return False
         observed = sponge_at_fingers()
         alignment = grasp_alignment(observed)
@@ -608,11 +736,14 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
             motion.settle_gripper(1, 1., 24)
             return False
         raised = contact + [0., 0., .140]
-        if not (motion.settle_gripper(1, -1., 35) and motion.wrist(1, raised, pinch, 46) and motion.hold(10)):
+        if not (motion.settle_gripper(1, -1., 40) and motion.wrist(1, raised, pinch, 34) and motion.hold(6)):
             return False
         before_turn = sponge_at_fingers()
         loaded_grip = motion.grip()
-        if not (motion.wrist(1, lift, item * LIFT_Q, 60) and motion.hold(23)):
+        # Keep the sponge vertically gripped (no LIFT_Q horizontal flip!) while
+        # smoothly raising to the outboard carry pose so base acceleration pushes
+        # into the finger pads instead of out the open tips.
+        if not (motion.wrist(1, lift, pinch, 42) and motion.hold(8)):
             return False
         observed = sponge_at_fingers()
         ratio_before = 0. if before_turn is None else before_turn[1]
@@ -620,10 +751,8 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
         final_grip = motion.grip()
         trace.append({"tick": motion.tick, "lifted_sponge_image_fraction": ratio_before,
                       "transport_sponge_image_fraction": ratio_after, "transport_gripper_rad": final_grip})
-        # Turning the wrist can hide the foam behind a finger. Confirm it
-        # in the air before the turn and check the loaded jaw gap afterward.
-        retained = ratio_before >= .055 and abs(loaded_grip - final_grip) <= .045
-        if .45 < final_grip < 1.29 and (ratio_after >= .073 or retained):
+        retained = ratio_before >= .055 and abs(loaded_grip - final_grip) <= .055
+        if .45 < final_grip < 1.38 and (ratio_after >= .065 or retained):
             return True
 
         # Return a shallow grip to the tabletop before trying again.
@@ -635,16 +764,27 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
 
     def transport(sponge, table_heading):
         nonlocal chamber_anchor
-        # Back into the aisle before following the visible table toward the
-        # cavity. Keep the loaded wrist raised while the base is moving.
-        motion.action[0, 16:] = [-.17, 0., 0.]
-        if not motion.hold(55):
+        # Vertically carried sponge resists horizontal shear cleanly; use
+        # smooth slew-limited base velocity to cruise briskly to the chamber.
+        slew = np.array([.012, .012, .024])
+
+        def step_slew(desired, ticks):
+            desired = np.asarray(desired, dtype=float)
+            for _ in range(ticks):
+                cur = np.asarray(motion.action[0, 16:], dtype=float)
+                motion.action[0, 16:] = cur + np.clip(desired - cur, -slew, slew)
+                if not motion.step() or not .45 < motion.grip() < 1.58:
+                    return False
+            return True
+
+        if not step_slew([-.26, 0., 0.], 34):
+            motion.action[0, 16:] = 0.
             return False
         room = Rotation.from_euler("z", table_heading)
         shift = room.apply([*(TABLE_TO_CHAMBER + SPONGE_TO_TABLE_CENTER), 0.])
-        position = np.r_[sponge[:2] + shift[:2] + [.18, 0.], DISK_Z]
+        position = np.r_[sponge[:2] + shift[:2] + [.15, 0.], DISK_Z]
         prior = position, table_heading
-        for sample in range(75):
+        for sample in range(90):
             rgb, camera = motion.head()
             visual = table_chamber_estimate(_table(rgb, camera, TABLE_HEIGHT))
             if visual is not None:
@@ -653,8 +793,6 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
                 elif sample % 5 == 0:
                     corrected = dock_chamber_measurement(rgb, camera, *visual, reacquire=True)
                     if corrected is not None and np.linalg.norm(corrected[0][:2] - visual[0][:2]) <= .11:
-                        # The raised lid and support corroborate the camera
-                        # pose when the carried approach has drifted sideways.
                         prior = corrected
                         trace.append({"tick": motion.tick, "transport_corrected_chamber_m": corrected[0].tolist(),
                                       "chamber_yaw_rad": corrected[1]})
@@ -662,29 +800,31 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
             center, heading = prior
             support = find_support(rgb, camera, center[:2]) if abs(center[1]) <= .52 else None
             if support is not None and .70 <= support[0] <= .98 and -.22 <= support[1] <= .24 and abs(heading) < .20:
+                if not step_slew([0., 0., 0.], 24):
+                    motion.action[0, 16:] = 0.
+                    return False
                 motion.action[0, 16:] = 0.
-                if not motion.hold(20):
+                if not motion.hold(8):
                     return False
                 anchor = find_wipe_chamber(*motion.head(), (np.r_[support, center[2]], heading))
                 if anchor is not None:
                     chamber_anchor = anchor
                     trace.append({"tick": motion.tick, "chamber_seen_m": anchor[0].tolist(),
                                   "chamber_yaw_rad": anchor[1]})
-                    return .45 < motion.grip() < 1.50
+                    return .45 < motion.grip() < 1.58
 
             desired = Rotation.from_euler("z", heading).apply([.84, .04, 0.])[:2]
             error = center[:2] - desired
-            speed = np.clip(1.55 * error, [-.13, -.19], [.13, .19])
+            speed = np.clip(2.2 * error, [-.26, -.34], [.26, .34])
             if abs(error[1]) > .20:
                 speed[0] = min(speed[0], 0.)
-            yaw_rate = float(np.clip(1.55 * heading, -.19, .19))
-            motion.action[0, 16:] = [*speed, yaw_rate]
-            if not motion.hold(10) or not .45 < motion.grip() < 1.50:
+            yaw_rate = float(np.clip(2.2 * heading, -.28, .28))
+            if not step_slew([*speed, yaw_rate], 8):
                 break
-            turn = Rotation.from_euler("z", -.20 * yaw_rate)
-            position = center - np.r_[.20 * speed, 0.]
+            turn = Rotation.from_euler("z", -.16 * yaw_rate)
+            position = center - np.r_[.16 * speed, 0.]
             position[:2] = turn.apply(position)[:2]
-            prior = position, heading - .20 * yaw_rate
+            prior = position, heading - .16 * yaw_rate
         motion.action[0, 16:] = 0.
         return False
 
@@ -738,6 +878,7 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
     change_recovery_view = False
     for attempt, stance in enumerate(PICKUP_STANCES, start=1):
         reason = "sponge_not_visible"
+        direct_from_box = False
         if recover:
             if change_recovery_view:
                 start = recover_viewpoint()
@@ -746,11 +887,18 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
             if start is None and attempt == 1:
                 start = recover_viewpoint()
         else:
-            if not tuck_arms() or not motion.hold(16):
-                break
+            # Right after Stage 3 drops the disk vertically into the box, the open
+            # right gripper is already raised above the box — skip resetting arms
+            # and directly locate/pickup the sponge!
+            right_arm = motion.arm_poses()[1]
+            direct_from_box = attempt == 1 and right_arm[2] >= 1.20 and motion.grip() < .20
+            if not direct_from_box:
+                tuck_arms(blocking=False)
             start = locate_workbench()
             if start is None and motion.drive(motion.pose[:2, 2] + motion.pose[:2, :2] @ [-.18, 0.], motion.yaw):
                 start = locate_workbench()
+            if not direct_from_box and not motion.finish_wrists():
+                break
         if start is None:
             break
         reason = "sponge_approach_failed"
@@ -763,7 +911,7 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
         if not recover and tabletop_pregrasp_blocked and attempt == len(PICKUP_STANCES):
             stance = (.66, -.38)
             trace.append({"tick": motion.tick, "wider_tabletop_pickup_stance_m": list(stance)})
-        aligned = align_sponge(*start, stance)
+        aligned = align_sponge(*start, stance, preorient_vertical=direct_from_box)
         if aligned is None:
             if motion.finished or change_recovery_view:
                 break
@@ -780,7 +928,7 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
         trace.append({"tick": motion.tick, "attempt": attempt,
                       "sponge_center_m": center.tolist(), "sponge_heading": sponge_heading, "surface_z_m": surface_z})
         reason = "sponge_grasp_failed"
-        if not grasp(center, sponge_heading, surface_z, attempt):
+        if not grasp(center, sponge_heading, surface_z, attempt, preoriented=direct_from_box):
             if motion.finished:
                 break
             continue

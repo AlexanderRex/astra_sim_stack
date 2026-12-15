@@ -1,13 +1,18 @@
 import cv2
 import numpy as np
+import pytest
 from astra.perception.galbot import JOINT_DEFAULT_POS
 from scipy.spatial.transform import Rotation
 
 from astra.perception.galbot import GalbotCalibration
 from stage2_extract import RIM_Z
 from stage2_extract import DISK_Z, OUTLINE_RING, find_partial_rim, find_support, open_chamber_anchor
+from motion_curves import FINGER, wrist_at
+from stage2_extract import PART_GRASP
+from stage3_pack import BOX_RIM_Z
 from stage5_install import (
-    REPLACEMENT_Z, consistent_seat_view, find_replacement, find_seated_replacement, retry_disk_center,
+    INSTALL_STANCE_IN_CHAMBER, NEW_PART_TIP_Z, OVER_WALL_TIP_Z, REPLACEMENT_Z, TAKE_TURNS, WAIT_TURNS, carry_way,
+    consistent_seat_view, find_replacement, find_seated_replacement, new_part_poses, retry_disk_center,
 )
 
 
@@ -111,3 +116,39 @@ def test_partial_rim_and_visible_support_recover_the_chamber_pose():
 
     np.testing.assert_allclose(location[:2], center, atol=.025)
     np.testing.assert_allclose(heading, yaw, atol=.045)
+
+
+def test_the_hand_waits_over_the_new_part_and_raises_it_away_from_the_chamber_wall():
+    tray = np.array([-.184, -.532])
+    poses = new_part_poses(tray, -20)
+    tips = [position - FINGER * rotation.as_matrix()[:, 0] for position, rotation in poses]
+    np.testing.assert_allclose(tips[0], [*tray, NEW_PART_TIP_Z + .15], atol=1e-9)
+    np.testing.assert_allclose(tips[1], [*tray, NEW_PART_TIP_Z], atol=1e-9)
+    assert tips[2][1] < tray[1] and tips[3][2] == pytest.approx(OVER_WALL_TIP_Z)
+    assert all(np.allclose(rotation.as_matrix(), poses[0][1].as_matrix()) for _, rotation in poses)
+    assert set(TAKE_TURNS) <= set(WAIT_TURNS)
+
+
+@pytest.mark.parametrize("tray, turns", [((-.184, -.532), (-20, 20)), ((-.178, -.524), (0, -60)), ((-.19, -.56), (20, 0))])
+def test_the_new_part_goes_up_out_of_its_box_and_over_the_wall_to_the_support_in_one_move(tray, turns):
+    tray = np.array(tray)
+    grasp, turned = (Rotation.from_euler("z", turn, degrees=True) * PART_GRASP for turn in turns)
+    start, over = (wrist_at([*tray, NEW_PART_TIP_Z], grasp), grasp), (wrist_at([0., 0., OVER_WALL_TIP_Z], turned), turned)
+    here = np.array([-.706, -.425, .41])
+    wrist, base, risen = carry_way(start, over, here, INSTALL_STANCE_IN_CHAMBER)
+    for u, (position, rotation) in ((0., start), (1., over)):
+        np.testing.assert_allclose(wrist(u)[0], position, atol=1e-9)
+        assert (wrist(u)[1].inv() * rotation).magnitude() < 1e-6
+    np.testing.assert_allclose(base(risen), here)
+    np.testing.assert_allclose(base(1.), INSTALL_STANCE_IN_CHAMBER, atol=1e-9)
+    wall = np.array([[-.372, -.372], [.372, -.3245]])          # top of the chamber wall next to the box
+    for u in np.linspace(0., 1., 801):
+        position, rotation = wrist(u)
+        tip = position - FINGER * rotation.as_matrix()[:, 0]
+        bottom, edge = tip[2] - .035, .125                    # of the disk hanging under the fingertips
+        if bottom < BOX_RIM_Z + .02:
+            # In the box, which has 5 cm to spare around the disk, the hand goes straight up and the robot stays.
+            assert np.abs(tip[:2] - tray).max() < .015 and u <= risen
+        gap = np.linalg.norm(np.maximum(wall[0] - tip[:2], 0.) + np.maximum(tip[:2] - wall[1], 0.)) - edge
+        if gap < .01:
+            assert bottom > 1.12 + .05

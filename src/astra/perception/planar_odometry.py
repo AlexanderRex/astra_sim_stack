@@ -21,7 +21,7 @@ class PlanarOdometry:
         self.previous = gray, camera, self._features(rgb, gray)
         if pixels is None or len(pixels) < 12:
             return None
-        lk = {"winSize": (31, 31), "maxLevel": 3}
+        lk = {"winSize": (31, 31), "maxLevel": 4}
         current, valid, _ = cv2.calcOpticalFlowPyrLK(previous_gray, gray, pixels, None, **lk)
         if current is None:
             return None
@@ -41,7 +41,7 @@ class PlanarOdometry:
         if affine is None or inlier_mask.mean() < .55:
             return None
         scale = np.linalg.norm(affine[:, 0])
-        if not .96 <= scale <= 1.04 or np.linalg.norm(affine[:, 2]) > .15:
+        if not .95 <= scale <= 1.05 or np.linalg.norm(affine[:, 2]) > .25:
             return None
         rotation = affine[:, :2] / scale
         translation = np.median((before[finite] - after[finite] @ rotation.T)[inlier_mask[:, 0] == 1], axis=0)
