@@ -130,6 +130,58 @@ def packed_handle_position(head, wrist, cameras):
     return .5 * (first + second)
 
 
+def stereo_packed_handle(images, cameras, box):
+    """Estimate handle height even when the two views have different glare."""
+    if "right_wrist" not in images:
+        return None
+    head, wrist = ([packed_handle(images[key], cameras[key], box, darkness=value)
+                    for value in range(90, 151, 10)] for key in ("head", "right_wrist"))
+    positions = []
+    for first in head:
+        for second in wrist:
+            if first is None or second is None or np.linalg.norm(first - second) > .045:
+                continue
+            point = packed_handle_position(first, second, cameras)
+            if point is not None and abs(point[2] - HANDLE_VIEW_Z) < .090:
+                positions.append(point)
+    return np.median(positions, axis=0) if positions else None
+
+
+def perched_handle(samples, box):
+    """A centered circle can hide a tilted part resting on the rim."""
+    if len(samples) < 3:
+        return None
+    center = np.median(samples, axis=0)
+    supported = sum(np.linalg.norm(point - center) <= .015 for point in samples)
+    if (supported >= 3 and center[2] > BOX_RIM_Z + .014
+            and .018 <= np.linalg.norm(center[:2] - box) <= .095):
+        return center
+    return None
+
+
+def centered_packed_handle(samples, box):
+    """Check the handle against the new box center after a sliding release."""
+    if len(samples) < 3:
+        return False
+    return (np.max(np.ptp(samples, axis=0)) <= .015
+            and np.linalg.norm(np.median(samples, axis=0)[:2] - box) < .018
+            and all(BOX_RIM_Z - .023 <= point[2] <= BOX_RIM_Z + .014 for point in samples))
+
+
+def settled_box_and_handle(samples):
+    """Check the rim and handle together after moving to the higher view."""
+    if len(samples) < 3:
+        return None
+    boxes, handles = map(np.asarray, zip(*samples))
+    if np.max(np.ptp(boxes, axis=0)) > .025 or np.max(np.ptp(handles, axis=0)) > .015:
+        return None
+    box, handle = np.median(boxes, axis=0), np.median(handles, axis=0)
+    if (BOX_RIM_Z - .023 <= handle[2] <= BOX_RIM_Z + .011
+            and np.linalg.norm(handle[:2] - box) <= .060):
+        return box, np.r_[handle[:2], handle[2] - .027]
+    return None
+
+
 def packed_disk_pose(views, box):
     """Fit the same circular outline in two calibrated views to resolve its height."""
     heights = np.arange(.724, .825, .010)
@@ -372,10 +424,26 @@ def pack_part(env, observation, anchor, output, *, visual_grasp=False):
             if elevated:
                 wrist = calibration.arm_poses(encoders)[1]
                 point, orientation = packing_view_wrist(wrist, cameras["right_wrist"], box, elevated=True)
-                if not (move_wrist(point, orientation, 78) and hold(28)):
+                if not move_wrist(point, orientation, 78):
                     break
-                images, encoders = read_sensors(observation)
-                cameras = calibration.cameras(encoders)
+                # A corrective push can slide the box while the wrist hides
+                # its rim. Recheck both features during the settling pause.
+                samples = []
+                for duration in (12, 8, 8):
+                    if not hold(duration):
+                        return box, None
+                    images, encoders = read_sensors(observation)
+                    cameras = calibration.cameras(encoders)
+                    rim = box_center(images["head"], cameras["head"], box, yaw)
+                    if rim is not None and gripping() < .18:
+                        handle = stereo_packed_handle(images, cameras, rim)
+                        if handle is not None:
+                            samples.append((rim, handle))
+                settled = settled_box_and_handle(samples)
+                if settled is not None:
+                    box, disk = settled
+                    trace.append({"step": tick, "settled_packing_box_m": box.tolist()})
+                    break
             viewed = packed_disk_pose([(images[view], cameras[view]) for view in ("head", "right_wrist")], box)
             if viewed is not None:
                 disk = viewed
@@ -699,6 +767,32 @@ def pack_part(env, observation, anchor, output, *, visual_grasp=False):
             return False, None, box
         if disk is not None:
             lateral_error = float(np.max(np.abs(disk[:2] - box)))
+            moved_box = np.linalg.norm(box - reference_box) > .035
+            shifted = moved_box and lateral_error >= .045
+            if shifted or (disk[2] > BOX_RIM_Z + .006 and lateral_error <= .025):
+                # A shifted box can leave the part across its rim even when
+                # glare gives a low circle fit. Sample more often during
+                # the same settling window when the handle is off center.
+                samples = []
+                interval = 8 if moved_box else 16
+                for elapsed in range(0, 65, interval):
+                    if elapsed and not hold(interval):
+                        return False, None, box
+                    images, joints = read_sensors(observation)
+                    point = stereo_packed_handle(images, calibration.cameras(joints), box)
+                    if point is None:
+                        continue
+                    samples.append(point)
+                    handle = perched_handle(samples, box)
+                    if handle is not None:
+                        trace.append({"step": tick, "perched_handle_m": handle.tolist()})
+                        return False, np.r_[handle[:2], handle[2] - .027], box
+                    if (moved_box and lateral_error <= .025 and gripping() < .18
+                            and change >= .075 and centered_packed_handle(samples, box)):
+                        trace.append({"step": tick, "centered_packed_handle_m": np.median(samples, axis=0).tolist()})
+                        return True, disk, box
+                    if len(samples) >= 3 and max(p[2] for p in samples) <= BOX_RIM_Z + .011:
+                        break
             if BOX_RIM_Z - .025 < disk[2] <= BOX_RIM_Z + .006 and lateral_error >= .045:
                 # A flat outline can lock onto the tray under a tilted disk.
                 # Use the handle to locate the disk before trying to seat it.

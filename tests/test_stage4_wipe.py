@@ -15,8 +15,16 @@ from stage4_sponge_pickup import find_recovery_sponge, find_table_sponge, pickup
 from stage4_wipe import (
     HALF_SPONGE, PRESSES, SPONGE_ROTATION, TABLE_HEIGHT, exposed_sponge_edge, find_wipe_chamber, press_targets,
     foam_deformation, held_sponge_mask, hold_landmark_velocity, triangulate_held_sponge, weak_right_wall_feedback,
-    dropped_sponge_on_table, rear_edge_folding, steady_rear_compression, wipe_chamber,
+    dropped_sponge_on_table, needs_rear_regrasp, rear_edge_folding, stationary_wrist_load, steady_rear_compression,
+    right_wall_loaded, wipe_chamber,
 )
+
+
+def test_right_pressure_relief_only_applies_to_a_closing_grip_at_the_wall():
+    assert right_wall_loaded(.039, .017, .025)
+    assert not right_wall_loaded(.039, .017, -.025)
+    assert not right_wall_loaded(.039, .014, .030)
+    assert not right_wall_loaded(.050, .017, .025)
 
 
 def test_crosswise_sponge_uses_the_same_grasp_from_either_axis_direction():
@@ -25,6 +33,12 @@ def test_crosswise_sponge_uses_the_same_grasp_from_either_axis_direction():
             np.testing.assert_allclose(pickup_axis(heading + angle, heading), angle)
             np.testing.assert_allclose(pickup_axis(heading + angle - np.pi, heading), angle)
         np.testing.assert_allclose(pickup_axis(heading - .30, heading), -.30)
+
+
+def test_tabletop_pinch_uses_the_nearer_end_after_turning():
+    for angle in (-.76, 0., .77):
+        for direction in (angle, angle + np.pi, angle - np.pi):
+            np.testing.assert_allclose(pickup.tabletop_pinch_heading(direction), angle, atol=1e-12)
 
 
 @pytest.mark.parametrize("empty_gripper", [0., 1.70])
@@ -275,6 +289,35 @@ def test_top_rectangle_recovers_sponge_center_and_long_axis():
 
     np.testing.assert_allclose(location, center - [0., 0., .015], atol=.007)
     np.testing.assert_allclose(yaw, angle, atol=.08)
+
+
+def test_rear_wrist_stall_requires_uninterrupted_load_without_drift():
+    samples = [(i, [.587, -.319, 1.171]) for i in range(0, 30, 5)]
+    assert stationary_wrist_load(samples, 6, 5, .005)
+    assert not stationary_wrist_load(samples[1:], 6, 5, .005)
+    assert not stationary_wrist_load(samples[:-1] + [(35, samples[-1][1])], 6, 5, .005)
+    assert not stationary_wrist_load(samples[:-1] + [(25, [.587, -.319, 1.158])], 6, 5, .005)
+
+
+def test_right_wall_requires_a_full_stationary_window_after_sideways_motion():
+    samples = [(i, [.598, -.185, 1.175]) for i in range(33)]
+    samples[0] = (0, [.606, -.185, 1.175])
+    assert not stationary_wrist_load(samples[:32], 32, 1, .006)
+    assert stationary_wrist_load(samples, 32, 1, .006)
+
+
+def test_rear_regrasp_checks_both_ends_of_foam_at_the_fingertips():
+    mask = np.zeros((224, 224), dtype=bool)
+    mask[52:138, 94:165] = True
+    assert needs_rear_regrasp(1.195, mask)
+    assert not needs_rear_regrasp(1.15, mask)
+    assert not needs_rear_regrasp(1.195, None)
+    assert needs_rear_regrasp(1.4, None)
+    mask[138:158, 105:150] = True
+    assert not needs_rear_regrasp(1.195, mask)
+    mask[:70] = False
+    mask[138:] = False
+    assert not needs_rear_regrasp(1.195, mask)
 
 
 def test_folding_foam_requires_both_a_deformed_outline_and_wall_load():

@@ -117,13 +117,13 @@ def close_lid(env, observation, output, *, side_spawn=False, ready=False):
                 return observed
         return None
 
-    def reacquire_stationary_side(side):
+    def reacquire_stationary_side(side, *, heading_limit=.12):
         center, inward = side
         stationary = []
         for _ in range(10):
             observed = chamber_from_view(*motion.head())
             if (observed is not None and np.linalg.norm(observed[0][:2] - center[:2]) <= .18
-                    and abs(observed[1] - inward) <= .12):
+                    and abs(observed[1] - inward) <= heading_limit):
                 matches = sum(np.linalg.norm(observed[0][:2] - earlier[0][:2]) <= .032
                               and abs(observed[1] - earlier[1]) <= .057 for earlier in stationary)
                 if matches >= 2:
@@ -310,6 +310,10 @@ def close_lid(env, observation, output, *, side_spawn=False, ready=False):
                 return "side_alignment_failed"
             predicted = side[0] + [.078, 0., 0.]
             refreshed = associated_side(predicted, side[1], .18)
+            if refreshed is None:
+                # The turn before retreat can invalidate the initial rim
+                # heading. Require three agreeing views in the side aisle.
+                refreshed = reacquire_stationary_side((predicted, -np.pi / 2 - START_BASE[2]), heading_limit=.22)
             if refreshed is not None and abs(refreshed[1] + np.pi / 2 + START_BASE[2]) <= .22:
                 aligned = align_from_side(refreshed, contact=True)
         if aligned is None:

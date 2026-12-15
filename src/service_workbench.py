@@ -78,7 +78,7 @@ class ServiceWorkbench(BasePolicy):
             center, yaw = prior
             return np.r_[motion.relative_xy(center[:2]), center[2]], yaw - motion.yaw
 
-        def raise_partly_open_lid(folder, motion, minimum_degrees, *, view=None):
+        def try_panel_press(motion, minimum_degrees, view):
             if view is None:
                 view = self.opener.observed_open_lid(*motion.head())
             panel_minimum = np.deg2rad(PANEL_RECOVERY_MIN_DEGREES)
@@ -95,6 +95,12 @@ class ServiceWorkbench(BasePolicy):
                         return False, True
                 if motion.finished:
                     return False, True
+            return False, False
+
+        def raise_partly_open_lid(folder, motion, minimum_degrees, *, view=None):
+            ready, finished = try_panel_press(motion, minimum_degrees, view)
+            if ready or finished:
+                return ready, finished
             return open_chamber(folder / "raise_partly_open_lid", allow_open_rim=True,
                                 minimum_degrees=minimum_degrees)
 
@@ -190,6 +196,10 @@ class ServiceWorkbench(BasePolicy):
                 if part_required and not allow_open_rim and partly_open_with_part(motion, minimum_degrees):
                     return raise_partly_open_lid(folder, motion, minimum_degrees)
                 print(f"Opening attempt {attempt + 1} did not leave a clear chamber", flush=True)
+            # The final handle retry can leave a reachable panel in view.
+            # Press it once without restarting the handle retry loop.
+            if part_required and allow_open_rim and pending_panel_view is not None:
+                return try_panel_press(motion, minimum_degrees, pending_panel_view)
             return False, False
 
         def withdraw_opening_wrist(motion, arm=1, *, prepare_extraction=False, panel_recovery_degrees=None):
@@ -264,6 +274,14 @@ class ServiceWorkbench(BasePolicy):
                 if actual[0] <= .25 and actual[2] >= 1.37:
                     rgb, camera = motion.head()
                     view = self.opener.observed_open_lid(rgb, camera)
+                    if (panel_recovery_degrees is not None and view is not None
+                            and view[2] < np.deg2rad(min(77.5, panel_recovery_degrees))):
+                        # Backing away can reveal a falling panel that was
+                        # clipped in the close view. Confirm it against the
+                        # old disk before tucking the arm or turning away.
+                        pending_panel_view = partial_panel_view(motion, panel_recovery_degrees)
+                        if pending_panel_view is not None:
+                            return True
                     if view is not None and view[0][0] < EXTRACTION_START_DISTANCE and view[2] >= np.deg2rad(77.5):
                         # The wrist is already clear. Preserve the close view
                         # while the base backs out to the extraction stance.
@@ -312,9 +330,13 @@ class ServiceWorkbench(BasePolicy):
                 angle = raised_lid_angle(rgb, camera, center, heading, partial=allow_partial, clipped=not allow_partial)
             return angle
 
+        # When the chamber is far to the right, unfolding the right arm can
+        # lose the disk from view. Finish the base turn before handing off.
+        turn_in_place_angle = .22
+
         def extraction_stance(disk, yaw):
             return (EXTRACTION_START_DISTANCE <= disk[0] <= .99 and -.24 <= disk[1] <= .10
-                    and abs(yaw) <= EXTRACTION_START_HEADING)
+                    and -turn_in_place_angle <= yaw <= EXTRACTION_START_HEADING)
 
         def face_open_chamber(motion, *, part_required=True, prior=None, minimum_degrees=60):
             nonlocal extraction_view, access_view, pending_panel_view
@@ -413,7 +435,7 @@ class ServiceWorkbench(BasePolicy):
                     # unfolds. A distant lateral view can disappear in that move.
                     target = Rotation.from_euler("z", yaw).apply([.87, -.08, 0.] if part_required else [1.02, 0., 0.])
                     xy = np.clip(1.5 * (center[:2] - target[:2]), [-.15, -.17], [.08, .17])
-                    if part_required and abs(yaw) > .22:
+                    if part_required and abs(yaw) > turn_in_place_angle:
                         # Keep the chamber in frame while bringing the front
                         # view back. Sideways travel can lose the old disk.
                         xy[:] = 0.

@@ -324,6 +324,10 @@ class LidPushPolicy(BasePolicy):
             motion.action[0, 16:] = [*speed, yaw_rate] if missing == 0 else 0.
             if not motion.hold(10):
                 return None
+            # When only the disk is visible it supplies position but no
+            # heading. Account for the commanded turn over 10 ticks at
+            # 50 Hz so the returning rim can still match the heading prior.
+            previous = center, heading - .20 * float(motion.action[0, 18])
             view = self.panel_dock_measurement(*motion.head(), previous)
             if view is not None:
                 previous = view
@@ -349,16 +353,28 @@ class LidPushPolicy(BasePolicy):
         print(f"Lid panel stance at {expected.round(3)} m and {heading:.3f} rad", flush=True)
 
         chamber = Rotation.from_euler("z", heading)
-        orientation = chamber * Rotation.from_euler("y", np.pi)
-        fingertip_offset = orientation.apply([-.285, 0., 0.])
+        _, joints = read_sensors(motion.observation)
+        indices = motion.calibration.joints
+        turned_shoulder = joints[indices["right_arm_joint1"][0]] > np.pi / 2
+        low_panel = angle <= np.deg2rad(55. if turned_shoulder else 50.)
+        upright_entry = (low_panel and not turned_shoulder
+                         and joints[indices["right_arm_joint4"][0]] > np.pi / 2
+                         and motion.arm_poses()[1, 2] > 1.60)
         forward = chamber.apply([1., 0., 0.])
         hinge = np.r_[expected, 1.122] + chamber.apply([.359, 0., 0.])
-        # A low panel projects farther across the workbench. Push lower so
-        # the near end of the stroke remains in front of the wrist's reach.
-        low_panel = angle < np.deg2rad(50.)
-        height = .20 if low_panel else .32
-        entry_angle = max(np.deg2rad(27.), angle - np.deg2rad(10.)) if low_panel else min(angle, np.deg2rad(84.))
-        reach = height / np.tan(entry_angle)
+        if low_panel:
+            # The near end of a low central push folds the elbow against
+            # its stop. Move outboard and roll the wrist when the shoulder
+            # is already turned past 90 degrees to keep the pitch in range.
+            angles = [-45., 180., 25.] if turned_shoulder else [0., 165., 20.]
+            orientation = chamber * Rotation.from_euler("xyz", angles, degrees=True)
+            hinge += chamber.apply([0., -.12 if upright_entry else -.21, 0.])
+            height, reach = .20, .29
+        else:
+            orientation = chamber * Rotation.from_euler("y", np.pi)
+            height = .32
+            reach = height / np.tan(min(angle, np.deg2rad(84.)))
+        fingertip_offset = orientation.apply([-.285, 0., 0.])
         before = hinge + [0., 0., height] - (reach + .072) * forward - fingertip_offset
         beyond_stop = hinge + [0., 0., height] + LID_STOP_OVERTRAVEL_M * forward - fingertip_offset
         def panel_entry_reached():
@@ -376,10 +392,16 @@ class LidPushPolicy(BasePolicy):
             return (motion.wrist(1, parking, current, 55) and motion.wrist(1, parking, orientation, 65)
                     and motion.wrist(1, before, orientation, 78) and motion.hold(16) and panel_entry_reached())
 
-        if low_panel:
-            # Start with the clearance turn so a falling panel does not
-            # close during an unsuccessful entry and a repeated approach.
-            if not turn_at_clearance():
+        if upright_entry:
+            # The raised fingers would sweep across the top of the lid.
+            # Lower them in front of its edge before pitching underneath.
+            tilted = orientation * Rotation.from_euler("y", -np.pi / 3)
+            if not (motion.wrist(1, [.20, -.42, 1.23], tilted, 85) and motion.hold(10)
+                    and motion.wrist(1, before, orientation, 76) and motion.hold(16) and panel_entry_reached()):
+                return False
+        elif low_panel:
+            if not (motion.wrist(1, before - .045 * forward + [0., 0., .09], orientation, 68)
+                    and motion.wrist(1, before, orientation, 66) and motion.hold(16) and panel_entry_reached()):
                 return False
         else:
             if not (motion.wrist(1, before - .09 * forward + [0., 0., .09], orientation, 64)

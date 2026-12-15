@@ -96,3 +96,32 @@ def test_opening_requires_an_upright_lid_after_wrist_withdrawal(monkeypatch, fin
     monkeypatch.setattr(policy, "opening_observation", observe)
     monkeypatch.setattr("stage1_rgb_push.closed_lid_anchor", lambda *_: None)
     assert policy.observe_opening(StationaryMotion()) is expected
+
+
+def test_panel_dock_tracks_turn_while_only_disk_is_visible(monkeypatch):
+    class TurningMotion:
+        action = np.zeros((1, 19))
+        heading = .264
+        ticks = 0
+
+        def head(self):
+            return None, None
+
+        def hold(self, ticks):
+            self.heading -= ticks * .02 * self.action[0, 18]
+            self.ticks += ticks
+            return True
+
+    motion = TurningMotion()
+    policy = LidPushPolicy.__new__(LidPushPolicy)
+
+    def observe(rgb, camera, previous):
+        assert previous[1] == pytest.approx(motion.heading)
+        if motion.ticks <= 80:
+            return np.array([.75, -.16, .961]), previous[1]
+        return np.array([.49, -.235, .961]), motion.heading
+
+    monkeypatch.setattr(policy, "panel_dock_measurement", observe)
+    dock = policy.dock_for_panel_press(motion, np.array([.78, .05, .961]), motion.heading)
+    assert dock is not None and abs(dock[1]) < .08
+    np.testing.assert_array_equal(motion.action[0, 16:], 0.)

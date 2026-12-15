@@ -7,9 +7,10 @@ import cv2
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from astra.perception.galbot import read_sensors
 from astra.perception.localization import _table
 from stage1_rgb_push import closed_lid_anchor, raised_lid_angle
-from stage2_extract import DISK_Z, find_lifted_disk, find_partial_rim, find_support, fit_circle, open_chamber_anchor
+from stage2_extract import DISK_Z, OUTLINE_RING, find_lifted_disk, find_partial_rim, find_support, fit_circle, open_chamber_anchor
 from stage3_pack import box_center
 from stage4_wipe import TABLE_HEIGHT, TABLE_TO_CHAMBER, front_heading, table_center_from_chamber
 from workcell_motion import WorkcellMotion
@@ -59,6 +60,19 @@ def retry_disk_center(rgb, camera, reference, yaw):
     if outline is not None and np.linalg.norm(outline - reference) <= .035:
         return np.r_[outline, REPLACEMENT_Z]
     return tray_fit
+
+
+def visible_disk_edge(rgb, camera, disk):
+    """Check for a bright inner edge around the 30 cm replacement disk."""
+    points = np.vstack([disk + radius * OUTLINE_RING for radius in (.134, .166)])
+    pixels = camera.project(np.c_[points, np.full(len(points), DISK_Z)])
+    if not np.isfinite(pixels).all():
+        return False
+    x, y = np.rint(pixels).astype(int).T
+    if np.any((x < 0) | (x >= camera.width) | (y < 0) | (y >= camera.height)):
+        return False
+    inner, outer = np.split(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)[y, x].astype(float), 2)
+    return np.mean(inner - outer > 22.) >= .60
 
 
 def consistent_seat_view(samples, disk, center, exposed_support, grip):
@@ -182,6 +196,7 @@ def install_part(env, observation, output, *, refine_seating=True, require_open_
             return motion.wrist(1, target + frame.apply(xyz), frame * Rotation.from_quat(quat), ticks)
 
         reference = target.copy()
+        shoulder_limited = False
         for attempt, bias in enumerate(((0., 0., 0.), (-.018, .018, -.012), (.015, -.018, -.008)), start=1):
             if attempt > 1:
                 # The wrist is clear after the failed lift. Reacquire the
@@ -192,9 +207,21 @@ def install_part(env, observation, output, *, refine_seating=True, require_open_
                 if measured is None or np.linalg.norm(measured[:2] - reference[:2]) > .075:
                     return False
                 target = measured + frame.apply(bias)
+                if shoulder_limited:
+                    # A small change to the pinch cannot free a saturated
+                    # shoulder. Turn the wrist above the aisle before descent.
+                    aisle = [.50, -.45, 1.45]
+                    current = Rotation.from_quat(motion.arm_poses()[1, 3:])
+                    turned = current * Rotation.from_euler("z", -135., degrees=True)
+                    if not (motion.wrist(1, aisle, current, 55)
+                            and motion.wrist(1, aisle, turned, 85) and motion.hold(15)):
+                        return False
+                    trace.append({"tick": motion.tick, "tray_shoulder_recovery": True})
             trace.append({"tick": motion.tick, "replacement_m": target.tolist(), "grasp_attempt": attempt})
             if not all(move_waypoint(*waypoint) for waypoint in TRAY_GRASP):
                 return False
+            _, joints = read_sensors(motion.observation)
+            shoulder_limited = joints[motion.calibration.joints["right_arm_joint1"][0]] < np.deg2rad(-170.)
             motion.action[0, 15] = -1.
             for waypoint in TRAY_LIFT:
                 if not move_waypoint(*waypoint):
@@ -276,6 +303,11 @@ def install_part(env, observation, output, *, refine_seating=True, require_open_
             disk = find_seated_replacement(rgb, camera, center[:2])
             support = find_support(rgb, camera, center[:2])
             exposed_support = support is not None and np.linalg.norm(support - center[:2]) <= .050
+            # A reflection on the part can also fit the smaller support.
+            # Resolve competing circles by checking the outer perimeter,
+            # then require the usual repeated observations and open jaws.
+            if exposed_support and disk is not None and np.linalg.norm(disk - center[:2]) <= .035:
+                exposed_support = not visible_disk_edge(rgb, camera, disk)
             if consistent_seat_view(samples, disk, center[:2], exposed_support, motion.grip()):
                 trace.append({"tick": motion.tick, "verified_replacement_xy_m": disk.tolist()})
                 return True

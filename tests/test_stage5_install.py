@@ -8,6 +8,7 @@ from stage2_extract import RIM_Z
 from stage2_extract import DISK_Z, OUTLINE_RING, find_partial_rim, find_support, open_chamber_anchor
 from stage5_install import (
     REPLACEMENT_Z, consistent_seat_view, find_replacement, find_seated_replacement, retry_disk_center,
+    visible_disk_edge,
 )
 
 
@@ -74,11 +75,13 @@ def test_seated_replacement_fit_rejects_the_bare_support():
     cv2.fillConvexPoly(chamber, np.rint(camera.project(support)).astype(np.int32), (150, 150, 150))
 
     assert find_seated_replacement(chamber, camera, seat) is None
+    assert not visible_disk_edge(chamber, camera, disk)
 
     outline = np.c_[disk + .151 * OUTLINE_RING, np.full(len(OUTLINE_RING), DISK_Z)]
     cv2.fillConvexPoly(chamber, np.rint(camera.project(outline)).astype(np.int32), (175, 175, 175))
 
     np.testing.assert_allclose(find_seated_replacement(chamber, camera, seat), disk, atol=.015)
+    assert visible_disk_edge(chamber, camera, disk)
 
 
 def test_installation_acquires_the_rim_from_an_oblique_view():

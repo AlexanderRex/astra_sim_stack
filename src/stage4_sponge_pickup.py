@@ -36,6 +36,11 @@ def pickup_axis(direction, table_heading):
     return relative
 
 
+def tabletop_pinch_heading(direction):
+    """Resolve the symmetric foam axis again in the stopped robot's frame."""
+    return (direction + np.pi / 2) % np.pi - np.pi / 2
+
+
 def cavity_pinch_height(foam_z, surface_z, *, upright):
     """Choose a pinch height from a stereo center consistent with the cavity floor."""
     # Allow half the foam thickness for camera error at the bottom surface.
@@ -100,6 +105,12 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
     near_lip = False
     tabletop_joint1_limited = False
     tabletop_pregrasp_blocked = False
+
+    def raised_elbow():
+        _, joints = read_sensors(motion.observation)
+        indices = motion.calibration.joints
+        return (joints[indices["right_arm_joint2"][0]] > np.deg2rad(75.)
+                and joints[indices["right_arm_joint3"][0]] > np.deg2rad(110.))
 
     def tuck_arms():
         arms = motion.arm_poses()
@@ -346,7 +357,15 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
     def grasp(center, heading, surface_z, attempt):
         nonlocal tabletop_joint1_limited, tabletop_pregrasp_blocked
         inside_cavity = recover and surface_z > TABLE_HEIGHT + .03
-        wide_table_stance = not inside_cavity and tabletop_pregrasp_blocked and attempt == len(PICKUP_STANCES)
+        final_table_retry = not inside_cavity and attempt == len(PICKUP_STANCES)
+        unwind = not inside_cavity and raised_elbow()
+        reverse_turn = not inside_cavity and (
+            np.cos(heading) < 0. or (tabletop_joint1_limited and abs(heading) < .25)
+        )
+        if not inside_cavity:
+            heading = tabletop_pinch_heading(heading)
+        direct_descent = (final_table_retry and not unwind and not reverse_turn
+                          and (tabletop_pregrasp_blocked or tabletop_joint1_limited))
         side_offset = 0.
         if inside_cavity and recovery_chamber is not None:
             chamber, chamber_heading = recovery_chamber
@@ -399,7 +418,7 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
         jaw_offset = np.array([SPONGE_IN_TOOL[0], 0., 0.]) if upright else SPONGE_IN_TOOL
         contact = center - pinch.apply(jaw_offset) - [0., 0., .004]
         high = contact + [0., 0., .34] if inside_cavity or upright else center + item.apply([-.24, .02, -.34])
-        if wide_table_stance:
+        if direct_descent:
             high = contact + [0., 0., .19]
         pregrasp = contact + [0., 0., .100 if inside_cavity else .070]
         lift = center + item.apply([-.246, .046, -.59])
@@ -474,12 +493,26 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
             shoulder = motion.calibration.joints["right_arm_joint2"][0]
             upper_arm = motion.calibration.joints["right_arm_joint3"][0]
             folded = joints[shoulder] < np.deg2rad(-75.) and joints[upper_arm] > np.deg2rad(125.)
-            if wide_table_stance or tabletop_joint1_limited or folded:
+            if unwind or reverse_turn or direct_descent or tabletop_joint1_limited or folded:
                 # This folded posture drives joint 2 and 3 into their limits
                 # on the diagonal approach. A joint 1 stall needs a forward
                 # clearance pose and a pitch turn to move the elbow outward.
                 wrist = motion.arm_poses()[1]
-                if wide_table_stance:
+                if unwind:
+                    # After a packing correction the elbow can be high on
+                    # the opposite side. Unwind at clearance before aiming
+                    # the fingers down, or joints 3 and 5 lock on descent.
+                    aisle = np.array([.38, -.48, 1.46])
+                    turn = Rotation.from_quat(wrist[3:]) * Rotation.from_euler("z", 175., degrees=True)
+                    trace.append({"tick": motion.tick, "tabletop_elbow_unwind": True})
+                elif reverse_turn:
+                    # Clear the wrist stop before changing ends of the pinch
+                    # or retrying a straight reach at the shoulder limit.
+                    aisle = np.array([.50, -.45, 1.45])
+                    roll = -150. if attempt == 1 else -130.
+                    turn = Rotation.from_quat(wrist[3:]) * Rotation.from_euler("z", roll, degrees=True)
+                    trace.append({"tick": motion.tick, "tabletop_reverse_turn_deg": roll})
+                elif direct_descent:
                     aisle = np.array([.38, -.48, 1.46])
                     turn = pinch
                 elif tabletop_joint1_limited:
@@ -760,9 +793,16 @@ def prepare_sponge(env, observation, output, *, recover=False, chamber_view=None
                           "surface_z_m": surface_z, "view_heading": start[0] - motion.yaw})
         known = start[1][0][:2]
         last_pickup = motion.pose[:2, :2] @ known + motion.pose[:2, 2], start[0], surface_z
-        if not recover and tabletop_pregrasp_blocked and attempt == len(PICKUP_STANCES):
+        if surface_z <= TABLE_HEIGHT + .03 and attempt == len(PICKUP_STANCES) and raised_elbow():
+            stance = (.58, -.23)
+        elif not recover and tabletop_pregrasp_blocked and attempt == len(PICKUP_STANCES):
             stance = (.66, -.38)
             trace.append({"tick": motion.tick, "wider_tabletop_pickup_stance_m": list(stance)})
+        elif tabletop_joint1_limited and surface_z <= TABLE_HEIGHT + .03:
+            # At the shoulder stop the wrist can be centered above the
+            # foam but swing past it on descent. Shorten the reach first.
+            stance = (.56, -.21) if attempt == 2 else (.565, -.20)
+            trace.append({"tick": motion.tick, "shorter_tabletop_reach_m": list(stance)})
         aligned = align_sponge(*start, stance)
         if aligned is None:
             if motion.finished or change_recovery_view:
