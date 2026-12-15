@@ -513,6 +513,22 @@ def test_route_lays_the_black_side_flat_on_every_face_and_strokes_along_it():
         assert np.abs(middle[:2]).max() < .26 and .87 < middle[2] < 1.06
 
 
+def test_on_the_floor_the_sponge_trails_the_hand_back_toward_the_wrist():
+    # Pushed across the fingers, the sponge sticks to the floor and the hand twists it out of the jaws.
+    sponge = HeldSponge()
+    _, route, _ = wipe_route(sponge)
+    _, rotation, center, stroke, *_ = next(entry for entry in route if entry[0] == "floor")
+    wrist, _ = sponge.wrist(center, rotation)
+    back = (wrist - center) * [1., 1., 0.]
+    assert stroke @ back / (np.linalg.norm(stroke) * np.linalg.norm(back)) > np.cos(np.deg2rad(20.))
+    # The sponge stays clear of the support in the middle of the floor and inside the lip of the walls.
+    for point in (center, center + stroke):
+        inward = -point * [1., 1., 0.] / np.hypot(*point[:2])
+        assert np.hypot(*point[:2]) - sponge.reach(rotation, inward) > .15
+        for axis in np.eye(3)[:2]:
+            assert abs(point @ axis) + sponge.reach(rotation, axis) < CAVITY["right"][1] - .025
+
+
 @pytest.mark.parametrize("heading", [0., .7, -2.3])
 def test_steep_pinch_holds_the_middle_of_the_sponge_with_the_tips_off_the_table(heading):
     above, around = STEEP_PINCH.waypoints([.1, -.2], heading)

@@ -100,11 +100,14 @@ CAVITY = {
 # in the chamber: from where a stroke ends it goes on to the next face, through the point half way, while the robot
 # moves on to the next stance. After the last face it comes back from it and goes straight up. The robot stands for
 # the floor much as for the back wall, turned clockwise: that keeps the elbow up over the front wall (see FOREARM_RIMS).
+# On the floor the sponge is drawn back toward the wrist, trailing the hand. Pushed across the fingers, it sticks to
+# the floor under the weight of the arm while the hand tilts over it and presses harder, up to some 200 N, which
+# pries the jaws open and twists the sponge out of them.
 WIPE_ROUTE =((np.array([.437, .021, 1.590]), pointing(11.0, -11.4, 170.9)),
               (("right", pointing(46.5, -54.3, -135.3), (-.145, -.329, 1.017), (.060, 0., 0.), .205, (-.634, -.329, 1.4)),
                ("front", pointing(56.0, 178.4, 178.0), (-.336, -.235, 1.018), (0., .060, 0.), 0., (-.613, -.011, -34.9)),
                ("back", pointing(44.3, -38.6, 131.2), (.328, -.114, .985), (0., .060, 0.), 0., (-.608, -.139, -32.0)),
-               ("floor", pointing(34.0, -103.7, 0.), (-.269, -.107, .790), (.060, 0., 0.), 0., (-.633, -.055, -30.1)),
+               ("floor", pointing(34.0, -103.7, 0.), (-.269, -.107, .790), (0., .060, 0.), 0., (-.633, -.055, -30.1)),
                ("left", pointing(50.4, 61.4, 144.7), (-.204, .329, 1.024), (.060, 0., 0.), .200, (-.705, -.423, 23.5))),
               (((-.206, -.249, 1.023), pointing(65.1, -98.4, -154.5)),
                ((-.027, -.161, 1.022), pointing(31.4, -106.1, 144.0)),
