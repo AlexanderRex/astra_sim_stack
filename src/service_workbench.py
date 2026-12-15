@@ -39,6 +39,7 @@ from stage5_install import (
     wait_over_new_part,
 )
 from stage6_close import PARK_RIGHT, close_lid, close_lid_from_the_side
+import workcell_motion
 from workcell_motion import WorkcellMotion
 
 
@@ -56,6 +57,8 @@ def fast_service(env, observation, report):
     motion = WorkcellMotion(env, observation)
     part, survey = {}, BenchSurvey()
     report["sponge_in_hand"] = False
+    if workcell_motion.TIMELINE:
+        report["timeline"] = motion.timeline
     problem = open_with_both_hands(motion, lambda: lift_out_part(motion, part, blend=True), LEFT_READY, survey=survey)
     report.update(open_problem=problem, part=part)
     if motion.finished or problem is not None or not part.get("held"):

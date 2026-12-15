@@ -10,6 +10,10 @@ base can work at the same time; ``run`` advances several scripted behaviours sid
 ``sweep`` moves arms and base together along one variable, such as the angle of the lid.
 """
 
+import functools
+import os
+import sys
+
 import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
 
@@ -22,6 +26,22 @@ from motion_curves import (
 )
 
 LEFT, RIGHT = 0, 1
+# For finding where the time goes: with this on, every timed behaviour (see _timed) that lasts two ticks or more is
+# recorded in ``timeline`` as [name, calling file:line, first tick, tick after it].
+TIMELINE = False
+
+
+def _timed(method):
+    """Record the span of a behaviour of WorkcellMotion in its ``timeline`` when TIMELINE is on."""
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        behaviour = method(self, *args, **kwargs)
+        if not TIMELINE:
+            return behaviour
+        frame = sys._getframe(1)
+        return self._timing(method.__name__, f"{os.path.basename(frame.f_code.co_filename)}:{frame.f_lineno}",
+                            behaviour)
+    return wrapper
 ARM_LAG = .234          # s, how far an arm trails its commanded pose
 PRESS_SHORT = .006      # m before the expected touch from which a hand that stops is taken to touch
 PRESS_BOOST = .012      # m that a hand stopped short of that may be pushed on, ...
@@ -76,6 +96,7 @@ class WorkcellMotion:
         self.pose = np.eye(3)
         self.lost = 0
         self.tick = 0
+        self.timeline = []
         self.terminated = False
         self.finished = False
         self._wrist_plan = None
@@ -232,6 +253,13 @@ class WorkcellMotion:
                 self._visual_pose = self._visual_pose @ delta
                 self.lost = 0
         return self.lost < 4
+
+    def _timing(self, name, where, behaviour):
+        start = self.tick
+        result = yield from behaviour
+        if self.tick - start >= 2:
+            self.timeline.append([name, where, start, self.tick])
+        return result
 
     def hold(self, ticks, track=False):
         return all(self.step(track=track) for _ in range(ticks))
@@ -397,27 +425,23 @@ class WorkcellMotion:
         self._base_clock = 0.
         return self._base_curve.duration
 
+    @_timed
     def sweep(self, start, end, rate, *, arms, base=None, acceleration=3., final=0., joint_speed=1.2,
-              watch=None, samples=26, stop=None):
+              watch=None, samples=26, stop=None, base_turn=None, base_spin=None):
         """Behaviour: move arms and base along poses given as functions of one variable.
 
         ``arms`` maps an arm to a function that gives its wrist (position, rotation) in the chamber
         frame, ``base`` gives the stance. The variable runs from ``start`` to ``end`` at up to ``rate``
-        per second; it slows down where a joint would have to turn faster than ``joint_speed`` and
-        while a hand in ``watch`` (by default all of them) lags behind. ``stop(value)``, if given, ends
-        it where it is as soon as it comes true. The value of the behaviour is where it ended.
+        per second; it slows down where a joint would have to turn faster than ``joint_speed``, where
+        the robot would have to turn faster than ``base_turn`` (rad/s) or speed its turn up or down
+        faster than ``base_spin`` (rad/s^2), if given, and while a hand in ``watch`` (by default all of
+        them) lags behind. ``stop(value)``, if given, ends it where it is as soon as it comes true. The
+        value of the behaviour is where it ended.
         """
-        points = np.linspace(start, end, samples)
+        points, covered, limit = self.sweep_pace(start, end, rate, arms=arms, base=base, acceleration=acceleration,
+                                                 final=final, joint_speed=joint_speed, samples=samples,
+                                                 base_turn=base_turn, base_spin=base_spin)
         spacing = abs(end - start) / (samples - 1)
-        stances = [self.stance if base is None else np.asarray(base(u), dtype=float) for u in points]
-        limit = np.full(samples, rate, dtype=float)
-        for arm, wrist in arms.items():
-            steps = self._joint_speeds(arm, [pose_matrix(*wrist(u)) for u in points], stances) / spacing
-            limit = np.minimum(limit, joint_speed / np.maximum(steps, 1e-6))
-        limit = rate * _eased(limit / rate)
-        covered = np.abs(points - start)
-        limit = np.minimum(limit, np.sqrt((.2 * rate) ** 2 + 2. * acceleration * covered))
-        limit = np.minimum(limit, np.sqrt(max(final, .2 * rate) ** 2 + 2. * acceleration * covered[::-1]))
         value = {"now": start}
         for arm, wrist in arms.items():
             self.follow(arm, lambda wrist=wrist: pose_matrix(*wrist(value["now"])))
@@ -438,6 +462,35 @@ class WorkcellMotion:
         if base is not None:
             self._base_goal, self._base_source = np.asarray(base(value["now"]), dtype=float), None
         return value["now"]
+
+    def sweep_pace(self, start, end, rate, *, arms, base=None, acceleration=3., final=0., joint_speed=1.2,
+                   samples=26, base_turn=None, base_spin=None):
+        """The points of a sweep (see there), how far along each is and the pace (per second) at most there."""
+        points = np.linspace(start, end, samples)
+        spacing = abs(end - start) / (samples - 1)
+        stances = [self.stance if base is None else np.asarray(base(u), dtype=float) for u in points]
+        limit = np.full(samples, rate, dtype=float)
+        for arm, wrist in arms.items():
+            steps = self._joint_speeds(arm, [pose_matrix(*wrist(u)) for u in points], stances) / spacing
+            limit = np.minimum(limit, joint_speed / np.maximum(steps, 1e-6))
+        if base is not None and (base_turn is not None or base_spin is not None):
+            # The turn of the robot per unit of the variable and its change, the most of them around each point.
+            fine = 8
+            values = np.linspace(start, end, fine * (samples - 1) + 1)
+            heading = np.unwrap([float(base(u)[2]) for u in values])
+            step = spacing / fine
+            turn = np.abs(np.gradient(heading, step))
+            spin = np.abs(np.gradient(np.gradient(heading, step), step))
+            around = [slice(max(0, fine * i - fine), fine * i + fine + 1) for i in range(samples)]
+            if base_turn is not None:
+                limit = np.minimum(limit, base_turn / np.maximum([turn[s].max() for s in around], 1e-9))
+            if base_spin is not None:
+                limit = np.minimum(limit, np.sqrt(base_spin / np.maximum([spin[s].max() for s in around], 1e-9)))
+        limit = rate * _eased(limit / rate)
+        covered = np.abs(points - start)
+        limit = np.minimum(limit, np.sqrt((.2 * rate) ** 2 + 2. * acceleration * covered))
+        limit = np.minimum(limit, np.sqrt(max(final, .2 * rate) ** 2 + 2. * acceleration * covered[::-1]))
+        return points, covered, limit
 
     @property
     def travelling(self):
@@ -483,6 +536,7 @@ class WorkcellMotion:
             if not self.step():
                 return False
 
+    @_timed
     def move(self, arm, waypoints, *, share=1., **options):
         """``send`` as a behaviour that ends when the curve does, or once the arm's reference has covered ``share``
         of it: then a move sent with blend takes over from it without stopping."""
@@ -503,6 +557,7 @@ class WorkcellMotion:
             return 1.
         return min(task.clock / task.curve.duration, 1.)
 
+    @_timed
     def press(self, arm, wrist, force, point, *, distance, seconds, beyond=.03, speed=.025, patience=6.,
               stroke=None, stroke_speed=.15, friction=.5):
         """Behaviour: move the hand along ``force`` until something stops it and press with that force (N).
@@ -568,6 +623,7 @@ class WorkcellMotion:
             longest = max(longest, pressed)
         return DT * longest, track[-1]
 
+    @_timed
     def go(self, x, y, yaw=0., *, tolerance=.012, patience=.5, **options):
         """``travel`` as a behaviour that ends once the base has arrived."""
         self.travel(x, y, yaw, **options)
@@ -575,10 +631,12 @@ class WorkcellMotion:
             yield
         yield from self.until(lambda: self.base_error < tolerance, patience)
 
+    @_timed
     def wait(self, seconds):
         for _ in range(int(round(seconds / DT))):
             yield
 
+    @_timed
     def until(self, condition, timeout):
         """Wait for a condition; the behaviour's value tells whether it came true in time."""
         for _ in range(int(round(timeout / DT))):

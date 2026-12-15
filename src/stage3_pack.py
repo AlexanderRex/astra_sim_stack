@@ -11,7 +11,7 @@ from astra.perception.localization import _table
 from astra.perception.planar_odometry import PlanarOdometry
 from scipy.spatial.transform import Rotation, Slerp
 
-from motion_curves import seen_from, wrist_at
+from motion_curves import FINGER, circling, seen_from, wrist_at
 from stage2_extract import (
     HELD_DISK_CENTER,
     PART_GRASP,
@@ -71,6 +71,23 @@ PINCH_SHIFTS = (0., .015, .025)
 BOX_COST = 3e3
 RESEAT_NEAR_BOX_COST = 500.
 BOX_ARRIVAL_LEAD = .15         # s after the robot that the hand gets over the box, still moving: it then goes on down
+# The box leaves the disk less than 1 cm on each side to lie flat on its floor; one that comes down further off catches
+# the rim and lands tilted, or is pried out of the hand on it. With the fingertips over the box as it was seen, the disk
+# came down 0.8 cm off the middle of the box along x of the chamber frame and 0.4 cm along y (dev runs, against the
+# scorer's box, handle turned 20 deg): BOX_SIGHT_BIAS is how far off the cameras see the box (80 eval episodes),
+# RELEASE_SHORTFALL how far the fingertips are from their target as the disk gets to the rim, and HANG how far from
+# the fingertips the disk hangs, with the handle turned HANG_TURN degrees; it turns with the hand.
+BOX_SIGHT_BIAS = np.array([-.0029, -.0003])
+RELEASE_SHORTFALL = np.array([-.0026, .0008])
+HANG = np.array([-.0024, -.0049])
+HANG_TURN = 20.
+# A disk whose edge has come down on the rim holds the fingertips up, 8-14 mm over the release (a free one lets them
+# come down to it). The hand then takes it round a small circle (see motion_curves.circling) until it comes off the
+# rim, on the side away from it, and lets go of it there. A free disk is let go of at once: taken round the circle, one
+# came to rest against a wall.
+BOX_CIRCLE_RADIUS = .008       # m; 0 for none
+BOX_CIRCLE_SECONDS = .9
+BOX_HELD_UP = .004             # m of the fingertips over the release, at least, of a disk on the rim
 
 
 def box_clearance(waypoints, box):
@@ -110,9 +127,12 @@ def box_cost(clearance):
 
 
 def release_waypoints(box, turn):
-    """Right wrist above the box and at the release, with the handle turned left by ``turn`` degrees."""
+    """Right wrist above the box and at the release, with the handle turned left by ``turn`` degrees: the fingertips
+    over the point that puts the hanging disk on the middle of the box seen at ``box``."""
     rotation = Rotation.from_euler("z", turn, degrees=True) * PART_GRASP
-    return [(wrist_at([*box, z], rotation), rotation) for z in (ABOVE_BOX_TIP_Z, RELEASE_TIP_Z)]
+    hang = Rotation.from_euler("z", turn - HANG_TURN, degrees=True).apply([*HANG, 0.])[:2]
+    tip = np.asarray(box, dtype=float) - BOX_SIGHT_BIAS - RELEASE_SHORTFALL - hang
+    return [(wrist_at([*tip, z], rotation), rotation) for z in (ABOVE_BOX_TIP_Z, RELEASE_TIP_Z)]
 
 
 def closest_stance(heading):
@@ -183,6 +203,17 @@ def place_in_box(motion, outcome, box, turn, *, arm=1):
     above, release = release_waypoints(box, turn)
     yield from motion.move(arm, [release], speed=.8, blend=True)
     yield from motion.until(lambda: motion.arrived(arm, .010, .06), .4)
+    tip = release[0] - FINGER * release[1].as_matrix()[:, 0]
+
+    def held_up():
+        return motion.fingertip(arm)[2] > tip[2] + BOX_HELD_UP
+
+    outcome["held_up_mm"] = round(1000. * (motion.fingertip(arm)[2] - tip[2]), 1)
+    if BOX_CIRCLE_RADIUS > 0. and held_up():
+        circle = circling(tip, release[1], BOX_CIRCLE_RADIUS)
+        end = yield from motion.sweep(0., 1., 1. / BOX_CIRCLE_SECONDS, arms={arm: circle}, stop=lambda u: not held_up())
+        outcome["circled"] = round(float(end), 2)
+        motion.stay(arm)
     outcome["grip"] = motion.grip(arm)
     outcome["placed"] = .15 < outcome["grip"] < PART_HELD_RAD
     motion.grip_to(arm, 1.)
@@ -237,7 +268,8 @@ def pack_and_pick_up_sponge(motion, box, sponge, long_side, *, speed=1.1):
             "sponge_grip_rad": foam.get("grip"), "stance": stance.tolist(), "joint_room_deg": plan["joint_room_deg"],
             "handle_turn_deg": plan["turn"], "sponge_center": np.asarray(pinch, float).tolist(),
             "sponge_seen_at": np.asarray(sponge, float).tolist(), "box_clearance_m": float(plan["box_clearance"]),
-            "sponge_heading_rad": float(plan["grasp"][0]),
+            "sponge_heading_rad": float(plan["grasp"][0]), "part_held_up_mm": part.get("held_up_mm"),
+            "part_circled": part.get("circled"),
             "hand_rolled": bool(plan["grasp"][1]), "turned_on_table": plan["reseat"] is not None}
 
 

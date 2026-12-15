@@ -147,6 +147,11 @@ WIPE_INSET = .055                  # m, between the sponge and a wall on the way
 WIPE_SECONDS = .7                  # pressed still on each face before the stroke; half a second of unbroken contact counts
 WIPE_FORCE = 14.                   # N; the faces push back up to twice as hard, and from some 40 N on the sponge slides
                                    # into the hand, after which the fingertips meet the faces first
+# The scorer counts a face once the sponge has touched it for half a second without a break, and the contact it sees
+# breaks off for a step now and then, the more often the lighter the press: at 5-10 N every few steps (the back wall in
+# a third of the dev runs; once a left-wall press that misjudged what holds the arm up came to 1 N and was only counted
+# late in its stroke). So the walls are pressed harder; the floor, with the arm's weight on it, never broke off.
+WALL_FORCE = 20.                   # N
 WIPE_FRICTION = .5                 # of the force, felt along a stroke
 WIPE_STROKE_SPEED = .12            # m/s at most
 # The floor is wiped across the front wall, and the forearm passes close over it and the left wall. The elbow of the
@@ -163,7 +168,8 @@ FOREARM_SPHERES = {
     4: (((-.001, 0., -.233), .052), ((0., 0., -.203), .060), ((0., 0., -.172), .063), ((0., 0., -.143), .058),
         ((0., 0., -.112), .064), ((0., 0., -.083), .061), ((-.001, 0., -.053), .055), ((0., 0., -.020), .054),
         ((0., 0., .007), .056), ((-.003, -.004, .028), .048))}
-FLOOR_ARM_ROOM = .020                             # m from the walls that the forearm needs over the floor (as above)
+FLOOR_ARM_ROOM = .028                             # m from the walls that the forearm needs over the floor (as above);
+                                                  # with .020 it came to rest on the front wall once in 100 episodes
 FLOOR_TURNS = np.deg2rad([4., 8., 12.])           # clockwise turns of the robot to try for it, smallest first
 FLOOR_JOINT_ROOM = np.deg2rad(6.)                 # that a turn has to leave the joints (see WorkcellMotion.rehearse)
 
@@ -495,7 +501,8 @@ def wipe_face(motion, report, sponge, face, rotation, center, stroke, *, arm=0):
     """Behaviour: lay the black side of the held sponge on a face, where ``center`` just touches it, and wipe along it."""
     start = sponge.near(face, rotation, center)
     yield from motion.move(arm, [start], speed=.5)
-    contact, depth = yield from motion.press(arm, start, WIPE_FORCE * CAVITY[face][0], sponge.center, distance=WIPE_RETREAT,
+    force = WIPE_FORCE if face == "floor" else WALL_FORCE
+    contact, depth = yield from motion.press(arm, start, force * CAVITY[face][0], sponge.center, distance=WIPE_RETREAT,
                                              seconds=WIPE_SECONDS, stroke=stroke, stroke_speed=WIPE_STROKE_SPEED,
                                              friction=WIPE_FRICTION)
     report[face] = {"contact_s": round(contact, 2), "depth_m": round(depth - WIPE_RETREAT, 4),

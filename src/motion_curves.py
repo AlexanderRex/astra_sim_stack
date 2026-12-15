@@ -86,6 +86,27 @@ def smooth(value, start, end):
     return float(u * u * (3. - 2. * u))
 
 
+CIRCLE_LEAD = .25                       # of a turn, on the spiral out to a circle and on the one back in
+CIRCLE_DOWN = CIRCLE_LEAD / (1. + 2. * CIRCLE_LEAD)     # of the way along a circling, where it has come down
+
+
+def circling(tip, rotation, radius, *, drop=0., lead=CIRCLE_LEAD):
+    """Wrist (position, rotation) as a function of one variable from 0 to 1 that takes the fingertips (see wrist_at)
+    from ``tip`` once round a level circle of ``radius`` about it and back, from rest to rest: out to the circle on a
+    spiral over the first ``lead`` of a turn, all the way round it and in again over another ``lead``. On the way out
+    they also go down by ``drop`` and stay that low."""
+    tip, turns = np.asarray(tip, dtype=float), 1. + 2. * lead
+
+    def wrist(u):
+        turn = turns * float(u)
+        out = smooth(turn, 0., lead) * (1. - smooth(turn, 1. + lead, turns))
+        angle = 2. * np.pi * turn
+        point = tip + [radius * out * np.cos(angle), radius * out * np.sin(angle), -drop * smooth(turn, 0., lead)]
+        return wrist_at(point, rotation), rotation
+
+    return wrist
+
+
 class ArmKinematics:
     """Forward kinematics and Jacobian of one arm for a fixed torso posture."""
 

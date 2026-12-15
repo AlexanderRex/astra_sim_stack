@@ -8,7 +8,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from astra.perception.localization import _table
-from motion_curves import pose_matrix, rounded_curve, seen_from, smooth, wrap, wrist_at
+from motion_curves import circling, pose_matrix, rounded_curve, seen_from, smooth, wrap, wrist_at
 from stage1_rgb_push import closed_lid_anchor, raised_lid_angle
 from stage2_extract import (
     HANDLE_TIP_Z,
@@ -119,6 +119,9 @@ CARRY_CORNER = (.07, .09)          # m; the hand turns from rising to crossing t
 CARRY_SHARES = (.25, .5, .75)      # see rounded_curve: round the corners off widely
 CARRY_RATE = .6                    # of the way per second at most
 CARRY_JOINT_SPEED = 1.3            # rad/s
+# The robot turns no faster than that (rad/s) and speeds its turn up or down no faster than that (rad/s^2), as on its
+# own moves (see BaseCurve): pushed harder it falls behind, and the arm, making up for it, swings the part about.
+CARRY_BASE_TURN, CARRY_BASE_SPIN = .9, 2.5
 # Once the part is out of its box the robot turns to the heading it installs from, early on the way and a little
 # past it and back. Turning along with the whole way, as it goes there, the arm winds up on the way up and the
 # wrist runs into its joint limit at speed: the jolt can shake the part loose. The turn is done at the first share of
@@ -230,7 +233,8 @@ def take_new_part(motion, outcome, tray, turn, *, stance=None, clear=None):
 
         # Not slowing down toward the end of the way: the hand does so along it (see CARRY_SINK).
         end = yield from motion.sweep(0., 1., CARRY_RATE, arms={1: wrist}, base=base, joint_speed=CARRY_JOINT_SPEED,
-                                      final=CARRY_RATE, stop=slipped)
+                                      final=CARRY_RATE, stop=slipped, base_turn=CARRY_BASE_TURN,
+                                      base_spin=CARRY_BASE_SPIN)
         motion.stay(1)
         if end >= 1.:
             outcome["carried"] = True
@@ -260,6 +264,15 @@ SEAT_TIP_Z = HANDLE_TIP_Z + .004   # fingertips on the handle of a part resting 
 # up the handle until the part tips over.
 SET_DOWN_TIP_Z = SEAT_TIP_Z + .019
 SET_DOWN_BLEND_SHARE = .93     # of the fast way down after which the slow last bit takes over, at about its speed
+# The hole of the part leaves its post 3-5 mm all round, and the part comes down some 4 mm (sd, each way) off it: more
+# than 4-5 mm off it sat on top of the post, tilted. Before it lets go, the hand takes the part once round a small
+# circle, a little lower than where it set it down (see motion_curves.circling): where the hole comes over the post,
+# the part goes down over it. The circle covers parts up to some 12 mm off; the part moves about half as far as the
+# hand where it drags on the post top. (Stopping the circle where the fingertips come down let go of parts that had
+# only tipped off the post top.)
+SEAT_CIRCLE_RADIUS = .008      # m; 0 for none
+SEAT_CIRCLE_DROP = .008        # m
+SEAT_CIRCLE_SECONDS = .9
 SINKING_SPEED = .03            # m/s down, at least, of a hand that comes over the support to go on down
 SINKING_STANCE_ERROR = .03     # m (+ .4 m/rad of heading), at most, of the robot from where it sets the part in then
 
@@ -286,6 +299,10 @@ def install_new_part(motion, outcome, *, stance=INSTALL_STANCE_IN_CHAMBER, over=
                            share=SET_DOWN_BLEND_SHARE, blend=sinking)
     yield from motion.move(1, [(wrist_at([0., 0., SET_DOWN_TIP_Z], rotation), rotation)], speed=.12, blend=True)
     yield from motion.until(lambda: motion.arrived(1, .004, .05), .6)
+    if SEAT_CIRCLE_RADIUS > 0.:
+        yield from motion.sweep(0., 1., 1. / SEAT_CIRCLE_SECONDS, arms={1: circling(
+            [0., 0., SET_DOWN_TIP_Z], rotation, SEAT_CIRCLE_RADIUS, drop=SEAT_CIRCLE_DROP)})
+        motion.stay(1)
     outcome["grip"] = motion.grip(1)
     motion.grip_to(1, 1.)
     motion.carry(1, False)

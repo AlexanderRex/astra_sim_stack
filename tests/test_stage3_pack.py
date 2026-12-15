@@ -8,9 +8,11 @@ from scipy.spatial.transform import Rotation
 from astra.perception.galbot import GalbotCalibration
 from stage2_extract import RIM_Z
 from stage2_extract import open_chamber_anchor
+from motion_curves import FINGER
+from stage2_extract import PART_GRASP
 from stage3_pack import (
-    BOX_HALF_WIDTH, BOX_RIM_Z, SPONGE_BOX_CLEARANCE, box_center, box_clearance, box_content_change, packed_disk_pose,
-    packed_handle, sponge_grasps,
+    BOX_HALF_WIDTH, BOX_RIM_Z, BOX_SIGHT_BIAS, HANG, RELEASE_SHORTFALL, SPONGE_BOX_CLEARANCE, box_center, box_clearance,
+    box_content_change, packed_disk_pose, packed_handle, release_waypoints, sponge_grasps,
 )
 from stage4_sponge_pickup import pinch_waypoints
 
@@ -35,6 +37,24 @@ def test_the_sponge_is_taken_so_that_the_open_hand_keeps_clear_of_the_packing_bo
     for grasp in sponge_grasps(sponge + [0., .10], long_side, box):
         assert grasp[0] in (0., 8.)
     np.testing.assert_allclose(sponge_grasps(sponge + [0., .10], long_side, box)[1][4], sponge + [0., .10])
+
+
+def test_the_hand_lets_go_of_the_disk_where_it_comes_down_on_the_middle_of_the_box():
+    # With the fingertips over the box as the cameras saw it, the disk came down 0.8 cm short of the middle of the box
+    # along x and 0.4 cm along y, with the handle turned 20 degrees: the hand goes that much further.
+    box = np.array([-.20, -1.20])
+    for turn in (20., -40.):
+        rotation = Rotation.from_euler("z", turn, degrees=True) * PART_GRASP
+        tips = [wrist - FINGER * rotation.as_matrix()[:, 0] for wrist, _ in release_waypoints(box, turn)]
+        # Straight down from over the box to the release.
+        np.testing.assert_allclose(tips[0][:2], tips[1][:2], atol=1e-12)
+        hang = Rotation.from_euler("z", turn - 20., degrees=True).apply([*HANG, 0.])[:2]
+        np.testing.assert_allclose(tips[1][:2] + hang + RELEASE_SHORTFALL + BOX_SIGHT_BIAS, box, atol=1e-12)
+        if turn == 20.:
+            np.testing.assert_allclose(tips[1][:2] - box, [.0079, .0044], atol=1e-9)
+        else:
+            # Where the disk hangs from the fingertips turns with the hand.
+            assert np.linalg.norm(tips[1][:2] - box - [.0079, .0044]) > .004
 
 
 def test_rim_fit_corrects_the_prior():
