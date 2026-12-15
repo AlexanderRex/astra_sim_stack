@@ -57,6 +57,11 @@ ENTRY_TIP = np.array([-.187, PUSH_Y, 1.258])     # ... and inside, below the ris
 CARRY = (((.332, .292, 1.295), .999), ((.379, -.283, 1.341), .762))
 RIGHT_OUT_EARLY = 2.5                     # s before the base arrives (or as it sets off): the right hand goes out over the handle
 OVER_HANDLE = .12                         # m above the place beside the handle, until the base is nearly there
+# With the left hand up to carry, the left elbow is 7 cm ahead of the base and 44 cm to its left, 1.10 m high: below
+# the chamber's rim. From a start close to the chamber it catches on the chamber's front right corner (x -.365,
+# y -.35) as the base drives past, and the robot climbs up the chamber and spins. The base backs straight off first.
+LEFT_ELBOW = np.array([.070, .444])       # m in the base frame, hand up to carry
+ELBOW_CLEAR_X = -.48                      # the elbow passes the corner behind this line, 4 cm clear of touching it
 
 
 def lid_point(angle, radius, above, y):
@@ -212,6 +217,15 @@ def closed_lid_anchor(rgb, camera, *, require_panel=True):
     return None if best is None or best[0] < .40 else best[1:]
 
 
+def backing_off(stance):
+    """Stance straight back from ``stance`` (x, y, yaw), and turned square to the chamber, from which the left elbow
+    passes in front of the chamber's front right corner; None if it does from ``stance``."""
+    x, y, yaw = stance
+    if x + LEFT_ELBOW[0] * np.cos(yaw) - LEFT_ELBOW[1] * np.sin(yaw) <= ELBOW_CLEAR_X:
+        return None
+    return np.array([min(x, ELBOW_CLEAR_X - LEFT_ELBOW[0]), y, 0.])
+
+
 def open_with_both_hands(motion, right_hand_next=None, left_hand_next=(), *, survey=None,
                          lift_rate=.9, push_rate=1.1):
     """Raise the lid by its right handle, hand it to the left arm and push it to its stop.
@@ -242,6 +256,13 @@ def open_with_both_hands(motion, right_hand_next=None, left_hand_next=(), *, sur
             lid["problem"] = "chamber_not_visible"
             return
         yield from motion.wait(.2)
+        back = backing_off(motion.stance)
+        if back is not None:
+            print(f"Lid opening: backing off {motion.stance[0] - back[0]:.3f} m and turning "
+                  f"{np.degrees(-motion.stance[2]):.1f} deg before driving past the chamber")
+            motion.travel(*back, speed=1., acceleration=2.)
+            # It drives on to the left still moving back, nearly there.
+            yield from motion.until(lambda: motion.travel_left < .12, 2.)
         motion.travel(*LIFT_STANCE, speed=1., acceleration=2.)
         # The base drives to the left past the handle. Sent out to the right only at the end, the right hand would
         # be carried past the handle and come back: it goes out early, high over the lid, and comes down at the end.

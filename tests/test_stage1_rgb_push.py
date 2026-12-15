@@ -4,7 +4,37 @@ import pytest
 from astra.perception.galbot import JOINT_DEFAULT_POS
 
 from astra.perception.galbot import GalbotCalibration
-from stage1_rgb_push import LidPushPolicy, closed_lid_anchor, planar_rotation, raised_lid_angle
+from stage1_rgb_push import (
+    LEFT_ELBOW, LIFT_STANCE, LidPushPolicy, backing_off, closed_lid_anchor, planar_rotation, raised_lid_angle,
+)
+
+
+def _elbow_x(stance):
+    x, _, yaw = stance
+    return x + LEFT_ELBOW[0] * np.cos(yaw) - LEFT_ELBOW[1] * np.sin(yaw)
+
+
+def test_the_base_backs_off_first_where_the_left_elbow_would_catch_on_the_chamber():
+    # Its surface touches the chamber's front right corner (x -.365) with its center 7.5 cm in front of it.
+    touching = -.365 - .075
+    # From the nominal start the base drives straight to the handle.
+    assert backing_off((-.602, -.922, 0.)) is None
+    # The eval start that failed: 13 cm closer than nominal, turned 6.7 degrees to the right.
+    start = np.array([-.471, -.849, np.deg2rad(-6.71)])
+    assert _elbow_x(start) > touching
+    back = backing_off(start)
+    assert back[0] < start[0] and back[1] == start[1] and back[2] == 0.
+    assert _elbow_x(back) < touching - .035
+    # Over the start range of the eval (10 cm, 10 degrees, and 15 cm in local runs) the base never moves towards the
+    # chamber first, and drives on to the handle with the elbow clear of the corner.
+    for x in np.linspace(-.752, -.452, 13):
+        for yaw in np.deg2rad(np.linspace(-10., 10., 9)):
+            stance = np.array([x, -.922, yaw])
+            back = backing_off(stance)
+            first = stance if back is None else back
+            assert first[0] <= x
+            assert _elbow_x(first) < touching - .035
+            assert first[0] > LIFT_STANCE[0]
 
 
 @pytest.mark.parametrize("roof_value", [58, 201, 252])
