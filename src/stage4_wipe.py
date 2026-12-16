@@ -146,7 +146,7 @@ ENTRY_JOINT_SPEED = 1.4            # rad/s; the forearm turns half a turn on the
 ENTRY_DIRECT_ROOM = 5.             # deg of joint room that the way in straight to the hub has to keep to be taken
 WIPE_RETREAT = .022                # m, between the sponge and a face before and after it is wiped
 WIPE_INSET = .055                  # m, between the sponge and a wall on the way down; the lip reaches 2.5 cm in
-WIPE_SECONDS = .3                  # pressed still on each face before the stroke; half a second of unbroken contact counts
+WIPE_SECONDS = .5                  # pressed still on each wall before the stroke; half a second of unbroken contact counts
 FLOOR_WIPE_SECONDS = .7            # on the floor, where a stroke set off early lifted the sponge off it
 WIPE_FORCE = 14.                   # N; the faces push back up to twice as hard, and from some 40 N on the sponge slides
                                    # into the hand, after which the fingertips meet the faces first
@@ -156,7 +156,11 @@ WIPE_FORCE = 14.                   # N; the faces push back up to twice as hard,
 # late in its stroke). So the walls are pressed harder; the floor, with the arm's weight on it, never broke off.
 WALL_FORCE = 20.                   # N
 WIPE_FRICTION = .5                 # of the force, felt along a stroke
-WIPE_STROKE_SPEED = .15            # m/s at most
+WIPE_STROKE_SPEED = .15            # m/s at most, on the floor
+# On the walls the sponge bounces off as the force builds (9% of wall presses, within .4 s of the touch) and the
+# contact breaks late in some strokes (4%); a 6 cm stroke at .15 m/s keeps it for only some .55 s. A longer hold
+# and a slower stroke leave the unbroken half second the scorer needs well clear of both.
+WALL_STROKE_SPEED = .12            # m/s at most
 # The floor is wiped across the front wall, and the forearm passes close over it and the left wall. The elbow of the
 # arm hangs lower than planned, more so the longer the hand presses (the arm's controller leaves it where its weight
 # takes it), and on its way down to the floor the forearm can come to rest on the walls with the sponge still off the
@@ -506,7 +510,7 @@ def wipe_face(motion, report, sponge, face, rotation, center, stroke, *, arm=0, 
     yield from motion.move(arm, [start], speed=.5)
     force = WIPE_FORCE if face == "floor" else WALL_FORCE
     contact, depth = yield from motion.press(arm, start, force * CAVITY[face][0], sponge.center, distance=WIPE_RETREAT,
-                                             seconds=FLOOR_WIPE_SECONDS if face == "floor" else WIPE_SECONDS, stroke=stroke, stroke_speed=WIPE_STROKE_SPEED,
+                                             seconds=FLOOR_WIPE_SECONDS if face == "floor" else WIPE_SECONDS, stroke=stroke, stroke_speed=WIPE_STROKE_SPEED if face == "floor" else WALL_STROKE_SPEED,
                                              friction=WIPE_FRICTION, on_pressed=on_pressed)
     report[face] = {"contact_s": round(contact, 2), "depth_m": round(depth - WIPE_RETREAT, 4),
                     "grip_rad": round(motion.grip(arm), 3)}
