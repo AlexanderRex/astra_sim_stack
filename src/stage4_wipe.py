@@ -11,7 +11,7 @@ from scipy.spatial.transform import Rotation, Slerp
 from astra.perception.galbot import GalbotCalibration, array, read_sensors
 from astra.perception.localization import _mask_at, _table, _table_masks
 from astra.perception.planar_odometry import PlanarOdometry
-from motion_curves import planar_matrix, pointing, pointing_down, rounded_curve, seen_from, smooth, wrap, wrist_at
+from motion_curves import invert, planar_matrix, pointing, pose_matrix, pointing_down, rounded_curve, seen_from, smooth, wrap, wrist_at
 from stage2_extract import DISK_Z, find_partial_rim, find_support, open_chamber_anchor
 
 
@@ -143,9 +143,11 @@ ABOVE_RIM = 1.16                   # m, height at which a held object passes ove
 ENTRY_DROPS = (.25, .30)           # m, of the poses on the way to the table and of the hub
 ENTRY_RATE = .5                    # of the way in per second at most
 ENTRY_JOINT_SPEED = 1.4            # rad/s; the forearm turns half a turn on the way in
+ENTRY_DIRECT_ROOM = 5.             # deg of joint room that the way in straight to the hub has to keep to be taken
 WIPE_RETREAT = .022                # m, between the sponge and a face before and after it is wiped
 WIPE_INSET = .055                  # m, between the sponge and a wall on the way down; the lip reaches 2.5 cm in
-WIPE_SECONDS = .7                  # pressed still on each face before the stroke; half a second of unbroken contact counts
+WIPE_SECONDS = .3                  # pressed still on each face before the stroke; half a second of unbroken contact counts
+FLOOR_WIPE_SECONDS = .7            # on the floor, where a stroke set off early lifted the sponge off it
 WIPE_FORCE = 14.                   # N; the faces push back up to twice as hard, and from some 40 N on the sponge slides
                                    # into the hand, after which the fingertips meet the faces first
 # The scorer counts a face once the sponge has touched it for half a second without a break, and the contact it sees
@@ -498,14 +500,14 @@ class HeldSponge:
         return float((wrist @ np.r_[self.center, 1.])[2] - turned)
 
 
-def wipe_face(motion, report, sponge, face, rotation, center, stroke, *, arm=0):
+def wipe_face(motion, report, sponge, face, rotation, center, stroke, *, arm=0, on_pressed=None):
     """Behaviour: lay the black side of the held sponge on a face, where ``center`` just touches it, and wipe along it."""
     start = sponge.near(face, rotation, center)
     yield from motion.move(arm, [start], speed=.5)
     force = WIPE_FORCE if face == "floor" else WALL_FORCE
     contact, depth = yield from motion.press(arm, start, force * CAVITY[face][0], sponge.center, distance=WIPE_RETREAT,
-                                             seconds=WIPE_SECONDS, stroke=stroke, stroke_speed=WIPE_STROKE_SPEED,
-                                             friction=WIPE_FRICTION)
+                                             seconds=FLOOR_WIPE_SECONDS if face == "floor" else WIPE_SECONDS, stroke=stroke, stroke_speed=WIPE_STROKE_SPEED,
+                                             friction=WIPE_FRICTION, on_pressed=on_pressed)
     report[face] = {"contact_s": round(contact, 2), "depth_m": round(depth - WIPE_RETREAT, 4),
                     "grip_rad": round(motion.grip(arm), 3)}
 
@@ -520,6 +522,35 @@ def forearm_room(frames):
             for low, high in FOREARM_RIMS:
                 room = min(room, float(np.linalg.norm(np.maximum(low - point, 0.) + np.maximum(point - high, 0.))) - radius)
     return room
+
+
+# The tops of the front, left and right walls, and spheres about the wrist and the held sponge, for the way in:
+# straight to the hub from some starts the arm came down on the front right corner of the chamber and hung there.
+ENTRY_RIMS = FOREARM_RIMS + ((np.array([-.372, -.372, 1.094]), np.array([.372, -.326, 1.12])),)
+ENTRY_DIRECT_GAP = .03
+
+
+def entry_gap(motion, poses, stances):
+    """Least gap (m) between the left forearm, wrist or held sponge and the tops of the chamber walls on a way through
+    wrist ``poses`` (chamber frame) with the robot at ``stances``, the joints followed from where they are."""
+    kinematics = motion._arm_kinematics(0)
+    angles = np.asarray(read_sensors(motion.observation)[1][kinematics.index], dtype=float)
+    path = kinematics.follow(angles, [planar_matrix(invert(np.asarray(st, dtype=float))) @ pose
+                                      for st, pose in zip(stances, poses)])[1:]
+    gap = np.inf
+    for joints, stance, pose in zip(path, stances, poses):
+        if max(abs(sponge[0]) for sponge in [pose[:3, :3] @ np.asarray(SPONGE_IN_HAND[0][0]) + pose[:3, 3]]) < 0 or \
+                max(abs((pose[:3, :3] @ np.asarray(SPONGE_IN_HAND[0][0]) + pose[:3, 3])[:2])) < .33:
+            continue           # the sponge over the cavity: on its way down to the face, along the wall
+        frames = motion.link_frames(0, joints, stance)
+        points = [(frames[index][:3, :3] @ center + frames[index][:3, 3], radius)
+                  for index, spheres in FOREARM_SPHERES.items() for center, radius in spheres]
+        points.append((frames[-1][:3, 3], .06))
+        points.append((pose[:3, :3] @ np.asarray(SPONGE_IN_HAND[0][0]) + pose[:3, 3], .055))
+        for point, radius in points:
+            for low, high in ENTRY_RIMS:
+                gap = min(gap, float(np.linalg.norm(np.maximum(low - point, 0.) + np.maximum(point - high, 0.))) - radius)
+    return gap
 
 
 def lift_forearm(motion, report, stance):
@@ -596,7 +627,7 @@ def _between(a, b, u):
 
 
 def wipe_with_left_hand(motion, *, on_the_way=(), right_hand=None, take_along=None, after_wiping=None, route=None,
-                        park=None):
+                        park=None, before_wiped=None):
     """Wipe the five faces of the open chamber with the black side of the sponge in the left hand.
 
     ``on_the_way`` are base-frame wrist poses for the left arm before the one above the chamber. ``right_hand``
@@ -608,7 +639,7 @@ def wipe_with_left_hand(motion, *, on_the_way=(), right_hand=None, take_along=No
     chamber over the last face and goes on to ``park`` (a base-frame wrist pose) if it is given, else to the hub.
     Returns what was felt at each face and ``sponge_lost`` if the hand came up empty.
     """
-    report, flags = {"sponge_lost": False}, {"right_done": right_hand is None, "wiped": False}
+    report, flags = {"sponge_lost": False}, {"right_done": right_hand is None, "wiped": False, "last_stance": False}
     sponge = HeldSponge()
     hub, route, ways = wipe_route(sponge, route)
     last = len(route) - 1
@@ -638,7 +669,24 @@ def wipe_with_left_hand(motion, *, on_the_way=(), right_hand=None, take_along=No
         low = [(position - [0., 0., ENTRY_DROPS[0]], turn) for position, turn in on_the_way]
         low.append((hub[0] - [0., 0., ENTRY_DROPS[1]], hub[1]))
         start = motion.reference(0, "base")
-        wrist, base = entry_way((start[:3, 3], Rotation.from_matrix(start[:3, :3])), motion.stance, low, route[0])
+        start = (start[:3, 3], Rotation.from_matrix(start[:3, :3]))
+        wrist, base = entry_way(start, motion.stance, low, route[0])
+        if ENTRY_DIRECT_ROOM is not None and len(low) > 1:
+            # Straight to the hub when the arm keeps enough room that way: shorter, but from some starts it runs
+            # joints into their limits (dev runs).
+            direct = entry_way(start, motion.stance, low[-1:], route[0])
+            rooms, gaps = [], []
+            for option in ((wrist, base), direct):
+                u = np.linspace(0., 1., 41)
+                poses, stances = [pose_matrix(*option[0](v)) for v in u], [option[1](v) for v in u]
+                rooms.append(np.rad2deg(motion.rehearse_way(0, poses, stances)[0]))
+                gaps.append(entry_gap(motion, poses, stances))
+            report["entry_room_deg"] = [round(float(r), 1) for r in rooms]
+            report["entry_gap_m"] = [round(float(g), 3) for g in gaps]
+            take = rooms[1] >= ENTRY_DIRECT_ROOM and gaps[1] >= ENTRY_DIRECT_GAP
+            if take:
+                wrist, base = direct
+            report["entry_direct"] = bool(take)
         yield from motion.sweep(0., 1., ENTRY_RATE, arms={0: wrist}, base=base, joint_speed=ENTRY_JOINT_SPEED)
         motion.stay(0)
         # Some hands keep a few degrees off the turn asked of them (see press).
@@ -651,11 +699,13 @@ def wipe_with_left_hand(motion, *, on_the_way=(), right_hand=None, take_along=No
                 yield from motion.until(clear, 3.)
                 return
             yield from motion.until(lambda: motion.standing_at(stance), 1.)
+            flags["last_stance"] = number == last
             if face == "floor":
                 yield from motion.until(lambda: motion.arrived(0, .01, .08), .3)
                 # The way on to the next face sets off from where the robot ends up turned.
                 stance = yield from lift_forearm(motion, report, stance)
-            yield from wipe_face(motion, report, sponge, face, rotation, center, stroke)
+            pressed = (lambda: flags.update(wiped=True)) if number == last else None
+            yield from wipe_face(motion, report, sponge, face, rotation, center, stroke, on_pressed=pressed)
             flags["wiped"] = number == last
             holding()
             # Off the face where the stroke ended, without sliding back along it.
@@ -687,6 +737,10 @@ def wipe_with_left_hand(motion, *, on_the_way=(), right_hand=None, take_along=No
             yield from right_hand(route[0][-1])
         flags["right_done"] = True
         if after_wiping is not None:
+            if before_wiped is not None:
+                yield from motion.until(lambda: flags["last_stance"] or flags["wiped"], 90.)
+                if not flags["wiped"]:
+                    yield from before_wiped()
             yield from motion.until(lambda: flags["wiped"], 90.)
             yield from after_wiping(clear)
 

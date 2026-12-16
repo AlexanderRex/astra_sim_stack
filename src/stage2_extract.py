@@ -316,7 +316,7 @@ def close_on_handle(motion, arm):
 
 
 def lift_out_part(motion, outcome, *, arm=1, center=(0., 0.), tip_z=HANDLE_TIP_Z, rotation=PART_GRASP,
-                  approach=.135, rise=.32, attempts=3, blend=False):
+                  approach=.135, rise=.32, attempts=3, blend=False, first_approach=None):
     """Behaviour: pinch the handle of a part from above and lift the part straight up by ``rise``; with ``rise`` None,
     end as soon as the fingers close on the handle. With ``blend`` it ends near the top of the rise, the hand still
     going up, for a move sent with blend to carry the part on without stopping.
@@ -326,7 +326,8 @@ def lift_out_part(motion, outcome, *, arm=1, center=(0., 0.), tip_z=HANDLE_TIP_Z
     motion.grip_to(arm, 1.)
     for attempt in range(attempts):
         x, y = np.asarray(center) + (0., .006 * (-1) ** attempt * (attempt > 0))
-        yield from motion.move(arm, [(wrist_at([x, y, tip_z + approach], rotation), rotation)], speed=.9,
+        high = approach if attempt or first_approach is None else first_approach
+        yield from motion.move(arm, [(wrist_at([x, y, tip_z + high], rotation), rotation)], speed=.9,
                                joint_speed=ABOVE_JOINT_SPEED)
         yield from motion.move(arm, [(wrist_at([x, y, tip_z], rotation), rotation)], speed=.5)
         yield from motion.until(lambda: motion.arrived(arm, .006, .05), .5)

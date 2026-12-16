@@ -29,20 +29,25 @@ from stage2_extract import (
 )
 from stage3_pack import pack_and_pick_up_sponge, pack_part
 from stage4_sponge_pickup import LEFT_READY, SPONGE_PARK, put_back_sponge, wipe_from_table
-from stage4_wipe import TABLE_HEIGHT, find_wipe_chamber, table_chamber_estimate, wipe_with_left_hand
+from stage4_wipe import SPONGE_IN_HAND, TABLE_HEIGHT, find_wipe_chamber, table_chamber_estimate, wipe_with_left_hand
 from stage5_install import (
     INSTALL_STANCE_IN_CHAMBER,
     install_new_part,
     install_part,
     reach_over_new_part,
+    lower_around_new_part,
     take_new_part,
+    TAKE_TURNS,
     wait_over_new_part,
 )
-from stage6_close import PARK_RIGHT, close_lid, close_lid_from_the_side, head_for_the_side
+from stage6_close import PARK_RIGHT, close_lid, close_lid_from_the_side, head_for_the_side, side_stance
+from motion_curves import pointing, seen_from, wrap
 import workcell_motion
 from workcell_motion import WorkcellMotion
 
 
+ENTRY_VIA_READY = True       # the sponge goes in through the lowered left ready pose
+LOWER_DURING_WIPE = True     # right hand down around the new part's handle during the last face
 NEW_PART_BOX = np.array([-.184, -.532])    # chamber frame: where the box of the new part stands when it is not seen
 
 
@@ -87,13 +92,18 @@ def fast_service(env, observation, report):
         # Out of its box and on over the support while the robot goes there, once the sponge is out of the chamber,
         # and on down to set it in without stopping over the support.
         carried["over"] = yield from take_new_part(motion, new, tray, turn["now"], stance=INSTALL_STANCE_IN_CHAMBER,
-                                                   clear=clear)
+                                                   clear=clear, lowered=turn.get("lowered", False))
         if carried["over"] is not None:
             yield from install_new_part(motion, placed, stance=INSTALL_STANCE_IN_CHAMBER, over=carried["over"],
                                         leave=lambda: head_for_the_side(motion))
 
-    felt = wipe_with_left_hand(motion, on_the_way=LEFT_READY[-1:], right_hand=reach, take_along=along,
-                               after_wiping=take, park=SPONGE_PARK)
+    def lower():
+        if LOWER_DURING_WIPE and turn.get("now") in TAKE_TURNS:
+            yield from lower_around_new_part(motion, tray, turn["now"])
+            turn["lowered"] = True
+
+    felt = wipe_with_left_hand(motion, on_the_way=LEFT_READY[-1:] if ENTRY_VIA_READY else (), right_hand=reach, take_along=along,
+                               after_wiping=take, park=SPONGE_PARK, before_wiped=lower)
     report.update(wipe=felt, new_part=new, new_part_box=np.asarray(tray).tolist())
     report["sponge_in_hand"] = not felt["sponge_lost"]
     if motion.finished or not new.get("held"):
@@ -107,8 +117,13 @@ def fast_service(env, observation, report):
     if motion.finished:
         return 7, motion
     closed = {}
-    motion.run(close_lid_from_the_side(motion, closed, under_way=bool(placed.get("rising"))))
+    dropped = {}
+    motion.run(close_lid_from_the_side(motion, closed, under_way=bool(placed.get("rising"))),
+               *([drop_sponge(motion, dropped, pack["hand_rolled"])] if SPONGE_DROP and report.get("sponge_in_hand") else []))
     report["close"] = closed
+    if dropped:
+        report["sponge_drop"] = dropped
+        report["sponge_in_hand"] = not dropped.get("dropped")
     if motion.finished:
         return 7, motion
     if closed.get("lid_down"):
@@ -128,6 +143,56 @@ def plain(value):
         return value.as_quat().tolist()
     array = np.asarray(value)
     return repr(value) if array.dtype == object else array.tolist()
+
+
+# The organisers want the sponge back on the table after the wipe (no point for it). From beside the chamber, where the
+# right hand closes the lid, the left hand can reach over the near side of the empty box of the new part, but only from
+# another posture than the one it holds the sponge in: it changes over on the robot's turn to there, through wrist
+# poses (base frame) from the forward kinematics of a joint blend from the park posture (the arm model keeps 10 deg of
+# joint room on them), to 35 cm above the drop. Once the robot stands there it lays the sponge down as it took it,
+# the fingers 34 deg down, which holds the black side flat and down, and lets go some 4 cm over the floor of the box;
+# it keeps the sponge unless it got there. A sponge held the other way round goes with the hand rolled by half a turn.
+SPONGE_DROP = True                                               # back onto the table, face down, while the lid closes
+SPONGE_DROP_CENTER = np.array([-.20, -.50, .78])                 # chamber frame, the box floor some 4 cm below it
+SPONGE_DROP_DOWN = 34.                                           # deg of the fingers below horizontal; flat at 34
+PREDROP_WAYS = ((((.256, .605, 1.417), (-.3046, .771, .5171, .2129)), ((.355, .469, 1.391), (-.155, .8787, .4022, .2051)),
+                 ((.389, .32, 1.355), (.0258, .9448, .2983, .1331)), ((.361, .183, 1.321), (.2255, .9484, .2223, .018)),
+                 ((.287, .08, 1.3), (.428, .8777, .1847, -.1114)), ((.188, .023, 1.296), (.6147, .7326, .1879, -.224))),
+                (((.256, .605, 1.417), (-.1272, .6394, .7332, .1932)), ((.355, .469, 1.393), (.1274, .5287, .8002, .2529)),
+                 ((.39, .319, 1.358), (.3058, .3449, .8242, .3289)), ((.362, .182, 1.325), (.381, .132, .8131, .4198)),
+                 ((.287, .079, 1.303), (.3478, -.0605, .7786, .5188)), ((.188, .023, 1.296), (.224, -.1879, .7326, .6147))))
+PREDROP_TURN = 50.                                               # deg of the turn left when the arm sets off
+DROP_SPEED = .8                                                  # m/s down the last 35 cm
+
+
+def sponge_drop_wrist(rolled=False):
+    """Wrist pose (chamber frame) that holds the sponge flat, black side down, over the new part's box."""
+    rotation = pointing(SPONGE_DROP_DOWN, 0., 180. if rolled else 0.)
+    return SPONGE_DROP_CENTER - rotation.apply(SPONGE_IN_HAND[int(rolled)][0]), rotation
+
+
+def drop_sponge(motion, report, rolled=False):
+    """Behaviour: on the robot's turn to beside the chamber to close the lid, bring the sponge in the left hand over
+    the box of the new part and, once the robot stands there, down to let it fall in; then back up."""
+    stance = side_stance()
+    if not (yield from motion.until(lambda: abs(wrap(motion.stance[2] - stance[2])) < np.deg2rad(PREDROP_TURN), 6.)):
+        return
+    ways = [(np.asarray(p), Rotation.from_quat(q)) for p, q in PREDROP_WAYS[int(rolled)]]
+    motion.send(0, ways, frame="base", speed=1., turn=2.5, joint_speed=1.4)
+    if not (yield from motion.until(lambda: motion.standing_at(stance, .03) and motion.arrived(0, .03, .3), 4.)):
+        report["late"] = True
+        return
+    report["over_s"] = round(motion.tick / 50., 2)
+    motion.send(0, [sponge_drop_wrist(rolled)], speed=DROP_SPEED, joint_speed=1.4)
+    if not (yield from motion.until(lambda: motion.arrived(0, .015, .15), 1.5)):
+        report["missed"] = True
+        return
+    report["reached_s"] = round(motion.tick / 50., 2)
+    motion.grip_to(0, 1.)
+    report["dropped"] = True
+    yield from motion.wait(.25)
+    motion.send(0, ways[-1:], frame="base", speed=.8)
+    yield from motion.until(lambda: motion.arrived(0, .03, .3), 2.)
 
 
 def park_right_arm(motion):

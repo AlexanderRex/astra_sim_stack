@@ -88,6 +88,14 @@ HANG_TURN = 20.
 BOX_CIRCLE_RADIUS = .008       # m; 0 for none
 BOX_CIRCLE_SECONDS = .9
 BOX_HELD_UP = .004             # m of the fingertips over the release, at least, of a disk on the rim
+# A disk whose edge catches the rim on the way down stops the fingertips short of the release. Pushed on down, the hand
+# pried it out of the fingers and dragged it up onto the rim as it rose (dev run, 3/13); let go of at once, a disk comes
+# to rest inside the box, flat or tilted on the rim with its middle low enough for the scorer (dev runs, release pushed
+# 1.2 cm off on purpose). The fingertips are caught once they have gone down no more for two ticks BOX_CAUGHT to
+# BOX_CAUGHT_BELOW over the release; the hand then lets go and rises at CAUGHT_RISE_SPEED, so as not to lift the disk.
+BOX_CAUGHT = .006
+BOX_CAUGHT_BELOW = .045
+CAUGHT_RISE_SPEED = .2
 
 
 def box_clearance(waypoints, box):
@@ -201,14 +209,32 @@ def plan_shared_stance(motion, box, sponge, long_side):
 def place_in_box(motion, outcome, box, turn, *, arm=1):
     """Behaviour: lower the held part into the box, let go and raise the hand clear of the rim."""
     above, release = release_waypoints(box, turn)
-    yield from motion.move(arm, [release], speed=.8, blend=True)
-    yield from motion.until(lambda: motion.arrived(arm, .010, .06), .4)
     tip = release[0] - FINGER * release[1].as_matrix()[:, 0]
+    motion.send(arm, [release], speed=.8, blend=True)
+    heights, caught, late = [], False, 0
+    while not motion.arrived(arm, .010, .06) and late < 20:      # at most .4 s after the curve's end
+        late += motion.progress(arm) >= 1.
+        heights.append(motion.fingertip(arm)[2] - tip[2])
+        if len(heights) > 2 and BOX_CAUGHT < heights[-1] < BOX_CAUGHT_BELOW and heights[-1] > heights[-3] - .0005:
+            caught = True
+            break
+        yield
 
     def held_up():
         return motion.fingertip(arm)[2] > tip[2] + BOX_HELD_UP
 
     outcome["held_up_mm"] = round(1000. * (motion.fingertip(arm)[2] - tip[2]), 1)
+    outcome["caught"] = caught
+    if caught:
+        here = motion.fingertip(arm) + [0., 0., .003]
+        motion.send(arm, [(wrist_at(here, release[1]), release[1])], speed=.3)
+        outcome["grip"] = motion.grip(arm)
+        outcome["placed"] = .15 < outcome["grip"] < PART_HELD_RAD
+        motion.grip_to(arm, 1.)
+        motion.carry(arm, False)
+        yield from motion.wait(.3)
+        yield from motion.move(arm, [above], speed=CAUGHT_RISE_SPEED)
+        return
     if BOX_CIRCLE_RADIUS > 0. and held_up():
         circle = circling(tip, release[1], BOX_CIRCLE_RADIUS)
         end = yield from motion.sweep(0., 1., 1. / BOX_CIRCLE_SECONDS, arms={arm: circle}, stop=lambda u: not held_up())
@@ -270,6 +296,7 @@ def pack_and_pick_up_sponge(motion, box, sponge, long_side, *, speed=1.1):
             "sponge_seen_at": np.asarray(sponge, float).tolist(), "box_clearance_m": float(plan["box_clearance"]),
             "sponge_heading_rad": float(plan["grasp"][0]), "part_held_up_mm": part.get("held_up_mm"),
             "part_circled": part.get("circled"),
+            "part_caught": part.get("caught"),
             "hand_rolled": bool(plan["grasp"][1]), "turned_on_table": plan["reseat"] is not None}
 
 

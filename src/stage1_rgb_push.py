@@ -60,6 +60,7 @@ ENTRY_TIP = np.array([-.187, PUSH_Y, 1.258])     # ... and inside, below the ris
 # the hands are turned from the start orientation towards the one they need at the lid.
 CARRY = (((.332, .292, 1.295), .999), ((.379, -.283, 1.341), .762))
 RIGHT_OUT_EARLY = 2.5                     # s before the base arrives (or as it sets off): the right hand goes out over the handle
+INSERT_SPEED = .7                         # m/s of the fingers going in under the handle
 OVER_HANDLE = .12                         # m above the place beside the handle, until the base is nearly there
 # With the left hand up to carry, the left elbow is 7 cm ahead of the base and 44 cm to its left, 1.10 m high: below
 # the chamber's rim. From a start close to the chamber it catches on the chamber's front right corner (x -.365,
@@ -321,7 +322,7 @@ def open_with_both_hands(motion, right_hand_next=None, left_hand_next=(), *, sur
         yield from motion.until(lambda: motion.base_error < .005, 1.)
         motion.send(LEFT, [waiting], speed=.5)
         for attempt in range(3):
-            yield from motion.move(RIGHT, [lifting_wrist(0.)], speed=.4)
+            yield from motion.move(RIGHT, [lifting_wrist(0.)], speed=INSERT_SPEED)
             yield from motion.until(lambda: motion.arrived(RIGHT), .3)
             caught = 0
             for angle in motion.sweep(0., TAKEOVER_ANGLE, lift_rate, arms={RIGHT: lifting_wrist}, base=closing_in):

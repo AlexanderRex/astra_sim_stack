@@ -123,6 +123,9 @@ SIDE_OUT = .18                          # m right of its place behind the lid: w
 SIDE_FRONT = .15                        # m further toward the robot: where it waits while the robot turns
 SIDE_RAISE = .10                        # m the hand first rises out of the chamber
 SIDE_PATIENCE = 4.                      # s for the sweep
+SIDE_RATE = 70.                         # deg/s at most of the sweep
+SIDE_SPIN = 250.                        # deg/s^2
+BEHIND_SHARE = .85                      # of the way in behind the lid after which the sweep sets off
 
 
 def side_wrist(degrees):
@@ -144,7 +147,7 @@ def head_for_the_side(motion):
     motion.travel(*side_stance(), speed=.9, acceleration=2., turn=1.3)
 
 
-def close_lid_from_the_side(motion, report, *, rate=40., under_way=False):
+def close_lid_from_the_side(motion, report, *, rate=None, under_way=False):
     """Behaviour: close the open lid with the right hand from beside the chamber's right side.
 
     The hand rises out of the chamber, the robot turns to face along the table and the hand comes round the lid's
@@ -153,6 +156,7 @@ def close_lid_from_the_side(motion, report, *, rate=40., under_way=False):
     ``under_way``: the robot is already on its way (head_for_the_side) and the hand on its way up out of the
     chamber, as high as it would rise here first; it goes on round from near the top of that rise without stopping.
     """
+    rate = SIDE_RATE if rate is None else rate
     start, rotation = side_wrist(SIDE_PATH[0][0])
     beside = start + [0., -SIDE_OUT, 0.]
     front = beside + [-SIDE_FRONT, 0., 0.]
@@ -169,11 +173,14 @@ def close_lid_from_the_side(motion, report, *, rate=40., under_way=False):
                 blend=under_way)
     # (The wrist keeps about 6 degrees off its turn here: only the position matters.)
     yield from motion.until(lambda: motion.standing_at(stance, .03) and motion.arrived(1, .02, .25), 5.)
-    motion.send(1, [(beside, rotation), (start, rotation)], speed=.9, joint_speed=2.)
-    yield from motion.until(lambda: motion.arrived(1, .015, .25), 2.)
+    if BEHIND_SHARE < 1.:
+        yield from motion.move(1, [(beside, rotation), (start, rotation)], share=BEHIND_SHARE, speed=.9, joint_speed=2.)
+    else:
+        motion.send(1, [(beside, rotation), (start, rotation)], speed=.9, joint_speed=2.)
+        yield from motion.until(lambda: motion.arrived(1, .015, .25), 2.)
     report["behind_lid_s"] = round(motion.tick / 50., 2)
     began = motion.tick / 50.
-    for now in motion.sweep(SIDE_PATH[0][0], SIDE_PATH[-1][0], rate, arms={1: side_wrist}, acceleration=150.,
+    for now in motion.sweep(SIDE_PATH[0][0], SIDE_PATH[-1][0], rate, arms={1: side_wrist}, acceleration=SIDE_SPIN,
                             joint_speed=2.):
         if motion.tick / 50. - began > SIDE_PATIENCE:
             report["stalled_at_deg"] = round(float(now), 1)

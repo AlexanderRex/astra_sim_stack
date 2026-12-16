@@ -46,6 +46,9 @@ ARM_LAG = .234          # s, how far an arm trails its commanded pose
 PRESS_SHORT = .006      # m before the expected touch from which a hand that stops is taken to touch
 PRESS_BOOST = .012      # m that a hand stopped short of that may be pushed on, ...
 PRESS_BOOST_RATE = .03  # m/s ... and how fast
+# A hand still stopped short this long (s) after the whole boost is taken to touch after all: the face is nearer
+# than expected (one 13.5 mm early pushed on for the whole patience, 6 s, though its contact had counted at once).
+PRESS_STUCK = .3
 # The hand eases off toward the expected touch at this rate (1/s) and comes on at its slow pace (see press) from this
 # far (m) before it: the faces were found within 6 mm of where they were expected (100 eval episodes).
 PRESS_EASE_RATE, PRESS_EASE = 6., .005
@@ -565,7 +568,7 @@ class WorkcellMotion:
 
     @_timed
     def press(self, arm, wrist, force, point, *, distance, seconds, beyond=.03, speed=.025, patience=6.,
-              stroke=None, stroke_speed=.15, friction=.5):
+              stroke=None, stroke_speed=.15, friction=.5, on_pressed=None):
         """Behaviour: move the hand along ``force`` until something stops it and press with that force (N).
 
         The hand starts free at the pose ``wrist`` (position, rotation), where it is about to arrive, and keeps to
@@ -613,7 +616,7 @@ class WorkcellMotion:
         length = 0. if stroke is None else float(np.linalg.norm(stroke))
         span = 1.875 * length / stroke_speed            # one way, a minimum-jerk move
         task, track, pressed, longest, sliding = self._task(arm), [advance()], 0, 0, None
-        earliest, boost = distance - PRESS_SHORT, 0.
+        earliest, boost, stuck = distance - PRESS_SHORT, 0., 0
 
         def busy():
             if length:
@@ -624,6 +627,8 @@ class WorkcellMotion:
             push = force
             if sliding is None and length and pressed * DT >= seconds:
                 sliding = 0.
+                if on_pressed is not None:
+                    on_pressed()
             if sliding is not None and sliding < span:
                 sliding += DT
                 where, rate = _one_way(min(sliding / span, 1.))
@@ -636,7 +641,9 @@ class WorkcellMotion:
             yield
             track.append(advance())
             stopped = len(track) > 10 and track[-1] - track[-6] < .25 * 5 * DT * slow
-            if sliding is None and track[-1] < earliest and (stopped or pressed):
+            if stopped and boost >= PRESS_BOOST and stuck * DT < PRESS_STUCK:
+                stuck += 1
+            if sliding is None and track[-1] < earliest and (stopped or pressed) and stuck * DT < PRESS_STUCK:
                 # Stopped, or pushed back, short of where the face can be: what it takes to hold the hand up was
                 # misjudged when the push began (the hand was still settling), so it leans on a little more.
                 stopped, pressed = False, 0

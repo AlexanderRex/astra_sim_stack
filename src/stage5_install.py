@@ -100,6 +100,12 @@ def wait_over_new_part(motion, tray, stance, *, take=False):
     return turn
 
 
+def lower_around_new_part(motion, tray, turn):
+    """Behaviour: take the open right hand, waiting over the new part, down around its handle, ready to close."""
+    yield from motion.until(lambda: motion.arrived(1, .015, .15), 1.)
+    motion.send(1, new_part_poses(tray, turn)[1:2], speed=.5)
+
+
 def reach_over_new_part(motion, tray, stance):
     """Behaviour: bring the open right hand over the new part while the robot is on its way to ``stance``."""
     turn = new_part_turn(motion, tray, stance)
@@ -117,6 +123,7 @@ def reach_over_new_part(motion, tray, stance):
 CARRY_RISE = .13                   # m, straight up out of the box (its rim is 4 cm above the part)
 CARRY_CORNER = (.07, .09)          # m; the hand turns from rising to crossing the wall that far below and beside the top
 CARRY_SHARES = (.25, .5, .75)      # see rounded_curve: round the corners off widely
+PRELIFT = True                     # rise straight up out of the box while the sponge is still in the chamber
 CARRY_RATE = .7                    # of the way per second at most
 CARRY_JOINT_SPEED = 1.4            # rad/s
 # The robot turns no faster than that (rad/s) and speeds its turn up or down no faster than that (rad/s^2), as on its
@@ -187,7 +194,7 @@ def carry_over(motion, start, here, stance, turns=CARRY_END_TURNS, angles=None):
     return best[3], best[2]
 
 
-def take_new_part(motion, outcome, tray, turn, *, stance=None, clear=None):
+def take_new_part(motion, outcome, tray, turn, *, stance=None, clear=None, lowered=False):
     """Behaviour: take the new part out of its box with the right hand waiting over it, turned by ``turn``, and raise
     it above the chamber wall. ``outcome["held"]`` tells whether the hand has it.
 
@@ -197,7 +204,7 @@ def take_new_part(motion, outcome, tray, turn, *, stance=None, clear=None):
     ``stance``.)
     """
     if turn not in TAKE_TURNS:
-        turn = wait_over_new_part(motion, tray, motion.stance, take=True)
+        turn, lowered = wait_over_new_part(motion, tray, motion.stance, take=True), False
     outcome["take_turn_deg"] = turn
     above, around, *up = new_part_poses(tray, turn)
     # Roughly over the part is enough: the hand goes down to it from there and settles before it closes.
@@ -210,20 +217,35 @@ def take_new_part(motion, outcome, tray, turn, *, stance=None, clear=None):
         return
     for _ in range(2):
         yield from lift_out_part(motion, outcome, center=tray, tip_z=NEW_PART_TIP_Z, rotation=around[1], approach=.15,
-                                 rise=None)
+                                 rise=None, first_approach=0. if lowered else None)
+        lowered = False
         if not outcome["held"]:
             return None
+        lifted = None
+        if PRELIFT and clear is not None and not clear():
+            # Up the first, straight leg of the carry at once, while the sponge leaves the chamber; the carry then
+            # goes on from there along the same way.
+            grasp = motion.reference(1)
+            grasp = (grasp[:3, 3], Rotation.from_matrix(grasp[:3, :3]))
+            planned = carry_over(motion, grasp, motion.stance, stance)
+            way = carry_way(grasp, planned[0], motion.stance, stance)
+            yield from motion.sweep(0., way[2], CARRY_RATE, arms={1: way[0]}, joint_speed=CARRY_JOINT_SPEED)
+            lifted = grasp, planned, way
         if clear is not None and not (yield from motion.until(clear, 4.)):
             tip = motion.reference(1)[:3, 3] - wrist_at(np.zeros(3), around[1])
             yield from motion.move(1, [(wrist_at(tip + [0., 0., .12], around[1]), None),
                                        *[(position, None) for position, _ in up]], speed=.8)
             return None
-        start = motion.reference(1)
-        start = (start[:3, 3], Rotation.from_matrix(start[:3, :3]))
-        over, room = carry_over(motion, start, motion.stance, stance)
+        if lifted is None:
+            start = motion.reference(1)
+            start = (start[:3, 3], Rotation.from_matrix(start[:3, :3]))
+            over, room = carry_over(motion, start, motion.stance, stance)
+            wrist, base, risen = carry_way(start, over, motion.stance, stance)
+        else:
+            start, (over, room), (wrist, base, risen) = lifted
         outcome["carry_room_deg"] = round(float(np.rad2deg(room)), 1)
         outcome["carry_turn_deg"] = round(float(np.rad2deg((over[1] * PART_GRASP.inv()).as_rotvec()[2])))
-        wrist, base, risen = carry_way(start, over, motion.stance, stance)
+        outcome["prelifted"] = lifted is not None
 
         def slipped(u):
             if u < risen or "carry_grip" in outcome:
@@ -232,7 +254,7 @@ def take_new_part(motion, outcome, tray, turn, *, stance=None, clear=None):
             return not .15 < outcome["grip"] < PART_HELD_RAD
 
         # Not slowing down toward the end of the way: the hand does so along it (see CARRY_SINK).
-        end = yield from motion.sweep(0., 1., CARRY_RATE, arms={1: wrist}, base=base, joint_speed=CARRY_JOINT_SPEED,
+        end = yield from motion.sweep(0. if lifted is None else risen, 1., CARRY_RATE, arms={1: wrist}, base=base, joint_speed=CARRY_JOINT_SPEED,
                                       final=CARRY_RATE, stop=slipped, base_turn=CARRY_BASE_TURN,
                                       base_spin=CARRY_BASE_SPIN)
         motion.stay(1)
