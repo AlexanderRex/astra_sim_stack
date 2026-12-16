@@ -29,6 +29,7 @@ LIFT_Q = Rotation.from_quat([-.104, -.247, -.949, -.166])
 # Pickup with the left hand, see also SPONGE_IN_HAND.
 PINCH_HEIGHT = .225                # of the approach and of the first lift
 RESEAT_LIFT = .04                  # m, how high the hand carries the sponge while it turns it on the table
+RESEAT_TURN_SPEED, RESEAT_TURN_RATE = .3, .8   # m/s and rad/s of the quarter turn, the sponge in the shallow pinch
 # Base-frame poses of the left hand on the way from the lid to the table. They bring the elbow down, away from joint
 # limits and from the straight shoulder. The last one is where the hand waits for the robot to get to the table and
 # where it returns to with the sponge, so that wiping always starts the same way. The hand passes the first one
@@ -61,10 +62,32 @@ def reseat_waypoints(center, heading, rolled, turn):
     return [above, around, (around[0] + [0., 0., RESEAT_LIFT], around[1]), *turning, down]
 
 
+def holding_sponge(motion, arm=LEFT):
+    """Whether the gripper reading says the jaws hold the sponge (closed on air, they read more)."""
+    return SPONGE_GRIP_RAD[0] < motion.grip(arm) < SPONGE_GRIP_RAD[1]
+
+
+def carry_sponge(motion, arm, waypoints, **options):
+    """Behaviour: ``move`` with the sponge in the jaws that stops where they lose it; its value tells whether they
+    still hold it at the end."""
+    motion.send(arm, waypoints, **options)
+    lost = 0
+    while not motion._tasks[arm].done:
+        lost = 0 if holding_sponge(motion, arm) else lost + 1
+        if lost >= 3:
+            motion.stay(arm)
+            return False
+        yield
+    return holding_sponge(motion, arm)
+
+
 def reseat_sponge(motion, outcome, center, heading, rolled, turn, *, arm=LEFT):
     """Behaviour: turn the sponge on the table by a quarter, for a sponge that cannot be taken with the steep lean.
 
-    The hand has to be above it, at the first pose of ``reseat_waypoints``.
+    The hand has to be above it, at the first pose of ``reseat_waypoints``. ``outcome["reseated"]`` tells whether
+    it laid the sponge down turned. A sponge that the jaws did not take, or that slipped out of them on the way
+    (an eval episode dropped it as the turn set off, and the steep pinch then closed on air where it should have
+    been), is left where it is, with the hand raised: the stage 4 pickup looks for it again.
     """
     _, around, lifted, *turning, down = reseat_waypoints(center, heading, rolled, turn)
     motion.grip_to(arm, 1.)
@@ -74,13 +97,24 @@ def reseat_sponge(motion, outcome, center, heading, rolled, turn, *, arm=LEFT):
     motion.grip_to(arm, 1.)
     yield from motion.wait(.06)
     outcome["first_grip"] = yield from close_jaws(motion, arm)
-    yield from motion.move(arm, [lifted], speed=.4)
-    yield from motion.move(arm, turning, speed=.5, turn=1.5)
+    held = holding_sponge(motion, arm)
+    if held:
+        held = yield from carry_sponge(motion, arm, [lifted], speed=.4)
+    if held:
+        held = yield from carry_sponge(motion, arm, turning, speed=RESEAT_TURN_SPEED, turn=RESEAT_TURN_RATE)
+    outcome["turn_grip"] = motion.grip(arm)
+    if not held:
+        outcome["dropped"] = True
+        motion.grip_to(arm, 1.)
+        yield from motion.wait(.2)
+        yield from motion.move(arm, [(lifted[0] + [0., 0., .12], lifted[1])], speed=.5)
+        return
     yield from motion.move(arm, [down], speed=.3)
     yield from motion.until(lambda: motion.arrived(arm, .006, .05), .4)
     motion.grip_to(arm, 1.)
     yield from motion.wait(.2)
     yield from motion.move(arm, [(down[0] + [0., 0., .06], down[1])], speed=.5)
+    outcome["reseated"] = True
 
 
 # Where the left hand keeps the sponge, relative to the robot, while the right one sets the new part in and closes the

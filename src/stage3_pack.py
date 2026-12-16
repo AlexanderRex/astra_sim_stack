@@ -285,6 +285,8 @@ def pack_and_pick_up_sponge(motion, box, sponge, long_side, *, speed=1.1):
         yield from motion.until(lambda: there() and motion.arrived(0, .02, .12), 4.)
         if plan["reseat"] is not None:
             yield from reseat_sponge(motion, foam, sponge, *plan["reseat"])
+            if not foam.get("reseated"):
+                return                 # not held: stage 4 looks for the sponge again
             yield from motion.move(0, [pinch_waypoints(pinch, *plan["grasp"])[0]], speed=.8)
         yield from pinch_sponge(motion, foam, pinch, *plan["grasp"])
 
@@ -297,7 +299,8 @@ def pack_and_pick_up_sponge(motion, box, sponge, long_side, *, speed=1.1):
             "sponge_heading_rad": float(plan["grasp"][0]), "part_held_up_mm": part.get("held_up_mm"),
             "part_circled": part.get("circled"),
             "part_caught": part.get("caught"),
-            "hand_rolled": bool(plan["grasp"][1]), "turned_on_table": plan["reseat"] is not None}
+            "hand_rolled": bool(plan["grasp"][1]), "turned_on_table": plan["reseat"] is not None,
+            "reseat": {key: foam[key] for key in ("first_grip", "turn_grip", "dropped", "reseated") if key in foam}}
 
 
 def box_center(rgb, camera, prediction, yaw):
