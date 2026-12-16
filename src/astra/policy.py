@@ -14,7 +14,7 @@ Per-tick loop inside ``eval`` (to implement)
 
     obs   = adapter.process(raw_obs)                                 # layer 2
     orch  = orchestrator.update(obs, last_action,                    # layer 3
-                                adapter.classifier_input())
+                                adapter.classifier_input())      # or vision_frame_input()
     source, flush = router.select_source(orch)                       # layer 4
     if flush: executor.flush()
     if router.script_finished: orchestrator.notify_script_done()
@@ -67,6 +67,7 @@ from astra.adapter.observation_adapter import ObservationAdapter
 from astra.control.sim_interface import SimActionInterface
 from astra.orchestrator.event_detectors import EventDetectors
 from astra.orchestrator.stage_classifier import StageClassifier
+from astra.orchestrator.vision_event_classifier import VisionEventClassifier
 from astra.orchestrator.stage_specs import build_stage_specs
 from astra.orchestrator.task_orchestrator import TaskOrchestrator
 from astra.policies.act_policy import ActPolicy
@@ -115,7 +116,7 @@ def load_runtime_config(path: str | Path, overrides: dict[str, Any] | None = Non
         p = Path(str(value)).expanduser()
         return str(p if p.is_absolute() else base / p)
 
-    for key in ("act", "groot", "stage_classifier"):
+    for key in ("act", "groot", "stage_classifier", "vision_classifier"):
         cfg.setdefault("checkpoints", {})
         cfg["checkpoints"][key] = resolve(cfg["checkpoints"].get(key))
     sw = cfg.setdefault("scripted_wipe", {})
@@ -130,7 +131,7 @@ class AstraPolicy(BasePolicy):
         schema: resolved schema.yaml.
         runtime_cfg: parsed runtime.yaml.
         adapter: layer 2 observation adapter.
-        orchestrator: layer 3 task orchestrator (with detectors and stage classifier).
+        orchestrator: layer 3 task orchestrator (with detectors and the stage or vision event classifier).
         router: layer 4 policy router (ACT, GR00T, scripted wipe).
         executor: layer 5 chunk executor.
         safety: layer 5 safety filter.
@@ -191,7 +192,14 @@ class AstraPolicy(BasePolicy):
         stage_cond = bool(orch_cfg.get("enabled", True)) and bool((rt.get("act") or {}).get("use_stage_conditioning", True))
         self.adapter = ObservationAdapter(schema, dict(rt.get("adapter") or {}), use_stage_conditioning=stage_cond)
         detectors = EventDetectors(det_cfg, hz)
-        classifier = StageClassifier(ckpt.get("stage_classifier"), device=device, control_hz=hz)
+        classifier: StageClassifier | VisionEventClassifier
+        if ckpt.get("vision_classifier"):
+            if ckpt.get("stage_classifier"):
+                log.warning("both classifier checkpoints set; using checkpoints.vision_classifier")
+            classifier = VisionEventClassifier(ckpt["vision_classifier"], dict(rt.get("vision_classifier") or {}),
+                                               device=device, control_hz=hz)
+        else:
+            classifier = StageClassifier(ckpt.get("stage_classifier"), device=device, control_hz=hz)
 
         act_cfg = dict(rt.get("act") or {})
         act = (
@@ -307,6 +315,8 @@ class AstraPolicy(BasePolicy):
         obs = adapter.process(raw_obs)
         safety.reset(obs)
 
+        classifier_input = (adapter.vision_frame_input if orch_.classifier.input_kind == "frame"
+                            else adapter.classifier_input)
         wall0 = time.perf_counter()
         frames_written = 0
         clamps = 0
@@ -319,7 +329,7 @@ class AstraPolicy(BasePolicy):
                 self.add_video_frame(video_writer, raw_obs, cam_keys)
                 frames_written += 1
 
-            orch = orch_.update(obs, self.last_action, adapter.classifier_input)
+            orch = orch_.update(obs, self.last_action, classifier_input)
             if orch.event != OrchestratorEvent.NONE:
                 self._log_event(obs.t, orch, stage_times)
             if orch.stage == Stage.DONE and not evaluator_manages_reset:
@@ -366,6 +376,7 @@ class AstraPolicy(BasePolicy):
             "stage_reached_s": stage_times,
             "retries": dict(zip([s.name for s in Stage][:6], orch_.retries)),
             "wipe_count": orch_.detectors.wipe_count,
+            "wipe_steps": orch_.wipe_tracker.summary() if orch_.wipe_tracking else None,
             "clamped_ticks": clamps,
             "hold_ticks": holds,
             "invalid_obs_ticks": adapter.invalid_total,

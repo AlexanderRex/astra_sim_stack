@@ -10,7 +10,8 @@ Sim conditions (``robofinals_tasks/chamber_service_task.py``), each AND the prev
     1 LIFT_LID           chamber.is_lid_open(th=0.4): normalized lid angle >= 0.4 (≈ 36°)
     2 EXTRACT_COMPONENT  old part (Chamber002) not in chamber (th 0.4)
     3 PACK_COMPONENT     old part in empty box Box291, no contact (th 0.15)
-    4 WIPE_CHAMBER       ≥ 5 separate sponge-chamber contacts of ≥ 0.5 s, counted only after stage 3
+    4 WIPE_CHAMBER       sponge lifted (4a), then each of the 5 chamber faces (walls x-, x+, y-, y+, floor)
+                         touched ≥ 0.5 s in one go (4b), any order, counted only after stage 3
     5 PLACE_REPLACEMENT  new part (Chamber002_01) in chamber, no contact (th 0.4)
     6 CLOSE_LID          chamber.is_lid_closed(th=0.005): normalized lid angle <= 0.005 (≈ 0.45°)
 
@@ -39,7 +40,9 @@ Context keys used by the predicates (``ctx``, owned by the orchestrator, reset p
     ticks_since_release      ticks since that release (0 before it)
     lid_pushed_closed        CLOSE_LID: contact proxy fired with the lid estimate near closed
     lid_last_estimate        last lid estimate (carried across stages; the no-vision fallback)
-    released_after_wipes     WIPE_CHAMBER: a release happened once wipe_count reached the target
+    released_after_wipes     WIPE_CHAMBER: a release happened once the wipe was complete (tracker or count)
+    wipe_tracking            WIPE_CHAMBER: the WipeTracker decides (vision classifier with the sub-step head)
+    wipe_all_done            WIPE_CHAMBER: the tracker has all six sub-steps done
     wipe_target_count        detectors.wipe_target_count
     wipe_script              the router has a scripted wipe for WIPE_CHAMBER
     enter_prob               classifier threshold
@@ -51,12 +54,12 @@ then retries), else None.
 from __future__ import annotations
 
 import copy
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-
-from astra.types import LID_OPEN_SIM_TH, EventState, Stage, StagePrediction
+from astra.types import LID_OPEN_SIM_TH, CheckResult, EventState, Stage, StagePrediction, VisionEvents
 
 # Signature of a completion predicate: (events, prediction, stage context) → done?
 CompletionPredicate = Callable[[EventState, StagePrediction, dict[str, Any]], bool]
@@ -99,6 +102,38 @@ def _vision_ok(ctx: dict[str, Any], pred: StagePrediction, next_stage: int | Non
     if pred.scene_ok >= th:
         return True
     return next_stage is not None and next_stage < len(pred.stage_probs) and float(pred.stage_probs[next_stage]) >= th
+
+
+def vision_stage_complete(
+    stage: Stage,
+    pred: StagePrediction,
+    events: VisionEvents,
+    ctx: dict[str, Any],
+) -> bool:
+    """Vision-classifier-only forward completion predicate for Stages 1..6.
+
+    - Stages 1, 2, 3, 5, 6 proceed strictly forward to ``stage + 1`` when the vision classifier's
+      debounced outcome check succeeds or its stage head confidently predicts ``stage + 1``
+      (Stage 1 also checks ``lid_open >= lid_open_target`` when using the outcome check so the
+      hinged lid has cleared its balance point).
+    - Stage 4 (``WIPE_CHAMBER``) proceeds to Stage 5 ONLY after ``WipeTracker`` marks all five
+      chamber sides (four walls + floor) done AND the sponge has been put down on the table.
+    """
+    if stage == Stage.DONE:
+        return False
+    idx = int(stage)
+    th = float(ctx.get("enter_prob", _c(ctx, "enter_prob")))
+    next_idx = idx + 1
+    next_p = float(pred.stage_probs[next_idx]) if next_idx < len(pred.stage_probs) else 0.0
+    check_ok = idx < len(events.checks) and events.checks[idx] == CheckResult.SUCCESS
+
+    if stage == Stage.LIFT_LID:
+        if next_p >= th:
+            return True
+        return check_ok and float(pred.lid_open) >= _c(ctx, "lid_open_target")
+    if stage == Stage.WIPE_CHAMBER:
+        return bool(ctx.get("wipe_all_done")) and bool(ctx.get("wipe_ready_for_next_stage"))
+    return check_ok or next_p >= th
 
 
 def _empty_or_drop(ev: EventState, ctx: dict[str, Any], what: str) -> str | None:
@@ -270,14 +305,17 @@ def stage_failed_pack_part(ev: EventState, pred: StagePrediction, ctx: dict[str,
 
 
 def stage_complete_wipe(ev: EventState, pred: StagePrediction, ctx: dict[str, Any]) -> bool:
-    """WIPE_CHAMBER done: ≥ wipe_target_count qualified contacts and the sponge put back on the table.
+    """WIPE_CHAMBER done: every wipe sub-step done and the sponge put back on the table.
 
-    Evidence: ``ev.wipe_count >= wipe_target_count`` (margin over the sim's 5), then a release and
-    retract. The task rules require the sponge back on the tabletop (any position); left
-    in the chamber or dropped on the floor does not count, and in the chamber it would also block
-    the replacement part. The sim flag does not test this, so the orchestrator has to.
+    Evidence, with the vision event classifier: the ``WipeTracker`` has the sponge pickup and all five
+    faces done (``ctx["wipe_all_done"]``). Without it (no classifier, or the older stage classifier) a
+    count stands in: ``ev.wipe_count >= wipe_target_count`` qualified contacts (margin over the sim's 5;
+    it cannot tell the faces apart). Then a release and retract. The task rules require the sponge back
+    on the tabletop (any position); left in the chamber or dropped on the floor does not count, and in
+    the chamber it would also block the replacement part. The sim flag does not test this, so the
+    orchestrator has to.
     """
-    if not wipes_counted(ev, ctx) or not ctx.get("released_after_wipes"):
+    if not wipe_done(ev, ctx) or not ctx.get("released_after_wipes"):
         return False
     return _released_and_clear(ev, ctx)
 
@@ -285,6 +323,13 @@ def stage_complete_wipe(ev: EventState, pred: StagePrediction, ctx: dict[str, An
 def wipes_counted(ev: EventState, ctx: dict[str, Any]) -> bool:
     """Enough qualified wipe contacts (the detectors' contact proxy)."""
     return ev.wipe_count >= int(ctx.get("wipe_target_count", 6))
+
+
+def wipe_done(ev: EventState, ctx: dict[str, Any]) -> bool:
+    """Every wipe sub-step done: the WipeTracker when it decides, otherwise the contact count."""
+    if ctx.get("wipe_tracking"):
+        return bool(ctx.get("wipe_all_done"))
+    return wipes_counted(ev, ctx)
 
 
 def stage_failed_wipe(ev: EventState, pred: StagePrediction, ctx: dict[str, Any]) -> str | None:
@@ -411,7 +456,7 @@ STAGE_SPECS: list[StageSpec] = [
     StageSpec(
         Stage.WIPE_CHAMBER,
         STAGE_PROMPTS[3],
-        ">= 5 separate sponge-chamber contacts >= 0.5 s after stage 3",
+        "sponge lifted, then 5 faces (4 walls + floor) each touched >= 0.5 s, after stage 3",
         70.0,
         8.0,
         True,
@@ -463,22 +508,27 @@ def build_stage_specs(cfg: dict[str, Any]) -> list[StageSpec]:
         ValueError: a list does not have 6 entries.
     """
     specs = [copy.copy(s) for s in STAGE_SPECS]
+    has_budgets_key = "stage_budget_s" in cfg
     budgets = cfg.get("stage_budget_s")
     dwells = cfg.get("min_dwell_s")
     for name, values in (("stage_budget_s", budgets), ("min_dwell_s", dwells)):
         if values is not None and len(values) != len(specs):
             raise ValueError(f"orchestrator.{name} needs {len(specs)} values, got {len(values)}")
-    if budgets is not None:
+    if has_budgets_key and budgets is None:
+        for spec in specs:
+            spec.budget_s = math.inf
+    elif budgets is not None:
         for spec, b in zip(specs, budgets):
-            spec.budget_s = float(b)
+            spec.budget_s = math.inf if (b is None or float(b) <= 0.0) else float(b)
     if dwells is not None:
         for spec, d in zip(specs, dwells):
             spec.min_dwell_s = float(d)
     total = cfg.get("total_budget_s")
     if total is not None:
-        s_sum = sum(spec.budget_s for spec in specs)
+        finite = [spec for spec in specs if math.isfinite(spec.budget_s)]
+        s_sum = sum(spec.budget_s for spec in finite)
         if s_sum > float(total) > 0:
             k = float(total) / s_sum
-            for spec in specs:
+            for spec in finite:
                 spec.budget_s *= k
     return specs

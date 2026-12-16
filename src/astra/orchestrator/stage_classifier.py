@@ -88,6 +88,13 @@ class StageClassifier:
         self.last_prediction: StagePrediction | None = None
         self.enabled = checkpoint is not None
 
+    input_kind = "window"  # takes ObservationAdapter.classifier_input (history window)
+
+    @property
+    def ready(self) -> bool:
+        """True when the network is loaded and predictions are real."""
+        return bool(self.enabled and self.model is not None)
+
     def load(self) -> None:
         """Load the network weights onto ``device`` and switch to eval mode (lazy torch import).
 

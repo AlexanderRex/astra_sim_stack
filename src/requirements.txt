@@ -7,3 +7,5 @@ protobuf==7.36.2
 msgpack-numpy==0.4.8
 # shortcut: only runs tests/, the policy never imports it; remove it before building the submission image.
 pytest==8.3.5
+# Rotation.from_quat / as_quat(scalar_first=...) in astra/adapter/rotations.py need scipy >= 1.14.
+scipy>=1.14

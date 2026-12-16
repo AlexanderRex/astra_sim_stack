@@ -97,6 +97,44 @@ LID_CLOSED_SIM_TH: float = 0.005  # stage 6 sim condition: normalized angle <= 0
 # Camera names used inside Astra → observation keys in the env (see schema.yaml).
 CAMERA_NAMES: tuple[str, ...] = ("head", "left_wrist", "right_wrist")
 
+# ----------------------------------------------------------------------------- vision event classifier
+# Fixed vocabularies of the vision event classifier (orchestrator/vision_event_classifier.py). Their
+# order is part of the checkpoint contract: the label builder (scripts/build_vision_labels.py) and
+# a checkpoint's meta.json must use the same order.
+VISION_OBJECTS: tuple[str, ...] = (
+    "chamber", "lid_handle", "old_part", "empty_box", "full_box", "sponge", "replacement_part", "table",
+)
+# Objects with a discrete state head, and the classes of each (same order as the head outputs).
+OBJECT_STATE_CLASSES: dict[str, tuple[str, ...]] = {
+    "old_part": ("in_chamber", "in_hand", "in_box", "elsewhere"),
+    "replacement_part": ("in_box", "in_hand", "seated", "elsewhere"),
+    "sponge": ("on_table", "in_hand", "in_chamber", "elsewhere"),
+}
+# One outcome check per stage goal, in Stage order.
+OUTCOME_CHECKS: tuple[str, ...] = (
+    "lid_open", "part_out", "part_in_box", "chamber_wiped", "replacement_seated", "lid_shut",
+)
+CONTACT_NAMES: tuple[str, ...] = ("sponge_chamber", "left_hand_lid_handle", "right_hand_lid_handle")
+# Sub-steps of WIPE_CHAMBER matching the 14-instruction dataset (label_version 4): pick up the sponge
+# on the table, wipe the four walls and floor (any order), recover the sponge if dropped in the
+# chamber, and put the sponge down. Faces follow compute_stage_flags.WIPE_FACE_NAMES order. The
+# classifier predicts which sub-step is happening now ("none" outside WIPE_CHAMBER); WipeTracker
+# remembers which of the task-scored sub-steps are done.
+WIPE_STEPS: tuple[str, ...] = (
+    "none",
+    "sponge_pickup_table",
+    "wall_x_neg",
+    "wall_x_pos",
+    "wall_y_neg",
+    "wall_y_pos",
+    "floor",
+    "sponge_pickup_chamber",
+    "put_sponge_down",
+)
+WIPE_FACES: tuple[str, ...] = WIPE_STEPS[2:7]
+# Proprio input of the vision classifier: 34-D state + gripper commands (2, 1 = close) + base velocity (3).
+VISION_PROPRIO_DIM: int = STATE_DIM + 2 + 3
+
 
 class Stage(IntEnum):
     """Orchestrator stages; order = ChamberServiceTask.success_stages. DONE = all six finished."""
@@ -257,6 +295,11 @@ class StagePrediction:
         scene_ok: probability that the object state matches the stage goal (e.g. part in box).
         lid_open: regressed normalized lid angle from the cameras (0 closed … 1 open); the only lid
             signal once the hand has released the handle. Trained on the lid joint value per frame.
+        outcome_ok: (6,) probability that each stage goal holds (``OUTCOME_CHECKS`` order), from the
+            vision event classifier; None from the older stage classifier. When set, the
+            orchestrator uses ``outcome_ok[current stage]`` as ``scene_ok``.
+        lid_open_sigma: standard deviation of ``lid_open`` (vision event classifier), else None.
+        lid_shut: probability that the lid is fully shut (angle ≤ 0.005), else None.
     """
 
     stage_probs: np.ndarray
@@ -264,6 +307,50 @@ class StagePrediction:
     progress: float
     scene_ok: float
     lid_open: float = 0.0
+    outcome_ok: np.ndarray | None = None
+    lid_open_sigma: float | None = None
+    lid_shut: float | None = None
+
+
+class CheckResult(str, Enum):
+    """Three-way result of one vision outcome check: unknown never counts as success."""
+
+    SUCCESS = "success"
+    FAILURE = "failure"
+    UNKNOWN = "unknown"
+
+
+@dataclass
+class VisionEvents:
+    """Object-level output of the vision event classifier for one tick.
+
+    Attributes:
+        object_state_probs: name in ``OBJECT_STATE_CLASSES`` → (4,) class probabilities.
+        object_xyz: (8, 3) object positions in the base frame (``VISION_OBJECTS`` order), metres.
+        object_visible: (8,) probability that each object is visible in at least one camera.
+        grasped_probs: (2, 9) per hand (left, right): probabilities over [none, *VISION_OBJECTS].
+        contact_probs: (3,) contact probabilities (``CONTACT_NAMES`` order).
+        checks: (6,) debounced three-way result of each outcome check (``OUTCOME_CHECKS`` order).
+        tick: control tick of the newest frame the prediction used.
+        wipe_step_probs: (9,) probabilities of the current WIPE_CHAMBER sub-step (``WIPE_STEPS`` order).
+    """
+
+    object_state_probs: dict[str, np.ndarray]
+    object_xyz: np.ndarray
+    object_visible: np.ndarray
+    grasped_probs: np.ndarray
+    contact_probs: np.ndarray
+    checks: tuple[CheckResult, ...]
+    tick: int = 0
+    wipe_step_probs: np.ndarray | None = None
+
+    def grasped_object(self, arm: int) -> str:
+        """Most likely object in hand ``arm`` (0 left, 1 right), "none" when empty."""
+        return ("none", *VISION_OBJECTS)[int(np.argmax(self.grasped_probs[arm]))]
+
+    def object_state(self, name: str) -> str:
+        """Most likely state class of ``name`` (a key of ``OBJECT_STATE_CLASSES``)."""
+        return OBJECT_STATE_CLASSES[name][int(np.argmax(self.object_state_probs[name]))]
 
 
 @dataclass

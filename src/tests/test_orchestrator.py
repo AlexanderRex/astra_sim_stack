@@ -224,3 +224,237 @@ def test_stage_prompts_match_the_training_labels():
     specs = build_stage_specs(CFG)
     assert [s.stage for s in specs] == list(Stage)[:6]
     assert [s.prompt for s in specs] == list(cd.STAGE_TASKS)
+
+
+class FakeVision:
+    """Vision event classifier stand-in: the test sets the current wipe sub-step and sponge-in-hand."""
+
+    input_kind = "frame"
+    has_wipe_steps = True
+    rate_hz = 5.0
+    ready = True
+
+    def __init__(self):
+        self.step, self.in_hand = "none", 0.0
+        self.last_events = None
+
+    def reset(self):
+        self.last_events = None
+
+    def load(self):
+        pass
+
+    def predict(self, tick, inputs):
+        from astra.types import WIPE_STEPS, CheckResult, VisionEvents
+
+        if tick % 10 == 0 or self.last_events is None:
+            p = np.full(len(WIPE_STEPS), 0.01, np.float32)
+            p[WIPE_STEPS.index(self.step)] = 0.94
+            sponge = np.array([1 - self.in_hand, self.in_hand, 0, 0], np.float32)
+            contact = np.array([0.95 if self.step != "none" else 0.0, 0.0, 0.0], np.float32)
+            self.last_events = VisionEvents(
+                object_state_probs={"old_part": np.full(4, 0.25), "replacement_part": np.full(4, 0.25),
+                                    "sponge": sponge},
+                object_xyz=np.zeros((8, 3)), object_visible=np.ones(8), grasped_probs=np.zeros((2, 9)),
+                contact_probs=contact, checks=(CheckResult.UNKNOWN,) * 6, tick=tick, wipe_step_probs=p)
+        return StagePrediction(stage_probs=np.full(7, 1 / 7), phase_probs=np.full(5, 0.2),
+                               progress=min(1.0, tick / 5000), scene_ok=0.5)
+
+
+def test_wipe_completes_only_when_every_face_is_done():
+    det = ScriptedDetectors()
+    vision = FakeVision()
+    orch = TaskOrchestrator(CFG, build_stage_specs(CFG), det, vision, 50.0, wipe_script=False, wipe_target_count=6)
+    orch.reset()
+    w = World(orch)
+    orch.stage = Stage.WIPE_CHAMBER
+    assert orch.wipe_tracking
+    w.base = EventState(active_arm=1, wipe_count=99)        # the contact count no longer decides
+    w.step(2)
+    w.grasp()
+    vision.in_hand = 0.95
+    w.step(40)
+    for face in ("floor", "wall_x_neg", "wall_x_pos", "wall_y_neg"):    # wall_y_pos missing
+        vision.step = face
+        w.step(60)                                          # > the 1.0 s face dwell
+    vision.step = "none"
+    w.release()
+    vision.in_hand = 0.0
+    w.step(40, move=(0, 0, 0.12))
+    assert orch.stage == Stage.WIPE_CHAMBER and orch.wipe_tracker.remaining == ["wall_y_pos"]
+    # a retry keeps what the task has already credited
+    orch._retry("test")
+    assert orch.wipe_tracker.remaining == ["wall_y_pos"]
+    w.grasp()
+    vision.in_hand, vision.step = 0.95, "wall_y_pos"
+    w.step(60)
+    vision.step = "none"
+    w.step(5)
+    w.release()
+    vision.in_hand = 0.0
+    w.step(40, move=(0, 0, 0.12))
+    assert orch.stage == Stage.PLACE_REPLACEMENT, w.events()
+    assert orch.wipe_tracker.all_done
+
+
+class RichFakeVision:
+    """Configurable VisionEventClassifier stand-in for testing vision-driven orchestration."""
+
+    input_kind = "frame"
+    has_wipe_steps = True
+    rate_hz = 5.0
+    ready = True
+
+    def __init__(self):
+        from astra.types import CheckResult
+
+        self.stage_probs = np.full(7, 1 / 7, np.float64)
+        self.lid_open = 0.0
+        self.checks = [CheckResult.UNKNOWN] * 6
+        self.wipe_step = "none"
+        self.wipe_contact = 0.0
+        self.sponge_state = "on_table"
+        self.sponge_rel_xyz = (0.65, 0.0, 0.05)
+        self.last_events = None
+
+    def reset(self):
+        self.last_events = None
+
+    def load(self):
+        pass
+
+    def predict(self, tick, inputs):
+        from astra.orchestrator.wipe_tracker import (
+            CHAMBER_OBJECT_INDEX,
+            SPONGE_CHAMBER_CONTACT,
+            SPONGE_OBJECT_INDEX,
+        )
+        from astra.types import OBJECT_STATE_CLASSES, WIPE_STEPS, VisionEvents
+
+        if tick % 10 == 0 or self.last_events is None:
+            wp = np.full(len(WIPE_STEPS), 0.01, np.float32)
+            wp[WIPE_STEPS.index(self.wipe_step)] = 0.92
+            sp = np.full(4, 0.02, np.float32)
+            sp[OBJECT_STATE_CLASSES["sponge"].index(self.sponge_state)] = 0.94
+            cprobs = np.zeros(3, np.float32)
+            cprobs[SPONGE_CHAMBER_CONTACT] = self.wipe_contact
+            xyz = np.zeros((8, 3), np.float32)
+            xyz[CHAMBER_OBJECT_INDEX] = np.zeros(3, np.float32)
+            xyz[SPONGE_OBJECT_INDEX] = np.asarray(self.sponge_rel_xyz, np.float32)
+            self.last_events = VisionEvents(
+                object_state_probs={"old_part": np.full(4, 0.25), "replacement_part": np.full(4, 0.25), "sponge": sp},
+                object_xyz=xyz, object_visible=np.ones(8), grasped_probs=np.zeros((2, 9)),
+                contact_probs=cprobs, checks=tuple(self.checks), tick=tick, wipe_step_probs=wp)
+        return StagePrediction(stage_probs=self.stage_probs.copy(), phase_probs=np.full(5, 0.2),
+                               progress=0.0, scene_ok=0.5, lid_open=self.lid_open)
+
+
+def test_vision_driven_forward_only_stages_no_time_limit_and_dynamic_wipe():
+    import math
+
+    from astra.types import CheckResult
+
+    cfg = dict(
+        CFG,
+        stage_budget_s=None,
+        stall_seconds=0.0,
+        vision_driven=True,
+        wipe_side_budget_s=1.0,
+        wipe_pickup_frames=2,
+        wipe_drop_frames=2,
+        wipe_face_dwell_s=0.6,
+    )
+    det = ScriptedDetectors()
+    vision = RichFakeVision()
+    orch = TaskOrchestrator(cfg, build_stage_specs(cfg), det, vision, 50.0, wipe_script=False)
+    orch.reset()
+    w = World(orch)
+
+    # No time limit on dependent stages: staying 2000 ticks (40 s) in LIFT_LID never retries or skips
+    w.step(2000)
+    assert orch.stage == Stage.LIFT_LID and orch.retries == [0] * 6
+
+    # Stage 1 cannot skip directly to Stage 3 even if vision says Stage 3
+    vision.stage_probs = np.array([0.0, 0.0, 0.99, 0.0, 0.0, 0.0, 0.0])
+    w.step(20)
+    assert orch.stage == Stage.LIFT_LID
+
+    # Stage 1 -> 2 via vision outcome check + lid_open >= target (no proprioceptive grasp needed)
+    vision.stage_probs = np.full(7, 1 / 7)
+    vision.checks[0] = CheckResult.SUCCESS
+    vision.lid_open = 0.65
+    out = w.step(15)
+    assert orch.stage == Stage.EXTRACT_COMPONENT and out.prompt == "Extract the old part from the chamber"
+
+    # Stage 2 -> 3 via vision check (never goes backward if stage_probs[0] spikes)
+    vision.stage_probs = np.array([0.99, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    w.step(20)
+    assert orch.stage == Stage.EXTRACT_COMPONENT
+    vision.checks[1] = CheckResult.SUCCESS
+    out = w.step(15)
+    assert orch.stage == Stage.PACK_COMPONENT and out.prompt == "Pack the old part into the box"
+
+    # Stage 3 -> 4 via vision stage_probs[3]
+    vision.stage_probs = np.array([0.0, 0.0, 0.0, 0.95, 0.0, 0.0, 0.0])
+    out = w.step(15)
+    assert orch.stage == Stage.WIPE_CHAMBER and out.prompt == "Pick up the sponge on table"
+
+    # Stage 4: pick up sponge on table (+X side) -> prompts nearest unwiped side ("Wipe right wall")
+    vision.stage_probs = np.full(7, 1 / 7)
+    vision.sponge_state = "in_hand"
+    vision.sponge_rel_xyz = (0.30, 0.0, -0.10)
+    out = w.step(25)
+    assert out.prompt == "Wipe right wall"
+
+    # Even if vision checks[3]=SUCCESS & stage_probs[4]=0.99, Stage 4 MUST NOT advance until all 5 sides are wiped
+    vision.checks[3] = CheckResult.SUCCESS
+    vision.stage_probs = np.array([0.0, 0.0, 0.0, 0.0, 0.99, 0.0, 0.0])
+    w.step(30)
+    assert orch.stage == Stage.WIPE_CHAMBER
+
+    # Side budget expires on right wall (50 ticks) -> switches to nearest other side (floor)
+    out = w.step(30)
+    assert orch.stage == Stage.WIPE_CHAMBER and out.prompt == "Wipe floor"
+
+    # Complete all 5 faces with contact
+    for face in ("floor", "wall_x_pos", "wall_x_neg", "wall_y_neg", "wall_y_pos"):
+        vision.wipe_step = face
+        vision.wipe_contact = 0.95
+        w.step(40)
+    vision.wipe_step = "none"
+    vision.wipe_contact = 0.0
+    out = w.step(10)
+    # Still holding sponge -> prompts "Put the sponge down", stays in Stage 4
+    assert orch.stage == Stage.WIPE_CHAMBER and out.prompt == "Put the sponge down"
+
+    # Release sponge onto table -> advances to Stage 5
+    vision.sponge_state = "on_table"
+    out = w.step(40)
+    assert orch.stage == Stage.PLACE_REPLACEMENT
+    assert out.prompt == "Unbox the new part and place it in the chamber"
+
+    # Stage 5 -> 6 -> DONE via vision checks
+    vision.stage_probs = np.full(7, 1 / 7)
+    vision.checks[4] = CheckResult.SUCCESS
+    out = w.step(15)
+    assert orch.stage == Stage.CLOSE_LID and out.prompt == "Close and lock the chamber"
+
+    vision.checks[5] = CheckResult.SUCCESS
+    out = w.step(15)
+    assert orch.stage == Stage.DONE
+    assert all(math.isinf(s.budget_s) for s in orch.specs)
+    assert orch.retries == [0] * 6
+
+
+def test_runtime_yaml_has_unlimited_stages_and_wipe_side_budget():
+    import math
+
+    import yaml
+    from conftest import SRC
+
+    cfg = yaml.safe_load((SRC / "astra" / "config" / "runtime.yaml").read_text(encoding="utf-8"))
+    orch_cfg = cfg["orchestrator"]
+    assert orch_cfg["vision_driven"] is True
+    assert orch_cfg["wipe_side_budget_s"] > 0
+    specs = build_stage_specs(orch_cfg)
+    assert all(math.isinf(s.budget_s) for s in specs)

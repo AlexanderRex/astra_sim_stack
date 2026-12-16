@@ -48,6 +48,15 @@ One thing it has to guess: the recordings don't say whether the sponge actually 
 ```bash
 uv run scripts/compute_stage_flags.py <ORIGINAL_DS_PATH> <CONVERTED_DS_PATH>.work --workers 8
 ```
+
+### Vision event classifier labels
+
+`build_vision_labels.py` writes one row of labels per recorded step for the vision event classifier (stage, phase, progress, a per-stage "goal holds now" check, lid angle, object states, the object in each hand, contacts, object positions and the 39-value proprio input). It reuses the stage checks above and the converter's stage boundaries, so the labels line up frame by frame with the converted episodes.
+
+```bash
+uv run scripts/build_vision_labels.py <ORIGINAL_DS_PATH> <LABELS_DIR> --workers 8
+uv run scripts/build_vision_labels.py --self-test
+```
 GR00T fine-tuning needs the demonstrations as a LeRobot v2.1 dataset. `scripts/convert_dataset.py`
 builds one from the folder that holds the batch folders (needs [uv](https://docs.astral.sh/uv/),
 which installs the script's own dependencies):
