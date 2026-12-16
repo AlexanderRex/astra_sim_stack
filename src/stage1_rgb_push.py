@@ -357,9 +357,11 @@ class LidPushPolicy(BasePolicy):
         indices = motion.calibration.joints
         turned_shoulder = joints[indices["right_arm_joint1"][0]] > np.pi / 2
         low_panel = angle <= np.deg2rad(55. if turned_shoulder else 50.)
-        upright_entry = (low_panel and not turned_shoulder
-                         and joints[indices["right_arm_joint4"][0]] > np.pi / 2
-                         and motion.arm_poses()[1, 2] > 1.60)
+        high_wrist = low_panel and not turned_shoulder and motion.arm_poses()[1, 2] > 1.60
+        elbow = joints[indices["right_arm_joint4"][0]]
+        upright_entry = high_wrist and elbow > np.pi / 2
+        side_entry = (high_wrist and elbow < np.deg2rad(-100.)
+                      and joints[indices["right_arm_joint5"][0]] > np.deg2rad(155.))
         forward = chamber.apply([1., 0., 0.])
         hinge = np.r_[expected, 1.122] + chamber.apply([.359, 0., 0.])
         if low_panel:
@@ -367,8 +369,11 @@ class LidPushPolicy(BasePolicy):
             # its stop. Move outboard and roll the wrist when the shoulder
             # is already turned past 90 degrees to keep the pitch in range.
             angles = [-45., 180., 25.] if turned_shoulder else [0., 165., 20.]
+            lateral = -.12 if upright_entry else -.21
+            if side_entry:
+                angles, lateral = [45., 175., 15.], -.25
             orientation = chamber * Rotation.from_euler("xyz", angles, degrees=True)
-            hinge += chamber.apply([0., -.12 if upright_entry else -.21, 0.])
+            hinge += chamber.apply([0., lateral, 0.])
             height, reach = .20, .29
         else:
             orientation = chamber * Rotation.from_euler("y", np.pi)
@@ -392,7 +397,17 @@ class LidPushPolicy(BasePolicy):
             return (motion.wrist(1, parking, current, 55) and motion.wrist(1, parking, orientation, 65)
                     and motion.wrist(1, before, orientation, 78) and motion.hold(16) and panel_entry_reached())
 
-        if upright_entry:
+        if side_entry:
+            # With the elbow and forearm at opposite limits the fingertips
+            # sweep forward as the wrist turns. Rotate outside the lid edge.
+            actual = motion.arm_poses()[1]
+            motion.action[0, 7:14] = actual
+            if not (motion.wrist(1, [.18, -.75, 1.67], Rotation.from_quat(actual[3:]), 75)
+                    and motion.hold(8) and motion.wrist(1, [.18, -.75, 1.27], orientation, 78)
+                    and motion.hold(12) and motion.wrist(1, before, orientation, 66)
+                    and motion.hold(16) and panel_entry_reached()):
+                return False
+        elif upright_entry:
             # The raised fingers would sweep across the top of the lid.
             # Lower them in front of its edge before pitching underneath.
             tilted = orientation * Rotation.from_euler("y", -np.pi / 3)

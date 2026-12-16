@@ -55,6 +55,16 @@ def test_centered_handle_tolerates_small_stereo_jitter_but_rejects_drift():
     assert not centered_packed_handle(samples, box)
 
 
+def test_small_height_error_requires_a_stationary_handle_near_box_center():
+    box = np.array([.684, -.401])
+    points = np.array([[.682, -.408, .787], [.685, -.409, .788], [.682, -.410, .787]])
+    assert centered_packed_handle(points, box)
+    assert not centered_packed_handle(points, box + [.0, .008])
+    assert not centered_packed_handle(points + [0., 0., .005], box)
+    points[0, 0] += .011
+    assert not centered_packed_handle(points, box)
+
+
 def test_rim_fit_corrects_the_prior():
     camera = GalbotCalibration().cameras(JOINT_DEFAULT_POS)["head"]
     center = np.array([.72, -.30])

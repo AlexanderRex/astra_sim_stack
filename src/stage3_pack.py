@@ -163,9 +163,13 @@ def centered_packed_handle(samples, box):
     """Check the handle against the new box center after a sliding release."""
     if len(samples) < 3:
         return False
-    return (np.max(np.ptp(samples, axis=0)) <= .015
-            and np.linalg.norm(np.median(samples, axis=0)[:2] - box) < .018
-            and all(BOX_RIM_Z - .023 <= point[2] <= BOX_RIM_Z + .014 for point in samples))
+    spread = np.max(np.ptp(samples, axis=0))
+    offset = np.linalg.norm(np.median(samples, axis=0)[:2] - box)
+    # Allow two millimetres of stereo height noise only when the handle
+    # is both stationary and close to the center of the shifted box.
+    limit = .016 if spread <= .006 and offset <= .012 else .014
+    return (spread <= .015 and offset < .018
+            and all(BOX_RIM_Z - .023 <= point[2] <= BOX_RIM_Z + limit for point in samples))
 
 
 def settled_box_and_handle(samples):

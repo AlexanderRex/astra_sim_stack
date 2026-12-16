@@ -125,3 +125,36 @@ def test_panel_dock_tracks_turn_while_only_disk_is_visible(monkeypatch):
     dock = policy.dock_for_panel_press(motion, np.array([.78, .05, .961]), motion.heading)
     assert dock is not None and abs(dock[1]) < .08
     np.testing.assert_array_equal(motion.action[0, 16:], 0.)
+
+
+def test_low_panel_entry_clears_the_edge_before_turning_a_folded_arm(monkeypatch):
+    calibration = GalbotCalibration()
+    joints = np.array(JOINT_DEFAULT_POS, dtype=float)
+    for joint, degrees in [(1, 32), (4, -107), (5, 166)]:
+        joints[calibration.joints[f"right_arm_joint{joint}"][0]] = np.deg2rad(degrees)
+    poses = np.array([[.2, .3, 1.6, 0., 0., 0., 1.], [.25, -.3, 1.7, 0., 0., 0., 1.]])
+    targets = []
+
+    class Motion:
+        observation = None
+        action = np.zeros((1, 19))
+
+        def arm_poses(self):
+            return poses
+
+        def hold(self, ticks):
+            return True
+
+        def wrist(self, arm, position, orientation, ticks):
+            targets.append(np.asarray(position))
+            return len(targets) < 3
+
+    motion = Motion()
+    motion.calibration = calibration
+    policy = LidPushPolicy.__new__(LidPushPolicy)
+    monkeypatch.setattr("stage1_rgb_push.read_sensors", lambda obs: ({}, joints))
+    monkeypatch.setattr(policy, "dock_for_panel_press", lambda m, center, yaw: (center, yaw))
+    assert not policy.push_mid_panel(motion, (np.array([.514, -.236, .961]), .006, np.deg2rad(47.5)))
+    high, low, entry = targets
+    assert high[1] < -.65 and low[1] == high[1]
+    assert high[2] > 1.60 and low[2] < 1.35 and entry[1] > low[1]

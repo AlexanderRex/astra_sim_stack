@@ -16,12 +16,43 @@ from stage4_wipe import (
     HALF_SPONGE, PRESSES, SPONGE_ROTATION, TABLE_HEIGHT, exposed_sponge_edge, find_wipe_chamber, press_targets,
     foam_deformation, held_sponge_mask, hold_landmark_velocity, triangulate_held_sponge, weak_right_wall_feedback,
     dropped_sponge_on_table, needs_rear_regrasp, rear_edge_folding, stationary_wrist_load, steady_rear_compression,
-    right_wall_loaded, wipe_chamber,
+    level_return_grip, right_wall_loaded, right_wall_slip_onset, steady_floor_load, SPONGE_IN_TOOL, wipe_chamber,
 )
+
+
+def test_floor_hold_tolerates_one_small_dip_only_when_settled():
+    readings = [.01138, .00885, .00916, .00921, .00961, .00982, .00797, .00931, .00842, .00894]
+    samples = [(opening, 1.056) for opening in readings]
+    assert steady_floor_load(samples)
+    assert not steady_floor_load(samples[:-1])
+    assert not steady_floor_load(samples[:-1] + [(.007, 1.056)])
+    assert not steady_floor_load(samples[:-1] + [(.009, 1.060)])
+    assert not steady_floor_load([(.009, 1.056)] * 9 + [(.001, 1.056)])
+
+
+def test_cavity_reflection_does_not_hide_the_smaller_nearby_sponge():
+    camera = SimpleNamespace(pixels_on_plane=lambda pixels, top: np.column_stack((pixels, [top, top])))
+    projected = np.array([[.552, -.117], [.520, -.245]])
+    areas = np.array([1737, 1603])
+    center = np.array([.521, -.259])
+    assert pickup.cavity_foam_index(camera, projected, areas, center, .810) == 1
+    assert pickup.cavity_foam_index(camera, projected, areas, center + .2, .810) is None
+
+
+def test_right_slip_relief_requires_rapid_closure_during_initial_load():
+    assert right_wall_slip_onset(10, .0246, .0112, .0071)
+    assert not right_wall_slip_onset(10, .0246, .0112, .010)
+    assert not right_wall_slip_onset(10, .044, .0112, .0071)
+    assert not right_wall_slip_onset(0, .0246, .0112, .0071)
+    assert not right_wall_slip_onset(25, .0246, .0112, .0071)
 
 
 def test_right_pressure_relief_only_applies_to_a_closing_grip_at_the_wall():
     assert right_wall_loaded(.039, .017, .025)
+    assert right_wall_loaded(.043, .020, .017)
+    assert not right_wall_loaded(.043, .020, .008)
+    assert not right_wall_loaded(.043, .020, -.017)
+    assert not right_wall_loaded(.043, .014, .017)
     assert not right_wall_loaded(.039, .017, -.025)
     assert not right_wall_loaded(.039, .014, .030)
     assert not right_wall_loaded(.050, .017, .025)
@@ -291,6 +322,20 @@ def test_top_rectangle_recovers_sponge_center_and_long_axis():
     np.testing.assert_allclose(yaw, angle, atol=.08)
 
 
+def test_regrasp_search_includes_the_return_patch_outside_the_original_pickup_radius():
+    cameras = GalbotCalibration().cameras(JOINT_DEFAULT_POS)
+    camera = cameras["head"]
+    image = np.full((camera.height, camera.width, 3), 205, dtype=np.uint8)
+    center = np.array([.72, -.19, TABLE_HEIGHT + .030])
+    corners = np.array([[-.05, -.025, 0.], [-.05, .025, 0.], [.05, .025, 0.], [.05, -.025, 0.]])
+    cv2.fillConvexPoly(image, np.rint(camera.project(center + corners)).astype(np.int32), (104, 167, 156))
+    table = center[:2] + [.24, .36]
+    args = ({"head": image}, cameras, table, np.eye(2))
+    assert pickup.find_table_pickup(*args, recover=False) is None
+    location, _ = pickup.find_table_pickup(*args, recover=True)
+    np.testing.assert_allclose(location[:2], center[:2], atol=.007)
+
+
 def test_rear_wrist_stall_requires_uninterrupted_load_without_drift():
     samples = [(i, [.587, -.319, 1.171]) for i in range(0, 30, 5)]
     assert stationary_wrist_load(samples, 6, 5, .005)
@@ -304,6 +349,18 @@ def test_right_wall_requires_a_full_stationary_window_after_sideways_motion():
     samples[0] = (0, [.606, -.185, 1.175])
     assert not stationary_wrist_load(samples[:32], 32, 1, .006)
     assert stationary_wrist_load(samples, 32, 1, .006)
+
+
+def test_shallow_return_grip_levels_the_foam_without_changing_bearing():
+    wrist = Rotation.from_quat([.408, -.293, .863, -.043])
+    level = level_return_grip(wrist, 1.192)
+    before = wrist.apply(SPONGE_IN_TOOL)
+    after = level.apply(SPONGE_IN_TOOL)
+    assert before[2] < -.17
+    assert abs(after[2]) < 1e-6
+    assert np.arctan2(after[1], after[0]) == pytest.approx(np.arctan2(before[1], before[0]))
+    assert level_return_grip(wrist, 1.14) is None
+    assert level_return_grip(level, 1.192) is None
 
 
 def test_rear_regrasp_checks_both_ends_of_foam_at_the_fingertips():
