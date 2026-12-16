@@ -9,6 +9,7 @@ observation["policy"][name] is a tensor of shape (num_envs, ...).
 import importlib
 import os
 import sys
+import traceback
 
 import grpc
 import numpy as np
@@ -134,10 +135,22 @@ def main(config_path):
 
     episodes = usr_args.get("test_num")  # absent: run until the evaluator stops the container
     done = 0
+    failures_without_a_step = 0
     while episodes is None or done < episodes:
         usr_args["save_path"] = f"./eval_result/test_{done}"  # where a policy may write its own files
+        before = env.observation  # replaced by every step
         policy.reset_model()
-        policy.eval(env, env.observation, usr_args, None)
+        try:
+            policy.eval(env, env.observation, usr_args, None)
+        except grpc.RpcError:
+            raise  # the service has gone away; nothing left to run
+        except Exception:
+            # A policy error would end the container and every episode still to come. Start the
+            # policy again instead, unless it keeps failing before the simulation moves at all.
+            traceback.print_exc()
+            failures_without_a_step = failures_without_a_step + 1 if env.observation is before else 0
+            if failures_without_a_step >= 3:
+                raise
         done += 1
 
 
