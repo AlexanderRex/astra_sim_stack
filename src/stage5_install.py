@@ -139,6 +139,14 @@ CARRY_SAMPLES = 61                             # along the way, to rehearse it
 # The hand slows down evenly along the last leg, over the wall to above the support, and comes there already on its
 # way down, at that share of its speed across: it goes on down to set the part in without stopping over the support.
 CARRY_SINK = .25
+# The hand comes over the support this high, not at OVER_WALL_TIP_Z: from where it crosses the wall it is already on
+# its way down, over the whole last leg, so the way down to set the part in is shorter and slower (SET_DOWN_SPEED). The
+# fingertips cross the chamber rim (1.12) some 5 cm over it, and the part rides 2 cm above them. None: OVER_WALL_TIP_Z.
+CARRY_END_TIP_Z = 1.12
+
+
+def carry_end_tip_z():
+    return OVER_WALL_TIP_Z if CARRY_END_TIP_Z is None else CARRY_END_TIP_Z
 
 
 def carry_way(start, over, here, stance):
@@ -176,7 +184,7 @@ def carry_room(motion, start, over, here, stance, angles=None):
     ones)."""
     wrist, base, _ = carry_way(start, over, here, stance)
     way = np.linspace(0., 1., CARRY_SAMPLES)
-    down = np.linspace(OVER_WALL_TIP_Z, SET_DOWN_TIP_Z, 6)[1:]
+    down = np.linspace(carry_end_tip_z(), SET_DOWN_TIP_Z, 6)[1:]
     poses = [pose_matrix(*wrist(u)) for u in way] + [pose_matrix(wrist_at([0., 0., z], over[1]), over[1]) for z in down]
     return motion.rehearse_way(1, poses, [base(u) for u in way] + [stance] * len(down), angles)[0]
 
@@ -187,7 +195,7 @@ def carry_over(motion, start, here, stance, turns=CARRY_END_TURNS, angles=None):
     options = []
     for turn in turns:
         rotation = Rotation.from_euler("z", turn, degrees=True) * PART_GRASP
-        over = (wrist_at([0., 0., OVER_WALL_TIP_Z], rotation), rotation)
+        over = (wrist_at([0., 0., carry_end_tip_z()], rotation), rotation)
         room = carry_room(motion, start, over, here, stance, angles)
         options.append((round(float(np.rad2deg(room))), -abs(turn), room, over))
     best = max(options, key=lambda option: option[:2])
@@ -286,6 +294,7 @@ SEAT_TIP_Z = HANDLE_TIP_Z + .004   # fingertips on the handle of a part resting 
 # up the handle until the part tips over.
 SET_DOWN_TIP_Z = SEAT_TIP_Z + .019
 SET_DOWN_BLEND_SHARE = .93     # of the fast way down after which the slow last bit takes over, at about its speed
+SET_DOWN_SPEED = .5            # m/s, the fast way down
 # The hole of the part leaves its post 3-5 mm all round, and the part comes down some 4 mm (sd, each way) off it: more
 # than 4-5 mm off it sat on top of the post, tilted. Before it lets go, the hand takes the part once round a small
 # circle, a little lower than where it set it down (see motion_curves.circling): where the hole comes over the post,
@@ -331,7 +340,7 @@ def install_new_part(motion, outcome, *, stance=INSTALL_STANCE_IN_CHAMBER, over=
     if not sinking:
         yield from motion.until(lambda: motion.standing_at(stance) and motion.arrived(1, .01, .06), 6.)
     # Down fast and on slowly for the last bit, without stopping in between (see BLEND_REACH: never below it).
-    yield from motion.move(1, [(wrist_at([0., 0., SET_DOWN_TIP_Z + .025], rotation), rotation)], speed=.7,
+    yield from motion.move(1, [(wrist_at([0., 0., SET_DOWN_TIP_Z + .025], rotation), rotation)], speed=SET_DOWN_SPEED,
                            share=SET_DOWN_BLEND_SHARE, blend=sinking)
     yield from motion.move(1, [(wrist_at([0., 0., SET_DOWN_TIP_Z], rotation), rotation)], speed=.12, blend=True)
     yield from motion.until(lambda: motion.arrived(1, .004, .05), .6)

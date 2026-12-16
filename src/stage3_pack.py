@@ -49,6 +49,13 @@ EXTRACTED_DROP_OFFSET = np.array([.025, -.043, 0.])
 RELEASE_TIP_Z = PACKED_DISK_Z + .032
 ABOVE_BOX_TIP_Z = .900
 CARRY_TIP = np.array([.50, -.20, 1.25])      # base frame, over the walls of the chamber
+# The carry takes over from the rise still on the way up (stage2_extract.BLEND_FROM_TIP_Z), at the speed it rises:
+# up to a point CARRY_CORNER across towards CARRY_TIP and below its height, slowing down evenly on the way up (it gets
+# there in twice the time it would at that speed), and on to CARRY_TIP across at CARRY_ACROSS_SPEED. (Sent as a
+# blended move without that, it set off at a sixth of the speed: the hand stopped short at once.) None: straight on
+# to CARRY_TIP.
+CARRY_CORNER = (.05, .02)      # m
+CARRY_ACROSS_SPEED = .6        # m/s
 # Where the robot can stand to reach the box with the right hand and the sponge with the left one (chamber
 # frame, heading in degrees) when both are at their nominal places. Which one suits the arms best depends on
 # the direction in which the sponge lies.
@@ -70,7 +77,19 @@ SPONGE_BOX_CLEARANCE = .010
 PINCH_SHIFTS = (0., .015, .025)
 BOX_COST = 3e3
 RESEAT_NEAR_BOX_COST = 500.
+# The robot drives from the chamber to the box at up to PACK_BASE_SPEED, speeding up and slowing down (quintic
+# profile) no harder than PACK_BASE_ACCELERATION. At 1.1 m/s the speed bound the 1.5 m drive (2.6 s, 1.3 m/s^2 at
+# most); both hands wait for the robot there, so it is the way the stage gets shorter. The robot lags its plan and
+# catches up: at 1.4 m/s and 2 m/s^2 it braked at 2.9 m/s^2 and the disk took 3.7 m/s^2 as the hand set off across
+# (1.6 and 2.5: 4.8 and 5.1, and no faster than 1.37 m/s; 1.3 and 1.8: 2.2 and 3.2, 0.1 s slower).
+PACK_BASE_SPEED = 1.4          # m/s
+PACK_BASE_ACCELERATION = 2.0  # m/s^2
 BOX_ARRIVAL_LEAD = .15         # s after the robot that the hand gets over the box, still moving: it then goes on down
+# The hand starts down to the box as soon as the disk is clear of the right wall of the chamber (fingertips this far
+# along y of the chamber frame: inner half width .347, the wall, the disk's radius .153 and 2-3 cm to spare), not in
+# the robot's last .8 s: the same drop spread over the whole way along the bench. Dropped late and fast, as the hand
+# also braked over the box, the disk swung round the handle bar (v35 s3030 ep01, s5354 ep13). None: the late drop.
+CARRY_CLEAR_Y = -.55
 # The box leaves the disk less than 1 cm on each side to lie flat on its floor; one that comes down further off catches
 # the rim and lands tilted, or is pried out of the hand on it. With the fingertips over the box as it was seen, the disk
 # came down 0.8 cm off the middle of the box along x of the chamber frame and 0.4 cm along y (dev runs, against the
@@ -96,6 +115,38 @@ BOX_HELD_UP = .004             # m of the fingertips over the release, at least,
 BOX_CAUGHT = .006
 BOX_CAUGHT_BELOW = .045
 CAUGHT_RISE_SPEED = .2
+# A disk can swing round the handle bar between the fingertips on the fast carry (v35 s3030 ep01: from flat to nearly
+# upright, 3/13). Turning, the bar pries the fingers open: the reading drops below the one it had when the carry began
+# (by .074 rad there; by at most .002 in most dev runs, .04-.06 in the three of 146 whose disk tilted 20-23 deg). A
+# swung disk hangs lower and stops on the box floor or rim well above the release; let go at once from up there and
+# the hand rising fast after it, it can end up on the rim. So the hand lowers it slowly, takes any stop up to
+# SWUNG_CAUGHT_BELOW over the release as caught (let go there, wait, rise slowly) and never circles it.
+SWUNG_GRIP_DROP = .03          # rad
+SWUNG_CAUGHT_BELOW = .20       # m
+SWUNG_DOWN_SPEED = .3          # m/s
+# The last way down into the box, from over it (ABOVE_BOX_TIP_Z) to the release. At .8 m/s a disk whose edge caught
+# the rim was pried out of the fingers before the hand stopped (v35 s3232 ep03: level over the box, then upright in
+# it and the fingers empty). The right hand waits for the left one in this stage (.7 s to spare), so going slower
+# costs nothing.
+BOX_DOWN_SPEED = .4            # m/s
+# A disk swung far round the handle bar (60-70 deg) hangs 10-14 cm lower on one side and stands on that edge on the box
+# floor: the fingertips stop STANDING_HELD_UP or more over the release, not caught on the rim (v35 s3030 ep01 56 mm,
+# s5354 ep13 41 mm; dev kick 67 mm). Pressed down there, it lies back flat about the edge on the floor and its middle
+# moves towards its high side, onto the wall. The floor pushes the hand towards that side too: the hand rises
+# STANDING_LIFT, moves STANDING_SHIFT the other way, towards the low edge, and comes down again before it lets go.
+STANDING_HELD_UP = .025        # m
+STANDING_LIFT = .03            # m
+STANDING_SHIFT = .05           # m
+STANDING_PUSH = .003           # m of sideways push at least to tell the way
+STANDING_DOWN_SPEED = .1       # m/s
+# Lifted, the disk may come off its edge and hang level again (the grip then reads as on the carry, within
+# STANDING_LEVEL_DROP; standing on its edge it read .1-.15 lower, swung in the air .016 lower): it then goes straight
+# back down over the middle of the box, without the shift (dev kick: shifted anyway, it landed 4.6 cm off the other way).
+STANDING_SETTLE = .3           # s
+STANDING_LEVEL_DROP = .01      # rad
+PART_CARRY_GRIP = 1.606        # rad, the fingers on the handle of a level disk (when the carry's own is unknown)
+STANDING_TRIES = 3             # lift and set down again while the disk still stands (dev kick: one try left it at 88 mm)
+STANDING_SHIFT_MAX = .08       # m from the release, all the shifts together
 
 
 def box_clearance(waypoints, box):
@@ -206,17 +257,34 @@ def plan_shared_stance(motion, box, sponge, long_side):
     return best
 
 
-def place_in_box(motion, outcome, box, turn, *, arm=1):
-    """Behaviour: lower the held part into the box, let go and raise the hand clear of the rim."""
+def place_in_box(motion, outcome, box, turn, *, arm=1, carry_grip=None):
+    """Behaviour: lower the held part into the box, let go and raise the hand clear of the rim.
+
+    ``carry_grip`` is the reading of the fingers on the handle when the carry began; a reading SWUNG_GRIP_DROP below
+    it, before or on the way down, means the disk has swung round the handle bar (``outcome["swung"]``)."""
     above, release = release_waypoints(box, turn)
     tip = release[0] - FINGER * release[1].as_matrix()[:, 0]
-    motion.send(arm, [release], speed=.8, blend=True)
+
+    def swung():
+        if carry_grip is not None and motion.grip(arm) < carry_grip - SWUNG_GRIP_DROP:
+            outcome["swung"] = round(carry_grip - motion.grip(arm), 3)
+        return "swung" in outcome
+
+    def push():
+        """Sideways offset of the fingertips from where they are sent (chamber frame)."""
+        reference = motion.reference(arm)
+        return (motion.fingertip(arm) - (reference[:3, 3] - FINGER * reference[:3, 0]))[:2]
+
+    motion.send(arm, [release], speed=SWUNG_DOWN_SPEED if swung() else BOX_DOWN_SPEED, blend=True)
+    free_push = push()
     heights, caught, late = [], False, 0
     while not motion.arrived(arm, .010, .06) and late < 20:      # at most .4 s after the curve's end
         late += motion.progress(arm) >= 1.
         heights.append(motion.fingertip(arm)[2] - tip[2])
-        if len(heights) > 2 and BOX_CAUGHT < heights[-1] < BOX_CAUGHT_BELOW and heights[-1] > heights[-3] - .0005:
-            caught = True
+        below = SWUNG_CAUGHT_BELOW if swung() else BOX_CAUGHT_BELOW
+        if len(heights) > 2 and BOX_CAUGHT < heights[-1] < below and heights[-1] > heights[-3] - .0005:
+            # Stopped this high, the disk stands on its edge (see STANDING_HELD_UP) rather than hangs on the rim.
+            caught = heights[-1] < STANDING_HELD_UP
             break
         yield
 
@@ -225,6 +293,49 @@ def place_in_box(motion, outcome, box, turn, *, arm=1):
 
     outcome["held_up_mm"] = round(1000. * (motion.fingertip(arm)[2] - tip[2]), 1)
     outcome["caught"] = caught
+    if not caught and heights and heights[-1] >= STANDING_HELD_UP:
+        pushed = push() - free_push
+        outcome["standing"] = {"push_mm": np.round(1000. * pushed, 1).tolist()}
+        target, tries = tip[:2].copy(), []
+        for attempt in range(STANDING_TRIES):
+            high = motion.fingertip(arm)[2] - tip[2] + STANDING_LIFT
+            yield from motion.move(arm, [(wrist_at(motion.fingertip(arm) + [0., 0., STANDING_LIFT], release[1]),
+                                          release[1])], speed=STANDING_DOWN_SPEED)
+            yield from motion.wait(STANDING_SETTLE)
+            free_push, grip = push(), float(motion.grip(arm))
+            # Off the floor the disk may hang level again; the fingers then hold the handle as they did on the carry.
+            # The grip does not always tell (a swung disk read .016 low): one still standing after the way down is
+            # shifted on the next try whatever the grip.
+            level = grip >= (PART_CARRY_GRIP if carry_grip is None else carry_grip) - STANDING_LEVEL_DROP
+            shift = bool((attempt > 0 or not level) and np.linalg.norm(pushed) >= STANDING_PUSH)
+            if shift:
+                target = target - STANDING_SHIFT * pushed / np.linalg.norm(pushed)
+                off = target - tip[:2]
+                target = tip[:2] + off * min(1., STANDING_SHIFT_MAX / max(np.linalg.norm(off), 1e-9))
+            down = np.r_[target, tip[2]]
+            yield from motion.move(arm, [(wrist_at(down + [0., 0., high], release[1]), release[1])],
+                                   speed=STANDING_DOWN_SPEED)
+            motion.send(arm, [(wrist_at(down, release[1]), release[1])], speed=STANDING_DOWN_SPEED)
+            track = []
+            for _ in range(int(2.5 / .02)):
+                track.append(motion.fingertip(arm)[2])
+                if motion.arrived(arm, .010, .06) or len(track) > 10 and track[-1] > track[-11] - .001:
+                    break
+                yield
+            held = motion.fingertip(arm)[2] - tip[2]
+            tries.append({"lifted_grip": round(grip, 3), "shifted": shift, "held_up_mm": round(1000. * held, 1)})
+            if held < STANDING_HELD_UP:
+                break
+            pushed = push() - free_push
+        outcome["standing"]["tries"] = tries
+        outcome["standing"]["held_up_mm"] = round(1000. * (motion.fingertip(arm)[2] - tip[2]), 1)
+        outcome["grip"] = motion.grip(arm)
+        outcome["placed"] = .15 < outcome["grip"] < PART_HELD_RAD
+        motion.grip_to(arm, 1.)
+        motion.carry(arm, False)
+        yield from motion.wait(.3)
+        yield from motion.move(arm, [above], speed=CAUGHT_RISE_SPEED)
+        return
     if caught:
         here = motion.fingertip(arm) + [0., 0., .003]
         motion.send(arm, [(wrist_at(here, release[1]), release[1])], speed=.3)
@@ -235,7 +346,7 @@ def place_in_box(motion, outcome, box, turn, *, arm=1):
         yield from motion.wait(.3)
         yield from motion.move(arm, [above], speed=CAUGHT_RISE_SPEED)
         return
-    if BOX_CIRCLE_RADIUS > 0. and held_up():
+    if BOX_CIRCLE_RADIUS > 0. and held_up() and not swung():
         circle = circling(tip, release[1], BOX_CIRCLE_RADIUS)
         end = yield from motion.sweep(0., 1., 1. / BOX_CIRCLE_SECONDS, arms={arm: circle}, stop=lambda u: not held_up())
         outcome["circled"] = round(float(end), 2)
@@ -244,11 +355,15 @@ def place_in_box(motion, outcome, box, turn, *, arm=1):
     outcome["placed"] = .15 < outcome["grip"] < PART_HELD_RAD
     motion.grip_to(arm, 1.)
     motion.carry(arm, False)
+    if swung():
+        yield from motion.wait(.3)
+        yield from motion.move(arm, [above], speed=CAUGHT_RISE_SPEED)
+        return
     yield from motion.wait(.14)
     yield from motion.move(arm, [above], speed=.8)
 
 
-def pack_and_pick_up_sponge(motion, box, sponge, long_side, *, speed=1.1):
+def pack_and_pick_up_sponge(motion, box, sponge, long_side, *, speed=None):
     """Carry the part to the box in the right hand while the left hand goes for the sponge next to it.
 
     The left hand has to be at the last pose of ``LEFT_READY`` or on its way there.
@@ -267,15 +382,29 @@ def pack_and_pick_up_sponge(motion, box, sponge, long_side, *, speed=1.1):
 
     def right():
         # On from the rise out of the chamber without stopping, and over the box as the robot gets there.
-        motion.send(1, [(wrist_at(CARRY_TIP, PART_GRASP), PART_GRASP)], frame="base", speed=.8, blend=True)
-        yield from motion.until(lambda: motion.travel_left < .8, 4.)
+        carry_grip = motion.grip(1)
+        if CARRY_CORNER is None:
+            motion.send(1, [(wrist_at(CARRY_TIP, PART_GRASP), PART_GRASP)], frame="base", speed=.8, blend=True)
+        else:
+            start = motion.reference(1, "base")
+            start = start[:3, 3] - FINGER * start[:3, 0]
+            across = (CARRY_TIP - start)[:2]
+            corner = np.r_[start[:2] + CARRY_CORNER[0] * across / max(np.linalg.norm(across), 1e-6),
+                           CARRY_TIP[2] - CARRY_CORNER[1]]
+            rising = max(float(motion.velocity(1, "base")[2]), .1)
+            up = float(np.clip(2. * (corner[2] - start[2]) / rising, .2, .8))
+            across_time = max(float(np.linalg.norm(CARRY_TIP - corner)) / CARRY_ACROSS_SPEED, .3)
+            motion.send(1, [(wrist_at(corner, PART_GRASP), PART_GRASP), (wrist_at(CARRY_TIP, PART_GRASP), PART_GRASP)],
+                        frame="base", times=[up, up + across_time], blend=True, keep_speed=True)
+        yield from motion.until(lambda: motion.travel_left < .8 or CARRY_CLEAR_Y is not None and
+                                motion.fingertip(1)[1] < CARRY_CLEAR_Y, 4.)
         way = np.linalg.norm(above_box[0] - motion.reference(1, "base")[:3, 3])
         arrive = motion.travel_left + BOX_ARRIVAL_LEAD
         motion.send(1, [above_box], frame="base", speed=.8, blend=True,
                     times=[arrive] if arrive > 1.5 * way / .8 else None)
         yield from motion.until(lambda: there() and (motion.arrived(1, .03, .15) or
                                                      motion.progress(1) > .9 and motion.lag(1) < .03), 2.5)
-        yield from place_in_box(motion, part, box, plan["turn"])
+        yield from place_in_box(motion, part, box, plan["turn"], carry_grip=carry_grip)
 
     def left():
         # Stay above the chamber until the whole hand is past its right wall.
@@ -290,14 +419,14 @@ def pack_and_pick_up_sponge(motion, box, sponge, long_side, *, speed=1.1):
             yield from motion.move(0, [pinch_waypoints(pinch, *plan["grasp"])[0]], speed=.8)
         yield from pinch_sponge(motion, foam, pinch, *plan["grasp"])
 
-    motion.travel(*stance, speed=speed, acceleration=2.)
+    motion.travel(*stance, speed=PACK_BASE_SPEED if speed is None else speed, acceleration=PACK_BASE_ACCELERATION)
     motion.run(right(), left())
     return {"packed": bool(part.get("placed")), "sponge_held": bool(foam.get("held")), "part_grip_rad": part.get("grip"),
             "sponge_grip_rad": foam.get("grip"), "stance": stance.tolist(), "joint_room_deg": plan["joint_room_deg"],
             "handle_turn_deg": plan["turn"], "sponge_center": np.asarray(pinch, float).tolist(),
             "sponge_seen_at": np.asarray(sponge, float).tolist(), "box_clearance_m": float(plan["box_clearance"]),
             "sponge_heading_rad": float(plan["grasp"][0]), "part_held_up_mm": part.get("held_up_mm"),
-            "part_circled": part.get("circled"),
+            "part_circled": part.get("circled"), "part_swung_rad": part.get("swung"), "part_standing": part.get("standing"),
             "part_caught": part.get("caught"),
             "hand_rolled": bool(plan["grasp"][1]), "turned_on_table": plan["reseat"] is not None,
             "reseat": {key: foam[key] for key in ("first_grip", "turn_grip", "dropped", "reseated") if key in foam}}

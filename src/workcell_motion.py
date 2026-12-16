@@ -342,13 +342,14 @@ class WorkcellMotion:
 
     # -- overlapping moves ---------------------------------------------------------------------
     def send(self, arm, waypoints, *, frame="chamber", speed=.7, turn=2., acceleration=3.5, times=None,
-             joint_speed=1.25, blend=False):
+             joint_speed=1.25, blend=False, keep_speed=False):
         """Start an arm through (position, rotation) waypoints; a rotation of None keeps the last one.
 
         The curve runs in the background of every step and ends at rest. Returns its duration in
         seconds. ``times`` fixes the arrival times; otherwise they follow from the limits. With
         ``blend`` it sets off at the speed the arm's reference has (else from rest), so that a move
-        sent while another one is still under way takes over from it without stopping.
+        sent while another one is still under way takes over from it without stopping. It then sets off slower if its
+        speed would carry it past its end or off its way, unless ``keep_speed`` (give ``times`` to suit that speed).
         """
         task = self._task(arm)
         start = self.reference(arm, frame)
@@ -369,7 +370,7 @@ class WorkcellMotion:
             peak_speed, peak_turn, peak_acceleration = curve.peaks()
             curve = curve.stretched(max(peak_speed / speed, peak_turn / turn,
                                         np.sqrt(peak_acceleration / acceleration), .2))
-        if velocity is not None:
+        if velocity is not None and not keep_speed:
             # Going on at that speed for the whole move would carry the hand past its end and back, and going
             # sideways to its way would swing it off that way (by up to 4/27 of the speed times the duration): set
             # off slower if need be.

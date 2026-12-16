@@ -38,6 +38,12 @@ VERTICAL_DISK_CENTER = np.array([-.3066, .0132, 0.])
 # the right arm off its joint limits, while their pads close flat on the front and the back of the bar.
 HANDLE_TIP_Z = .980
 RISE_BLEND_SHARE = .8          # of the rise out of the chamber after which a blended carry takes over
+# With a blended carry the part rises only to the height it is carried at (stage3_pack.CARRY_TIP), not past it and
+# back, and the carry takes over still on the way up once the fingertips are BLEND_FROM_TIP_Z high: the disk then lies
+# 19 cm inside the wall and is over the rim (1.12) within a few cm across. Rising .32 and stopping hard at the top, the
+# hand then set off sideways with the robot at once (v35: 5 m/s^2 down at the top, 3.6 across). None: as before.
+BLEND_RISE_TIP_Z = 1.25
+BLEND_FROM_TIP_Z = 1.12
 PART_HELD_RAD = 1.67     # the fingers stop short of this on the handle and near 1.70 when they miss it
 PART_GRASP = pointing_down(27.9, 90., 0.)
 # Keep the arm clear of the front rim as it rotates into the grasp posture.
@@ -338,8 +344,10 @@ def lift_out_part(motion, outcome, *, arm=1, center=(0., 0.), tip_z=HANDLE_TIP_Z
             motion.carry(arm)
             if rise is None:
                 return
-            yield from motion.move(arm, [(wrist_at([x, y, tip_z + rise], rotation), rotation)], speed=.8,
-                                   share=RISE_BLEND_SHARE if blend else 1.)
+            top, share = tip_z + rise, RISE_BLEND_SHARE if blend else 1.
+            if blend and BLEND_RISE_TIP_Z is not None:
+                top, share = BLEND_RISE_TIP_Z, (BLEND_FROM_TIP_Z - tip_z) / (BLEND_RISE_TIP_Z - tip_z)
+            yield from motion.move(arm, [(wrist_at([x, y, top], rotation), rotation)], speed=.8, share=share)
             outcome["grip"] = motion.grip(arm)
             outcome["held"] = .15 < outcome["grip"] < PART_HELD_RAD
             if outcome["held"]:
