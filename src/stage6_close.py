@@ -161,13 +161,15 @@ def close_lid_from_the_side(motion, report, *, rate=None, under_way=False):
     beside = start + [0., -SIDE_OUT, 0.]
     front = beside + [-SIDE_FRONT, 0., 0.]
     stance = side_stance()
-    motion.grip_to(1, -1.)
     if under_way:
         yield from motion.until(lambda: motion.progress(1) >= SIDE_RISEN_SHARE, 1.5)
     else:
         wrist = motion.in_chamber(1)
         head_for_the_side(motion)
         yield from motion.move(1, [(wrist[:3, 3] + [0., 0., SIDE_RAISE], None)], speed=1.)
+    # The fingers close only now, clear of the new part: closed as the hand set off up, .15 s after letting go, they
+    # could catch the top bar of its handle on the way and tip the part off the support (v34 s2929 ep12, 11/13).
+    motion.grip_to(1, -1.)
     # Held still in the base frame while the robot turns, the hand stays off to the right of the chamber.
     motion.send(1, [seen_from(stance, (front, rotation))], frame="base", speed=1., turn=2.5, joint_speed=1.6,
                 blend=under_way)
