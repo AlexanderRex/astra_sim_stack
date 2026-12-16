@@ -7,12 +7,12 @@ import cv2
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from astra.perception.galbot import read_sensors
 from astra.perception.localization import _table
-from astra.perception.lid_localization import closed_lid_anchor
-from astra.perception.chamber_localization import DISK_Z, RIM_Z, open_chamber_anchor
-from astra.perception.circle_localization import fit_circle
-from astra.perception.packing_box import box_center
-from astra.perception.workcell_geometry import TABLE_HEIGHT, TABLE_TO_CHAMBER, find_support, front_heading
+from stage1_rgb_push import closed_lid_anchor, raised_lid_angle
+from stage2_extract import DISK_Z, OUTLINE_RING, find_lifted_disk, find_partial_rim, find_support, fit_circle, open_chamber_anchor
+from stage3_pack import box_center
+from stage4_wipe import TABLE_HEIGHT, TABLE_TO_CHAMBER, front_heading, table_center_from_chamber
 from workcell_motion import WorkcellMotion
 
 
@@ -34,64 +34,6 @@ TRAY_LIFT = (
 )
 
 
-def find_partial_rim(rgb, camera, prior):
-    """Fit the square cavity rim when a carried part hides one of its edges."""
-    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-    lines = cv2.createLineSegmentDetector().detect(gray)[0]
-    if lines is None:
-        return None
-    candidate_centers, candidate_yaws = [], []
-    for line in lines.reshape(-1, 2, 2):
-        if np.linalg.norm(line[1] - line[0]) < 48:
-            continue
-        ends = camera.pixels_on_plane(line, RIM_Z)[:, :2]
-        if not np.isfinite(ends).all():
-            continue
-        vector = ends[1] - ends[0]
-        length = np.linalg.norm(vector)
-        if not .28 < length < .81:
-            continue
-        tangent = vector / length
-        normal = np.array([-tangent[1], tangent[0]])
-        yaw = (np.arctan2(tangent[1], tangent[0]) + np.pi / 4) % (np.pi / 2) - np.pi / 4
-        for sign in (-1., 1.):
-            middle = ends.mean(axis=0) + sign * .35 * normal
-            for offset in np.linspace(-.16, .16, 9):
-                center = middle + offset * tangent
-                if .48 <= center[0] <= 1.26 and np.linalg.norm(center - prior) < .46:
-                    candidate_centers.append(center)
-                    candidate_yaws.append(yaw)
-    if not candidate_centers:
-        return None
-
-    centers = np.asarray(candidate_centers)
-    yaws = np.asarray(candidate_yaws)
-    corners = .35 * np.array([[-1., -1., 0.], [-1., 1., 0.], [1., 1., 0.], [1., -1., 0.]])
-    segments = np.roll(corners, -1, axis=0) - corners
-    samples = corners[:, None] + segments[:, None] * np.linspace(.08, .92, 25)[None, :, None]
-    frame = Rotation.from_euler("z", yaws[:, None]).as_matrix()[:, :2, :2]
-    perimeter = centers[:, None, None] + samples[None, :, :, :2] @ frame.transpose(0, 2, 1)[:, None]
-    pixels = camera.project(np.c_[perimeter.reshape(-1, 2), np.full(perimeter.size // 2, RIM_Z)])
-    valid = np.isfinite(pixels).all(axis=1)
-    x, y = np.rint(np.where(valid[:, None], pixels, -1.)).astype(int).T
-    valid &= (x >= 1) & (x < camera.width - 1) & (y >= 1) & (y < camera.height - 1)
-    edges = cv2.Canny(gray, 20, 58)
-    distance = cv2.distanceTransform((edges == 0).astype(np.uint8), cv2.DIST_L2, 3)
-    support = np.zeros(len(pixels))
-    support[valid] = np.exp(-distance[y[valid], x[valid]] / 2.2)
-    coverage = support.reshape(len(centers), 4, -1).mean(axis=2)
-    adjacent = np.minimum(coverage, np.roll(coverage, -1, axis=1)).max(axis=1)
-    score = .72 * adjacent + .28 * coverage.mean(axis=1) - .34 * np.linalg.norm(centers - prior, axis=1)
-    index = int(np.argmax(score))
-    if score[index] < .36:
-        return None
-    center = centers[index]
-    seat = find_support(rgb, camera, center)
-    if seat is None or np.linalg.norm(seat - center) > .11:
-        return None
-    return np.r_[seat, DISK_Z], float(yaws[index])
-
-
 def find_replacement(rgb, camera, prediction, yaw):
     """Fit a circular disk outline near the measured replacement tray."""
     tray = box_center(rgb, camera, prediction, yaw)
@@ -108,10 +50,49 @@ def find_seated_replacement(rgb, camera, center):
     return fit_circle(rgb, camera, center, offsets, radii, DISK_Z, .80, .46)
 
 
-def install_part(env, observation, output, *, refine_seating=True, require_open_lid=False):
+def retry_disk_center(rgb, camera, reference, yaw):
+    """Recheck a large apparent jump against the disk outline without the tray rim."""
+    tray_fit = find_replacement(rgb, camera, reference, yaw)
+    if tray_fit is not None and np.linalg.norm(tray_fit[:2] - reference) <= .035:
+        return tray_fit
+    outline = fit_circle(rgb, camera, reference, np.linspace(-.035, .035, 15),
+                         (.145, .149, .153, .157), REPLACEMENT_Z, 1.45, .49)
+    if outline is not None and np.linalg.norm(outline - reference) <= .035:
+        return np.r_[outline, REPLACEMENT_Z]
+    return tray_fit
+
+
+def visible_disk_edge(rgb, camera, disk):
+    """Check for a bright inner edge around the 30 cm replacement disk."""
+    points = np.vstack([disk + radius * OUTLINE_RING for radius in (.134, .166)])
+    pixels = camera.project(np.c_[points, np.full(len(points), DISK_Z)])
+    if not np.isfinite(pixels).all():
+        return False
+    x, y = np.rint(pixels).astype(int).T
+    if np.any((x < 0) | (x >= camera.width) | (y < 0) | (y >= camera.height)):
+        return False
+    inner, outer = np.split(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)[y, x].astype(float), 2)
+    return np.mean(inner - outer > 22.) >= .60
+
+
+def consistent_seat_view(samples, disk, center, exposed_support, grip):
+    """Allow one glare-obscured frame between two centered outline fits."""
+    if exposed_support or grip > .18 or (disk is not None and np.linalg.norm(disk - center) > .055):
+        samples.clear()
+        return False
+    if disk is not None and any(old is not None and np.linalg.norm(disk - old) <= .020 for old in samples):
+        return True
+    samples.append(disk)
+    del samples[:-2]
+    return False
+
+
+def install_part(env, observation, output, *, refine_seating=True, require_open_lid=False,
+                 chamber_view=None):
     """Run the camera-guided pickup, transfer, and seating of the new part."""
     motion = WorkcellMotion(env, observation)
     trace = []
+    pinch_offset = np.zeros(3)
 
     def tuck():
         for arm, wrist in enumerate(motion.arm_poses()):
@@ -120,19 +101,29 @@ def install_part(env, observation, output, *, refine_seating=True, require_open_
                 return False
         return motion.hold(15)
 
+    table_prior = None
+    if chamber_view is not None:
+        center, yaw = chamber_view
+        table_prior = table_center_from_chamber(center[:2], yaw), yaw
+
     def table_pose():
         table = _table(*motion.head(), TABLE_HEIGHT)
         if table is None:
             return None
         turn = motion.pose[:2, :2]
         center = turn @ np.asarray(table.base_xyz_m[:2]) + motion.pose[:2, 2]
-        return center, motion.yaw + front_heading(table.yaw_rad)
+        heading = motion.yaw + front_heading(table.yaw_rad)
+        if table_prior is not None:
+            expected, expected_heading = table_prior
+            if np.linalg.norm(center - expected) > .24 or abs(heading - expected_heading) > .24:
+                return None
+        return center, heading
 
     def acquire(expected, heading, *, tracking=False):
         relative = motion.relative_xy(expected)
         found = find_replacement(*motion.head(), relative, heading - motion.yaw)
-        if (tracking and found is not None and relative[0] < .68
-                and np.linalg.norm(found[:2] - relative) > .060):
+        max_error = .060 if tracking and relative[0] < .68 else .140
+        if found is not None and np.linalg.norm(found[:2] - relative) > max_error:
             return None
         return found
 
@@ -147,6 +138,12 @@ def install_part(env, observation, output, *, refine_seating=True, require_open_
                 table = table_pose()
                 if table is not None and abs(table[1] - heading) <= .14:
                     heading = table[1]
+                    # The shiny chamber side and the tray can both fit a circle.
+                    # Re-anchor a drifting disk track to the observed tabletop.
+                    tray = table[0] + Rotation.from_euler("z", heading).apply([*TRAY_FROM_TABLE, 0.])[:2]
+                    if np.linalg.norm(tray - source_xy) > .09:
+                        trace.append({"tick": motion.tick, "tray_track_correction_m": (tray - source_xy).tolist()})
+                        source_xy = tray
             yaw_error = (heading - motion.yaw + np.pi) % (2. * np.pi) - np.pi
             frame = Rotation.from_euler("z", yaw_error).as_matrix()[:2, :2]
             desired = frame @ PICKUP_STANCE
@@ -163,8 +160,15 @@ def install_part(env, observation, output, *, refine_seating=True, require_open_
                     if not motion.hold(18, track=True):
                         return None
                     measured = acquire(source_xy, heading, tracking=True)
-                    if (measured is not None and np.linalg.norm(measured[:2] - desired) <= .045
+                    stopped_yaw = (heading - motion.yaw + np.pi) % (2. * np.pi) - np.pi
+                    stopped_target = Rotation.from_euler("z", stopped_yaw).apply([*PICKUP_STANCE, 0.])[:2]
+                    if measured is None:
+                        continue
+                    position_error = float(np.linalg.norm(measured[:2] - stopped_target))
+                    if (abs(stopped_yaw) <= .072 and position_error <= .045
                             and np.linalg.norm(measured[:2] - source[:2]) <= .030):
+                        trace.append({"tick": motion.tick, "pickup_stance_error_m": position_error,
+                                      "pickup_heading_error_rad": stopped_yaw})
                         return measured, heading
                     continue
                 speed = np.clip(1.6 * error, [-.115, -.14], [.115, .14])
@@ -191,16 +195,46 @@ def install_part(env, observation, output, *, refine_seating=True, require_open_
         def move_waypoint(xyz, quat, ticks):
             return motion.wrist(1, target + frame.apply(xyz), frame * Rotation.from_quat(quat), ticks)
 
-        trace.append({"tick": motion.tick, "replacement_m": target.tolist()})
-        if not all(move_waypoint(*waypoint) for waypoint in TRAY_GRASP):
-            return False
-        motion.action[0, 15] = -1.
-        for waypoint in TRAY_LIFT:
-            if not move_waypoint(*waypoint):
+        reference = target.copy()
+        shoulder_limited = False
+        for attempt, bias in enumerate(((0., 0., 0.), (-.018, .018, -.012), (.015, -.018, -.008)), start=1):
+            if attempt > 1:
+                # The wrist is clear after the failed lift. Reacquire the
+                # disk before applying a small correction to the pinch.
+                if not motion.settle_gripper(1, 1., 24) or not tuck():
+                    return False
+                measured = retry_disk_center(*motion.head(), reference[:2], heading - motion.yaw)
+                if measured is None or np.linalg.norm(measured[:2] - reference[:2]) > .075:
+                    return False
+                target = measured + frame.apply(bias)
+                if shoulder_limited:
+                    # A small change to the pinch cannot free a saturated
+                    # shoulder. Turn the wrist above the aisle before descent.
+                    aisle = [.50, -.45, 1.45]
+                    current = Rotation.from_quat(motion.arm_poses()[1, 3:])
+                    turned = current * Rotation.from_euler("z", -135., degrees=True)
+                    if not (motion.wrist(1, aisle, current, 55)
+                            and motion.wrist(1, aisle, turned, 85) and motion.hold(15)):
+                        return False
+                    trace.append({"tick": motion.tick, "tray_shoulder_recovery": True})
+            trace.append({"tick": motion.tick, "replacement_m": target.tolist(), "grasp_attempt": attempt})
+            if not all(move_waypoint(*waypoint) for waypoint in TRAY_GRASP):
                 return False
-            trace.append({"tick": motion.tick, "contact_wrist_m": motion.arm_poses()[1, :3].tolist(),
-                          "gripper_rad": motion.grip()})
-        return motion.hold(20) and holding_disk()
+            _, joints = read_sensors(motion.observation)
+            shoulder_limited = joints[motion.calibration.joints["right_arm_joint1"][0]] < np.deg2rad(-170.)
+            motion.action[0, 15] = -1.
+            for waypoint in TRAY_LIFT:
+                if not move_waypoint(*waypoint):
+                    return False
+                trace.append({"tick": motion.tick, "contact_wrist_m": motion.arm_poses()[1, :3].tolist(),
+                              "gripper_rad": motion.grip()})
+            if not motion.hold(20):
+                return False
+            if holding_disk():
+                # Preserve the retry's off-center pinch in wrist coordinates.
+                pinch_offset[:] = Rotation.from_quat(TRAY_GRASP[-1][1]).inv().apply(bias)
+                return True
+        return False
 
     def transfer(chamber, frame, heading):
         behind = frame @ np.array([-.20, 0.])
@@ -263,15 +297,20 @@ def install_part(env, observation, output, *, refine_seating=True, require_open_
         return None
 
     def confirm_seated_replacement(center):
-        previous = None
-        for _ in range(4):
-            disk = find_seated_replacement(*motion.head(), center[:2])
-            if (disk is not None and previous is not None and motion.grip() <= .18
-                    and np.linalg.norm(disk - center[:2]) <= .055
-                    and np.linalg.norm(disk - previous) <= .020):
+        samples = []
+        for _ in range(6):
+            rgb, camera = motion.head()
+            disk = find_seated_replacement(rgb, camera, center[:2])
+            support = find_support(rgb, camera, center[:2])
+            exposed_support = support is not None and np.linalg.norm(support - center[:2]) <= .050
+            # A reflection on the part can also fit the smaller support.
+            # Resolve competing circles by checking the outer perimeter,
+            # then require the usual repeated observations and open jaws.
+            if exposed_support and disk is not None and np.linalg.norm(disk - center[:2]) <= .035:
+                exposed_support = not visible_disk_edge(rgb, camera, disk)
+            if consistent_seat_view(samples, disk, center[:2], exposed_support, motion.grip()):
                 trace.append({"tick": motion.tick, "verified_replacement_xy_m": disk.tolist()})
                 return True
-            previous = disk
             if not motion.hold(14):
                 return False
         return False
@@ -281,6 +320,26 @@ def install_part(env, observation, output, *, refine_seating=True, require_open_
                 and motion.wrist(1, position + [-.105, 0., .201], orientation, 72) and motion.hold(72)):
             return "insertion_interrupted"
         if require_open_lid and not confirm_seated_replacement(center):
+            rgb, camera = motion.head()
+            support = find_support(rgb, camera, center[:2])
+            wrist = motion.arm_poses()[1]
+            raised_disk = find_lifted_disk(rgb, camera, wrist)
+            still_at_wrist = raised_disk is not None and bool(np.linalg.norm(raised_disk - center[:2]) <= .21)
+            exposed_support = support is not None and np.linalg.norm(support - center[:2]) <= .050
+            if still_at_wrist or exposed_support:
+                # An open finger can remain threaded through the handle.
+                # Lower the part, slide parallel to the seat, then lift.
+                outward = orientation.apply([1., 0., 0.])
+                outward[2] = 0.
+                outward *= .115 / np.linalg.norm(outward)
+                clear = position + outward
+                trace.append({"tick": motion.tick, "retry_threaded_replacement_release": True,
+                              "replacement_still_at_wrist": still_at_wrist})
+                if not (motion.wrist(1, position + [0., 0., .060], orientation, 72)
+                        and motion.wrist(1, position, orientation, 45) and motion.hold(24)
+                        and motion.wrist(1, clear, orientation, 65) and motion.hold(20)
+                        and motion.wrist(1, clear + [0., 0., .21], orientation, 64)):
+                    return "insertion_interrupted"
             wrist = motion.arm_poses()[1]
             parked = [.24, min(wrist[1], -.37), max(1.34, wrist[2])]
             if not (motion.wrist(1, parked, Rotation.from_quat(wrist[3:]), 55)
@@ -296,15 +355,21 @@ def install_part(env, observation, output, *, refine_seating=True, require_open_
             center[:2] = refined
         q = frame * INSERT_Q
         position = center + frame.apply([-.220, -.095, .209])
+        # The tool turns between pickup and insertion. Compensate the pinch
+        # in the seating plane without driving the wrist below release height.
+        position[:2] += q.apply(pinch_offset)[:2]
         high = position + np.array([0., 0., .235])
         trace.append({"tick": motion.tick, "seat_m": center.tolist(), "support_visible": refined is not None,
                       "insert_wrist_m": position.tolist()})
         if not motion.wrist(1, high, q, 95):
             return "insertion_interrupted"
         if require_open_lid:
-            roof = closed_lid_anchor(*motion.head(), require_panel=False)
+            rgb, camera = motion.head()
+            roof = closed_lid_anchor(rgb, camera)
             if roof is not None and np.linalg.norm(roof[0] - center[:2]) <= .13:
-                return "lid_closed_at_insertion"
+                angle = raised_lid_angle(rgb, camera, center, heading, clipped=True)
+                if angle is None:
+                    return "lid_closed_at_insertion"
         if not (motion.wrist(1, position, q, 95) and motion.hold(37) and holding_disk()):
             return "insertion_interrupted"
 
@@ -337,7 +402,7 @@ def install_part(env, observation, output, *, refine_seating=True, require_open_
     def run():
         if not tuck():
             return "installation_initialization_failed"
-        table = table_pose()
+        table = table_pose() or table_prior
         if table is None and motion.drive(np.array([-.17, 0.]), 0.):
             table = table_pose()
         if table is None:
@@ -346,39 +411,52 @@ def install_part(env, observation, output, *, refine_seating=True, require_open_
         trace.append({"tick": motion.tick, "table_xy_m": table_center.tolist(), "table_heading_rad": heading})
         frame = Rotation.from_euler("z", heading).as_matrix()[:2, :2]
         expected = table_center + frame @ TRAY_FROM_TABLE
-        source = acquire(expected, heading)
-        if source is None:
-            # An offset start can put the tray near the edge of the head
-            # image. Move sideways with the arms tucked until
-            # the tray is centered, then confirm it from the new viewpoint.
-            for distance in (.80, .65):
-                viewing_stance = np.array([distance, PICKUP_STANCE[1]])
-                viewing_position = expected - frame @ viewing_stance
-                if not motion.drive(viewing_position, heading, tolerance=.040,
-                                    heading_tolerance=.090, speed_limit=.17) and motion.finished:
-                    return "replacement_view_interrupted"
-                latest = table_pose()
-                if latest is not None:
-                    measured_center, measured_heading = latest
-                    if np.linalg.norm(measured_center - table_center) <= .21 and abs(measured_heading - heading) <= .24:
-                        table_center, heading = measured_center, measured_heading
-                        frame = Rotation.from_euler("z", heading).as_matrix()[:2, :2]
-                        expected = table_center + frame @ TRAY_FROM_TABLE
-                source = acquire(expected, heading)
-                trace.append({"tick": motion.tick, "tray_view_stand_off_m": distance,
-                              "expected_tray_xy_m": motion.relative_xy(expected).tolist(),
-                              "replacement_in_view": source is not None})
-                if source is not None:
-                    break
-        if source is None:
-            return "replacement_not_visible"
+        def view_source(distance):
+            nonlocal table_center, heading, frame, expected
+            # The chamber can hide part of the tray. Shift sideways with the
+            # wrists tucked, then verify the outline from the new viewpoint.
+            viewing_stance = np.array([distance, PICKUP_STANCE[1]])
+            viewing_position = expected - frame @ viewing_stance
+            if not motion.drive(viewing_position, heading, tolerance=.040,
+                                heading_tolerance=.090, speed_limit=.17) and motion.finished:
+                return None
+            latest = table_pose()
+            if latest is not None:
+                measured_center, measured_heading = latest
+                if np.linalg.norm(measured_center - table_center) <= .21 and abs(measured_heading - heading) <= .24:
+                    table_center, heading = measured_center, measured_heading
+                    frame = Rotation.from_euler("z", heading).as_matrix()[:2, :2]
+                    expected = table_center + frame @ TRAY_FROM_TABLE
+            source = acquire(expected, heading)
+            trace.append({"tick": motion.tick, "tray_view_stand_off_m": distance,
+                          "expected_tray_xy_m": motion.relative_xy(expected).tolist(),
+                          "replacement_in_view": source is not None})
+            return source
 
-        source_xy = motion.pose[:2, :2] @ source[:2] + motion.pose[:2, 2]
-        pickup = source_xy - frame @ PICKUP_STANCE
-        trace.append({"tick": motion.tick, "source_xy_m": source_xy.tolist(), "pickup_base_xy_m": pickup.tolist()})
-        pickup = align_pickup(source_xy, heading)
+        def approach_source(source):
+            xy = motion.pose[:2, :2] @ source[:2] + motion.pose[:2, 2]
+            pickup = xy - frame @ PICKUP_STANCE
+            trace.append({"tick": motion.tick, "source_xy_m": xy.tolist(), "pickup_base_xy_m": pickup.tolist()})
+            return align_pickup(xy, heading)
+
+        source = acquire(expected, heading)
+        pickup = None
+        if source is not None:
+            pickup = approach_source(source)
+        saw_source = source is not None
+        # A partial disk fit can start the alignment without surviving the
+        # approach. Reuse the clear viewing stances before giving up.
+        for distance in (.80, .65):
+            if pickup is not None or motion.finished:
+                break
+            source = view_source(distance)
+            if source is not None:
+                saw_source = True
+                pickup = approach_source(source)
         if pickup is None:
-            return "replacement_alignment_failed"
+            if motion.finished:
+                return "replacement_view_interrupted"
+            return "replacement_alignment_failed" if saw_source else "replacement_not_visible"
         source, heading = pickup
         frame = Rotation.from_euler("z", heading).as_matrix()[:2, :2]
         if not grasp(source, heading):

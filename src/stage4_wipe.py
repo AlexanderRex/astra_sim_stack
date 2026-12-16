@@ -11,13 +11,15 @@ from scipy.spatial.transform import Rotation, Slerp
 from astra.perception.galbot import GalbotCalibration, array, read_sensors
 from astra.perception.localization import _mask_at, _table, _table_masks
 from astra.perception.planar_odometry import PlanarOdometry
-from astra.perception.chamber_localization import DISK_Z, RIM_Z, open_chamber_anchor
-from astra.perception.workcell_geometry import TABLE_HEIGHT, TABLE_TO_CHAMBER, find_support, front_heading
+from stage2_extract import DISK_Z, find_partial_rim, find_support, open_chamber_anchor
 
 
 HALF_SPONGE = np.array([.05, .025, .015])
 SPONGE_IN_TOOL = np.array([-.2753, -.0008, .0129])
 SPONGE_ROTATION = Rotation.from_quat([.3278, .0087, -.9446, .0158])
+TABLE_HEIGHT = .718
+TABLE_TO_CHAMBER = np.array([-.258, .522])
+TABLE_TO_SPONGE_RETURN = np.array([-.27, -.36])
 # The quaternion of each wrist pose is expressed in the chamber-facing frame.
 # Normals point from the cavity interior into the surface.
 PRESSES = (
@@ -31,6 +33,8 @@ RETURN_Q = (.251, -.935, .09, .232)
 # Roll the sponge's long axis level with the left wall on the alternate track.
 LEFT_WALL_ALTERNATE_Q = (.621804, -.670513, .403215, .034491)
 BACK_WALL_LOWER_Q = (.33869, -.32631, .88205, .02837)
+# Reduce the corner load while keeping the forward stroke in arm reach.
+BACK_WALL_FACE_Q = (.384882, -.292650, .874039, -.047719)
 # Roll the wrist on the opposite-side retry while keeping the front face
 # of the foam aimed roughly along the back-wall normal.
 BACK_WALL_RETRY_Q = (.32539, -.13579, .93062, .09817)
@@ -38,6 +42,24 @@ BACK_WALL_RETRY_Q = (.32539, -.13579, .93062, .09817)
 # along the normal than the rigid tool estimate predicts.
 RIGHT_WALL_CONTACT_GAP = .032
 RIGHT_WALL_MIN_DEFLECTION = .015
+RIGHT_WALL_RELIEF_M_PER_RAD = .23
+
+
+def right_wall_load_gap(closing):
+    # As the jaws close the foam can project farther than the rigid model.
+    return .046 if closing >= .012 else .040
+
+
+def right_wall_loaded(gap, lag, closing):
+    """Account for commanded pressure relief as the jaws close on the foam."""
+    relief = RIGHT_WALL_RELIEF_M_PER_RAD * max(0., closing)
+    return gap <= right_wall_load_gap(closing) and lag >= max(RIGHT_WALL_MIN_DEFLECTION, .020 - relief)
+
+
+def right_wall_slip_onset(ticks, gap, closing, previous):
+    """Detect a rapidly closing grip before the first contact interval ends."""
+    return (6 <= ticks < 20 and gap <= RIGHT_WALL_CONTACT_GAP
+            and closing >= .010 and closing - previous >= .004)
 
 
 def weak_right_wall_feedback(clearance, grip_change):
@@ -75,7 +97,10 @@ def held_sponge_mask(rgb):
 
 def exposed_sponge_edge(rgb):
     """Measure the free end of the foam above the jaws in the wrist image."""
-    mask = held_sponge_mask(rgb)
+    return _edge_from_held_mask(held_sponge_mask(rgb))
+
+
+def _edge_from_held_mask(mask):
     if mask is None:
         return None
     middle = round(np.nonzero(mask)[1].mean())
@@ -136,6 +161,12 @@ def find_table_sponge(rgb, camera, prediction, forward, *, surface_z=TABLE_HEIGH
                       partial=False):
     """Fit the sponge's projected top rectangle and resolve its long-axis direction."""
     color = sponge_color(rgb)
+    cavity_fragment = partial and surface_z > TABLE_HEIGHT + .03
+    if cavity_fragment:
+        red, green, blue = rgb.astype(np.int16).transpose(2, 0, 1)
+        # The rim can hide most of the outline and shadow the exposed foam.
+        # Require a strong green tint to distinguish it from the metal.
+        color |= (green > 50) & (green - red > 22) & (blue - red > 10) & (green - blue >= 4)
     count, labels, stats, _ = cv2.connectedComponentsWithStats(color.astype(np.uint8))
     best = None
     for label in range(1, count):
@@ -147,7 +178,7 @@ def find_table_sponge(rgb, camera, prediction, forward, *, surface_z=TABLE_HEIGH
             continue
         center, sizes, degrees = cv2.minAreaRect(points.astype(np.float32))
         width, height = sorted(sizes)
-        min_length, min_width = (.047, .019) if partial else (.066, .025)
+        min_length, min_width = (.038, .018) if cavity_fragment else (.047, .019) if partial else (.066, .025)
         if not (min_length <= height <= .145 and min_width <= width <= .079):
             continue
         center = np.asarray(center)
@@ -163,6 +194,84 @@ def find_table_sponge(rgb, camera, prediction, forward, *, surface_z=TABLE_HEIGH
     return None if best is None else best[1:]
 
 
+def dropped_sponge_on_table(images, cameras):
+    """Check the return patch from two views after an unexpected release."""
+    if "right_wrist" not in images:
+        return None
+    table = _table(images["head"], cameras["head"], TABLE_HEIGHT)
+    if table is None or table.score < .50:
+        return None
+    yaw = front_heading(table.yaw_rad)
+    if abs(yaw) > .35:
+        return None
+    axes = Rotation.from_euler("z", yaw).as_matrix()[:2, :2]
+    patch = np.asarray(table.base_xyz_m[:2]) + axes @ TABLE_TO_SPONGE_RETURN
+    centers = []
+    for name in ("head", "right_wrist"):
+        found = find_table_sponge(images[name], cameras[name], patch, axes[:, 0], search_radius=.18)
+        if found is None:
+            return None
+        centers.append(found[0])
+    # A sponge on the floor or still falling projects to different
+    # tabletop positions along the two camera rays.
+    if np.linalg.norm(centers[0] - centers[1]) > .025:
+        return None
+    return np.mean(centers, axis=0)
+
+
+def steady_floor_load(samples):
+    """Allow one small jaw fluctuation over 45 ticks at a settled floor pose."""
+    if len(samples) < 10:
+        return False
+    openings, heights = np.asarray(samples[-10:]).T
+    return (np.min(openings) >= .006 and np.count_nonzero(openings >= .008) >= 9
+            and np.ptp(heights) <= .002)
+
+
+def steady_rear_compression(openings, positions):
+    """Detect sustained compression even if only the flat side is visible."""
+    return (len(openings) >= 50 and min(openings[-25:]) >= .030
+            and np.ptp(openings[-25:]) <= .016
+            and np.max(np.ptp(positions[-25:], axis=0)) <= .002)
+
+
+def stationary_wrist_load(samples, count, interval, tolerance):
+    """Require a continuous load window with little movement on any axis."""
+    if len(samples) < count or samples[-1][0] - samples[-count][0] != (count - 1) * interval:
+        return False
+    return np.max(np.ptp([position for _, position in samples[-count:]], axis=0)) <= tolerance
+
+
+def level_return_grip(orientation, gripper_rad):
+    """Keep a shallow grip from pointing down during the sideways drive."""
+    offset = orientation.apply(SPONGE_IN_TOOL)
+    horizontal = np.linalg.norm(offset[:2])
+    if gripper_rad < 1.18 or offset[2] > -.14 or horizontal < .10:
+        return None
+    axis = np.cross(offset, [0., 0., 1.]) / horizontal
+    pitch = np.arctan2(-offset[2], horizontal)
+    return Rotation.from_rotvec(axis * pitch) * orientation
+
+
+def needs_rear_regrasp(gripper_rad, mask):
+    """Detect foam hanging off the fingertips before loading the rear wall."""
+    if gripper_rad >= 1.39:
+        return True
+    if gripper_rad < 1.18 or mask is None or not mask.any():
+        return False
+    # A tilted sponge can still hold the jaws apart. Both ends move up
+    # in the wrist view as it slides out of the pinch.
+    edge = _edge_from_held_mask(mask)
+    return (edge is not None and edge < .25
+            and np.count_nonzero(mask[round(.65 * len(mask)):]) < .02 * np.count_nonzero(mask))
+
+
+def rear_edge_folding(free_edge, edge, free_mask, mask, gap, lag):
+    """On the upper track the exposed foam can fold back toward the jaws."""
+    return (free_edge is not None and edge is not None and edge - free_edge >= .026
+            and gap <= .036 and lag >= .012 and foam_deformation(free_mask, mask) >= .18)
+
+
 def find_sponge_return_spot(rgb, camera, nominal, level):
     """Find the nearest visible clear tabletop patch large enough for the sponge."""
     offsets = np.array([[0., 0.], [.07, 0.], [-.07, 0.], [0., -.07], [0., .07],
@@ -176,6 +285,11 @@ def find_sponge_return_spot(rgb, camera, nominal, level):
     covers = _mask_at(bright, pixels, camera).reshape(len(candidates), -1)
     usable = np.flatnonzero(covers[:, 4] & (covers.sum(axis=1) >= 8))
     return None if not len(usable) else candidates[usable[0]]
+
+
+def front_heading(table_yaw):
+    """Convert a front-side table view to an inward heading."""
+    return (table_yaw + np.pi) % np.pi - np.pi / 2
 
 
 def table_chamber_estimate(table):
@@ -216,137 +330,10 @@ def find_wipe_chamber(rgb, camera, previous=None):
     return np.r_[support, DISK_Z], heading
 
 
-def planar_rotation(yaw):
-    return Rotation.from_euler("z", yaw).as_matrix()[:2, :2]
-
-
-def raised_lid_angle(rgb, camera, center, heading, *, partial=False, clipped=False):
-    """Fit the elevated lid edge and sides using the calibrated hinge geometry."""
-    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-    edges = cv2.Canny(gray, 25, 70)
-    distance = cv2.distanceTransform((edges == 0).astype(np.uint8), cv2.DIST_L2, 3)
-    if clipped:
-        angles = np.deg2rad(np.arange(72.5, 90.1, 2.5))
-        offsets = np.array([(x, y) for x in np.linspace(-.065, .065, 7) for y in np.linspace(-.06, .06, 7)])
-        count = 25
-        side = np.linspace(.075, .68, count)
-    else:
-        angles = np.deg2rad(np.arange(12.5 if partial else 52.5, 90.1, 2.5))
-        offsets = np.array([(x, y) for x in (-.045, -.022, 0., .022, .045) for y in (-.04, -.02, 0., .02, .04)])
-        count = 21
-        side = np.linspace(.10, .66, count)
-    edge_length = np.r_[np.full(count, .698), np.tile(side, 2)]
-    edge_width = np.r_[np.linspace(-.31, .31, count), np.full(count, -.352), np.full(count, .352)]
-    if partial or clipped:
-        inner_lengths = np.linspace(.14, .63, 10) if clipped else np.linspace(.13, .64, 10)
-        inner_widths = np.linspace(-.27, .27, 9) if clipped else np.linspace(-.285, .285, 9)
-        inside_length, inside_width = np.meshgrid(inner_lengths, inner_widths)
-        edge_length = np.r_[edge_length, inside_length.ravel()]
-        edge_width = np.r_[edge_width, inside_width.ravel()]
-    points = np.empty((len(angles), len(offsets), len(edge_length), 3))
-    points[..., 0] = (.359 - np.cos(angles[:, None]) * edge_length)[:, None, :] + offsets[None, :, 0, None]
-    points[..., 1] = edge_width + offsets[None, :, 1, None]
-    points[..., 2] = (1.122 + np.sin(angles[:, None]) * edge_length)[:, None, :]
-    points[..., :2] = points[..., :2] @ planar_rotation(heading).T + np.asarray(center)[:2]
-    pixels = camera.project(points.reshape(-1, 3))
-    valid = np.isfinite(pixels).all(axis=1)
-    x, y = np.rint(np.where(valid[:, None], pixels, -1)).astype(int).T
-    valid &= (x > 0) & (y > 0) & (x < camera.width - 1) & (y < camera.height - 1)
-    support = np.zeros(len(pixels))
-    support[valid] = np.exp(-distance[y[valid], x[valid]] / 2.7)
-    samples = support.reshape(len(angles), len(offsets), -1)
-    edge_count = 3 * count
-    sides = samples[..., :edge_count].reshape(len(angles), len(offsets), 3, count).mean(axis=-1)
-    if clipped:
-        # Near the table, the full top edge can leave the image while both
-        # sides and the inside of the upright lid remain visible.
-        visible = valid.reshape(len(angles), len(offsets), -1)[..., :edge_count]
-        visible = visible.reshape(len(angles), len(offsets), 3, count).mean(axis=-1)
-        support = sides / np.maximum(visible, .25)
-        side_support = support[..., 1:]
-        metal = (np.ptp(rgb, axis=2) < 33) & (gray < 191)
-        material = np.zeros(len(pixels))
-        material[valid] = metal[y[valid], x[valid]]
-        coverage = material.reshape(len(angles), len(offsets), -1)[..., edge_count:].mean(axis=-1)
-        scores = (.46 * side_support.mean(axis=-1) + .25 * side_support.min(axis=-1)
-                  + .19 * sides[..., 0] + .10 * coverage - .32 * np.linalg.norm(offsets, axis=1))
-        scores[(visible[..., 1:].min(axis=-1) < .58) | (side_support.min(axis=-1) < .59) | (coverage < .60)] = 0.
-        row, column = np.unravel_index(int(np.argmax(scores)), scores.shape)
-        return float(angles[row]) if scores[row, column] >= .64 else None
-
-    scores = sides @ [.57, .215, .215] - .40 * np.linalg.norm(offsets, axis=1)
-    scores[(sides[..., 0] < .48) | (sides[..., 1:].sum(axis=-1) < .68)] = 0.
-    if partial:
-        metal = (np.ptp(rgb, axis=2) < 25) & (gray < 174)
-        material = np.zeros(len(pixels))
-        material[valid] = metal[y[valid], x[valid]]
-        coverage = material.reshape(len(angles), len(offsets), -1)[..., edge_count:].mean(axis=-1)
-        scores = sides @ [.55, .225, .225] + .30 * (coverage - .60) - .65 * np.linalg.norm(offsets, axis=1)
-        scores[(sides[..., 0] < .48) | (coverage < .58)] = 0.
-    row, column = np.unravel_index(int(np.argmax(scores)), scores.shape)
-    return float(angles[row]) if scores[row, column] >= (.64 if partial else .57) else None
-
-
-def find_partial_rim(rgb, camera, prior):
-    """Fit the square cavity rim when a carried part hides one of its edges."""
-    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-    lines = cv2.createLineSegmentDetector().detect(gray)[0]
-    if lines is None:
-        return None
-    candidate_centers, candidate_yaws = [], []
-    for line in lines.reshape(-1, 2, 2):
-        if np.linalg.norm(line[1] - line[0]) < 48:
-            continue
-        ends = camera.pixels_on_plane(line, RIM_Z)[:, :2]
-        if not np.isfinite(ends).all():
-            continue
-        vector = ends[1] - ends[0]
-        length = np.linalg.norm(vector)
-        if not .28 < length < .81:
-            continue
-        tangent = vector / length
-        normal = np.array([-tangent[1], tangent[0]])
-        yaw = (np.arctan2(tangent[1], tangent[0]) + np.pi / 4) % (np.pi / 2) - np.pi / 4
-        for sign in (-1., 1.):
-            middle = ends.mean(axis=0) + sign * .35 * normal
-            for offset in np.linspace(-.16, .16, 9):
-                center = middle + offset * tangent
-                if .48 <= center[0] <= 1.26 and np.linalg.norm(center - prior) < .46:
-                    candidate_centers.append(center)
-                    candidate_yaws.append(yaw)
-    if not candidate_centers:
-        return None
-
-    centers = np.asarray(candidate_centers)
-    yaws = np.asarray(candidate_yaws)
-    corners = .35 * np.array([[-1., -1., 0.], [-1., 1., 0.], [1., 1., 0.], [1., -1., 0.]])
-    segments = np.roll(corners, -1, axis=0) - corners
-    samples = corners[:, None] + segments[:, None] * np.linspace(.08, .92, 25)[None, :, None]
-    frame = Rotation.from_euler("z", yaws[:, None]).as_matrix()[:, :2, :2]
-    perimeter = centers[:, None, None] + samples[None, :, :, :2] @ frame.transpose(0, 2, 1)[:, None]
-    pixels = camera.project(np.c_[perimeter.reshape(-1, 2), np.full(perimeter.size // 2, RIM_Z)])
-    valid = np.isfinite(pixels).all(axis=1)
-    x, y = np.rint(np.where(valid[:, None], pixels, -1.)).astype(int).T
-    valid &= (x >= 1) & (x < camera.width - 1) & (y >= 1) & (y < camera.height - 1)
-    edges = cv2.Canny(gray, 20, 58)
-    distance = cv2.distanceTransform((edges == 0).astype(np.uint8), cv2.DIST_L2, 3)
-    support = np.zeros(len(pixels))
-    support[valid] = np.exp(-distance[y[valid], x[valid]] / 2.2)
-    coverage = support.reshape(len(centers), 4, -1).mean(axis=2)
-    adjacent = np.minimum(coverage, np.roll(coverage, -1, axis=1)).max(axis=1)
-    score = .72 * adjacent + .28 * coverage.mean(axis=1) - .34 * np.linalg.norm(centers - prior, axis=1)
-    index = int(np.argmax(score))
-    if score[index] < .36:
-        return None
-    center = centers[index]
-    seat = find_support(rgb, camera, center)
-    if seat is None or np.linalg.norm(seat - center) > .11:
-        return None
-    return np.r_[seat, DISK_Z], float(yaws[index])
-
-
 def dock_chamber_measurement(rgb, camera, center, heading, *, reacquire=False):
     """Locate the circular support that belongs to the visible raised lid."""
+    from stage1_rgb_push import raised_lid_angle
+
     limit = .32 if reacquire else .095
 
     def corroborated(anchor, *, needs_support=True):
@@ -362,6 +349,10 @@ def dock_chamber_measurement(rgb, camera, center, heading, *, reacquire=False):
         angle = raised_lid_angle(rgb, camera, support, yaw, partial=True)
         if angle is None or angle < np.deg2rad(65.):
             angle = raised_lid_angle(rgb, camera, support, yaw, clipped=True)
+        if angle is None or angle < np.deg2rad(65.):
+            # A close view can show the panel outline while glare defeats
+            # the material check used by the partial and cropped fits.
+            angle = raised_lid_angle(rgb, camera, support, yaw)
         return None if angle is None or angle < np.deg2rad(65.) else (np.r_[support, DISK_Z], yaw)
 
     rim = open_chamber_anchor(rgb, camera, max_rim_slope=.78, max_lateral=.66)
@@ -371,7 +362,28 @@ def dock_chamber_measurement(rgb, camera, center, heading, *, reacquire=False):
     observed = corroborated(table_chamber_estimate(_table(rgb, camera, TABLE_HEIGHT)))
     if observed is not None:
         return observed
-    return corroborated(find_partial_rim(rgb, camera, center[:2]), needs_support=False)
+    partial = find_partial_rim(rgb, camera, center[:2])
+    observed = corroborated(partial, needs_support=False)
+    if observed is not None:
+        return observed
+    # A loaded wrist can hide the rim. The visible support and raised lid
+    # can still corroborate the center and heading carried by the tracker.
+    support = find_support(rgb, camera, center[:2])
+    if support is None or np.linalg.norm(support - center[:2]) > .045:
+        return None
+    if reacquire and (partial is None or np.linalg.norm(partial[0][:2] - support) > .035):
+        return None
+    return corroborated((np.r_[support, DISK_Z], heading), needs_support=False)
+
+
+def same_docked_chamber(rgb, camera, position, heading):
+    """Verify a recent stationary dock from the rim and circular support."""
+    center = position - Rotation.from_euler("z", heading).apply([.009, 0., -.005])
+    rim = open_chamber_anchor(rgb, camera, max_rim_slope=.78, max_lateral=.66, near=center[:2])
+    if rim is None or abs(rim[1] - heading) > .04 or np.linalg.norm(rim[0][:2] - center[:2]) > .025:
+        return False
+    support = find_support(rgb, camera, center[:2])
+    return support is not None and np.linalg.norm(support - center[:2]) <= .018
 
 
 def press_targets(normal, plane_offset, bias, orientation, overtravel=.010, *, approach_clearance=0.):
@@ -402,7 +414,14 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
     chamber_orientation = None
     sponge_required = False
     grip_lost = False
+    returning_to_patch = False
     rear_support = None
+    carry_orientation = None
+    initial_dock_step = None
+    right_early_unload = False
+    right_stationary_load = False
+    sponge_in_tool = SPONGE_IN_TOOL.copy()
+    grasp_measured = False
 
     def measure():
         images, angles = read_sensors(observation)
@@ -460,21 +479,43 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
         _, measured_joints = read_sensors(observation)
         return calibration.arm_poses(measured_joints)[1]
 
-    def wrist(position, orientation, count, normal=None, dwell=0, *, right_wall_extent=None, stop_on_slip=None,
-              sample_load=None):
+    def sponge_offset_sample():
+        images, joints = read_sensors(observation)
+        if "right_wrist" not in images:
+            return None
+        actual = calibration.arm_poses(joints)[1]
+        tool = Rotation.from_quat(actual[3:])
+        expected = actual[:3] + tool.apply(SPONGE_IN_TOOL)
+        center = triangulate_held_sponge(images, calibration.cameras(joints), expected)
+        if center is None:
+            return None
+        return tool.inv().apply(center - expected)
+
+    def wrist(position, orientation, count, normal=None, dwell=0, *, right_wall_extent=None,
+              right_closing_limit=.029, stop_on_slip=None, sample_load=None):
+        nonlocal right_early_unload, right_stationary_load
+        if right_wall_extent is not None:
+            right_early_unload = False
+            right_stationary_load = False
         start = action[0, 7:14].copy()
         initial_grip = grip() if normal is not None else 0.
         settled_grip_change = 0.
         rear_limit = .020
         soften_until = 0
         right_contact_ticks = 0
+        right_relief_until = 0
+        right_load_samples = []
+        previous_right_closing = 0.
         initial_sponge_area = wrist_sponge_area() if right_wall_extent is not None else 0.
         recessed_sponge = initial_sponge_area > .126
         area_change = 0.
+        rear_press = normal is not None and normal[0] > .7
+        left_press = normal is not None and chamber_anchor is not None and normal[1] > .7
+        floor_press = normal is not None and normal[2] < -.7
         interp = Slerp([0., 1.], Rotation.from_quat([start[3:], orientation.as_quat()]))
         blend = np.linspace(0., 1., count + 1)[1:]
         for fraction in itertools.chain(blend, itertools.repeat(1., dwell)):
-            if stop_on_slip is not None and steps % 3 == 0 and stop_on_slip():
+            if stop_on_slip is not None and (rear_press or left_press or floor_press or steps % 3 == 0) and stop_on_slip():
                 break
             target = start[:3] + fraction * (position - start[:3])
             if normal is not None:
@@ -490,24 +531,50 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
                 if right_wall_extent is not None:
                     closing = grip() - initial_grip
                     grip_change = abs(closing)
-                    if closing > .029 or closing < -.070:
+                    clearance = sponge_wall_clearance((0., -1., 0.), right_wall_extent, measured)
+                    # A sharp closure after sustained load can release the
+                    # sponge before the ordinary displacement limit reacts.
+                    quick_slip = (right_contact_ticks >= 20 and closing >= .018
+                                  and closing - previous_right_closing >= .006)
+                    deforming_slip = (closing >= .012 and previous_right_closing >= .010 and clearance <= .038
+                                      and sponge_area_change(initial_sponge_area) >= .085)
+                    if right_wall_slip_onset(right_contact_ticks, clearance, closing, previous_right_closing):
+                        right_relief_until = steps + 20
+                        trace.append({"step": steps, "right_early_relief_rad": closing})
+                    previous_right_closing = closing
+                    right_early_unload = quick_slip or deforming_slip
+                    if closing > right_closing_limit or closing < -.070 or right_early_unload:
                         # End pressure and retreat horizontally if the sponge shifts in the jaws.
                         trace.append({"step": steps, "right_wall_grip_shift_rad": closing,
                                       "right_wall_contact_ticks_at_shift": right_contact_ticks})
                         return None
-                    clearance = sponge_wall_clearance((0., -1., 0.), right_wall_extent, measured)
                     if right_contact_ticks >= 18 and steps % 6 == 0:
                         area_change = max(area_change, sponge_area_change(initial_sponge_area))
                     weak_feedback = weak_right_wall_feedback(clearance, closing)
                     weak_contact = right_contact_ticks >= 40 and (weak_feedback or grip_change < .0045)
                     limit = .028 if recessed_sponge or weak_contact else .024
-                    gain = .23
+                    gain = RIGHT_WALL_RELIEF_M_PER_RAD
+                    if steps < right_relief_until:
+                        # Keep the normal load without driving the foam
+                        # further out of the pinch while the jaws settle.
+                        limit = min(limit, .017 + gain * grip_change)
                     load = float((action[0, 7:10] - actual) @ normal)
                     contact = clearance <= RIGHT_WALL_CONTACT_GAP and load >= RIGHT_WALL_MIN_DEFLECTION
                     right_contact_ticks = right_contact_ticks + 1 if contact else 0
+                    # A flat foam face can sustain contact without a large
+                    # silhouette change. Measure the stationary loaded wrist.
+                    if right_wall_loaded(clearance, load, closing):
+                        right_load_samples.append((steps, actual))
+                    else:
+                        right_load_samples.clear()
+                    right_stationary_load = stationary_wrist_load(right_load_samples, 32, 1, .006)
                     right_hold = 60 if recessed_sponge or grip_change < .0045 else 40
                     if weak_feedback:
                         right_hold = 72
+                    elif closing >= .012 and area_change >= .08:
+                        # Continuing to press as the foam creeps out of the
+                        # jaws can make even a fast withdrawal lose it.
+                        right_hold = min(right_hold, 25)
                     if right_contact_ticks >= right_hold:
                         if clearance <= .012 and closing <= -.004:
                             # Wrist lag also accumulates on the way to the wall.
@@ -526,22 +593,23 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
                                       "right_wall_sponge_area_change": area_change})
                         break
                 elif chamber_anchor is not None and normal[1] > .7:
-                    limit = .034
+                    # A shallow grasp can roll free in a single tick at
+                    # full deflection. Keep the first stroke just above the
+                    # stationary load threshold in that case.
+                    limit = .024 if initial_grip >= 1.18 else .034
                 elif chamber_anchor is not None and normal[0] > .7:
                     # Back off during slip, then reload gradually once the
                     # jaws settle. A permanently softened stroke can bounce
                     # off the wall without maintaining continuous contact.
                     settled_grip_change = min(settled_grip_change, grip_change)
-                    if grip_change - settled_grip_change >= .014:
+                    if grip_change - settled_grip_change >= .007:
                         settled_grip_change = grip_change
                         rear_limit = .008
-                        soften_until = steps + 15
+                        soften_until = steps + 28
                     elif steps >= soften_until:
                         rear_limit = min(.020, rear_limit + .0006)
                     limit = rear_limit
                     grip_change -= settled_grip_change
-                if chamber_anchor is not None and abs(normal[2]) > .7:
-                    limit = .032
                 margin = max(.006, limit - gain * grip_change)
                 excess = max(0., float((target - actual) @ normal) - margin)
                 target -= excess * normal
@@ -554,12 +622,12 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
                       "gripper_rad": grip()})
         return True
 
-    def move_sponge(position, orientation, ticks, normal=None, dwell=0, *, right_wall_extent=None, stop_on_slip=None,
-                    sample_load=None):
+    def move_sponge(position, orientation, ticks, normal=None, dwell=0, *, right_wall_extent=None,
+                    right_closing_limit=.029, stop_on_slip=None, sample_load=None):
         tool = chamber_orientation * Rotation.from_quat(orientation)
-        target = chamber_position + chamber_orientation.apply(position) - tool.apply(SPONGE_IN_TOOL)
+        target = chamber_position + chamber_orientation.apply(position) - tool.apply(sponge_in_tool)
         return wrist(target, tool, ticks, normal, dwell, right_wall_extent=right_wall_extent,
-                     stop_on_slip=stop_on_slip, sample_load=sample_load)
+                     right_closing_limit=right_closing_limit, stop_on_slip=stop_on_slip, sample_load=sample_load)
 
     def stay_loaded():
         return .15 < grip() < 1.67
@@ -574,8 +642,14 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
 
     def recenter_before_press(name, retry):
         nonlocal chamber_position, chamber_orientation
+        at_initial_floor_dock = name == "floor" and retry == 0 and steps == initial_dock_step
         if not clear_wrist():
             return False
+        if name == "back" and carry_orientation is not None:
+            # Restore the initial carry angle before moving the base
+            # between a side-wall or rear-wall stroke and the rear approach.
+            if not wrist(np.array([.245, -.355, 1.465]), carry_orientation, 65) or not hold(18):
+                return False
         rgb, camera = measure()
         heading = chamber_orientation.as_euler("xyz")[2]
         anchor = dock_chamber_measurement(rgb, camera, chamber_position, heading)
@@ -583,6 +657,11 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
             center, heading = anchor
             chamber_orientation = Rotation.from_euler("z", heading)
             chamber_position = center + chamber_orientation.apply([.009, 0., -.005])
+        elif at_initial_floor_dock and same_docked_chamber(rgb, camera, chamber_position, heading):
+            # The first floor stroke shares the initial dock. Only the arm
+            # has moved, and its new pose can obscure the raised lid edge.
+            trace.append({"step": steps, "floor_preserved_camera_dock_m": chamber_position.tolist()})
+            return True
         # The right hand has more lateral travel when the base is beside
         # that wall instead of staying at the center of the cavity.
         lateral = -.170
@@ -599,7 +678,7 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
         elif name == "back":
             # The opposite lane keeps the arm away from the side tray.
             lateral = -.435 if retry else -.025
-        return align_wipe_stance(lateral=lateral)
+        return align_with_reacquisition(lateral=lateral, rear_transfer=name == "back")
 
     def settle_wrist_height(tolerance, limit, *, moving_extension=0):
         previous = float("inf")
@@ -619,7 +698,7 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
         if wrist is None:
             wrist = measured_wrist()
         orientation = Rotation.from_quat(wrist[3:])
-        center = wrist[:3] + orientation.apply(SPONGE_IN_TOOL)
+        center = wrist[:3] + orientation.apply(sponge_in_tool)
         world_normal = chamber_orientation.apply(normal)
         half_width = np.abs((orientation * SPONGE_ROTATION).inv().apply(world_normal)) @ HALF_SPONGE
         return float(extent - (center - chamber_position) @ world_normal - half_width)
@@ -633,10 +712,15 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
 
     def wipe_face(name, normal, extent, bias, tool, retry):
         """Return contact confidence after a safe withdrawal, or None if interrupted."""
+        nonlocal rear_support, grasp_measured, refresh_grasp
         # Allow travel for wrist tracking lag and sponge compliance.
         overtravel = {"left": .055, "right": .070, "back": .057}.get(name, .010)
         if chamber_anchor is not None and name == "front":
-            overtravel = .024 + .018 * retry
+            overtravel = .024 + .030 * retry
+            if retry:
+                # Move the second stroke up and across the front wall.
+                # Repeating the first track can leave the same gap.
+                bias = (bias[0], bias[1] + .045, bias[2] + .018)
         if chamber_anchor is not None and name == "left":
             overtravel = .066 + .014 * min(retry, 1)
             if retry and sponge_is_recessed():
@@ -646,36 +730,49 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
                 tool = LEFT_WALL_ALTERNATE_Q
                 bias = (bias[0] - .045, bias[1], bias[2] - .038)
         if chamber_anchor is not None and name == "right":
-            # Present more of the foam face to the wall so pressure does
-            # not roll the leading edge out of the fingers.
-            tool = (.42249, -.20285, .67069, .57492)
+            # Set the sponge's broad face parallel to the wall on entry.
+            # Keep the inclined stroke for a second approach to a new patch.
+            tool = ((.42249, -.20285, .67069, .57492) if retry
+                    else (.372256, -.239063, .589940, .675460))
             overtravel = .064 + .008 * retry
             if retry:
                 # Contact a different patch with the wrist less extended.
                 bias = (bias[0] - .052, bias[1], bias[2] - .012)
         if chamber_anchor is not None and name == "floor":
-            overtravel = .050 + .010 * retry
-        if chamber_anchor is not None and name == "back" and retry:
-            tool = BACK_WALL_RETRY_Q
-            overtravel += .012
-        # On a deeper left-wall retry the old fixed stroke could put the
-        # descending foam inside the wall before pressure control started.
-        entry_gap = .050 if chamber_anchor is not None and name == "left" and retry else 0.
+            overtravel = .050 + .010 * min(retry, 1)
+        if chamber_anchor is not None and name == "back":
+            tool = BACK_WALL_RETRY_Q if retry else BACK_WALL_FACE_Q
+            if retry:
+                overtravel += .012
+        # Keep the foam clear of the left wall during descent. Apply load
+        # only on the horizontal stroke after the wrist reaches its height.
+        entry_gap = .058 if chamber_anchor is not None and name == "left" else 0.
         approach, target = press_targets(normal, extent, bias, tool, overtravel, approach_clearance=entry_gap)
         below_lid = name == "back" and chamber_anchor is not None
         if name == "floor":
-            # The chamber has a raised disk support. Clean off-center.
-            approach[:2] = target[:2] = [-.20, .10]
+            # Allow for forward lag while the wrist pitches down. Keep the
+            # sponge clear of the raised disk support until load control starts.
+            approach[:2] = target[:2] = [-.24 if chamber_anchor is not None else -.20, .10]
+            if chamber_anchor is not None:
+                if retry:
+                    # Use a separate patch farther inside the floor and
+                    # still clear of the raised disk support.
+                    approach[:2] = target[:2] = [-.195, .145] if retry == 1 else [-.150, .220]
+                approach[2] += .045
         if name == "back":
             # Lower the sponge in clear space before advancing under the hinge.
             approach[0] -= .065
             if below_lid:
-                approach[1] = target[1] = .205 if retry else -.205
-                drop = .064 + .032 * retry
+                # Stay inward of the side rim on the first lane. The low
+                # entry can pin the wrist and turn the chassis under load.
+                approach[1] = target[1] = .205 if retry else -.170
+                drop = .096 if retry else .014
                 approach[2] -= drop
                 target[2] -= drop
         if name == "right" and chamber_anchor is not None:
-            approach[1] += .036
+            # Lower the flat face farther inside the cavity. The loaded
+            # wrist can lag laterally near the rim during this descent.
+            approach[1] += .036 if retry else .091
         if name == "left" and chamber_anchor is not None and retry:
             approach[2] -= .022
             target[2] -= .022
@@ -692,8 +789,43 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
             parking = np.array([.30, -.43, 1.49])
             current = Rotation.from_quat(measured_wrist()[3:])
             q = chamber_orientation * Rotation.from_quat(tool)
-            if not (wrist(parking, current, 27) and wrist(parking, q, 72)):
+            _, joints = read_sensors(observation)
+            shoulder_yaw = joints[calibration.joints["right_arm_joint1"][0]]
+            elbow = joints[calibration.joints["right_arm_joint4"][0]]
+            wrist_pitch = joints[calibration.joints["right_arm_joint6"][0]]
+            wrist_roll = joints[calibration.joints["right_arm_joint7"][0]]
+            turn = None
+            if name == "floor" and shoulder_yaw >= np.deg2rad(165.):
+                # Turning directly into the floor pose from the outboard
+                # shoulder limit can pin both the shoulder and wrist joints.
+                parking = np.array([.29, -.40, 1.49])
+                turn = q * Rotation.from_euler("x", -np.pi / 2)
+            elif (name == "floor" and elbow < np.deg2rad(-100.)
+                  and wrist_roll > np.deg2rad(40. if wrist_pitch < np.deg2rad(-40.) else 50.)):
+                # With the elbow folded the other way, a direct turn winds
+                # joint 7 into its positive stop. Unwind above the rim first.
+                parking = np.array([.38, -.48, 1.46])
+                turn = q * Rotation.from_euler("z", np.pi / 2)
+            if turn is not None:
+                if not (wrist(parking, current, 75) and wrist(parking, turn, 90)
+                        and wrist(parking, q, 100)):
+                    return None
+                trace.append({"step": steps, "floor_unwind_joints_rad":
+                              [float(shoulder_yaw), float(elbow), float(wrist_roll)]})
+            elif not (wrist(parking, current, 27) and wrist(parking, q, 72)):
                 return None
+            if not grasp_measured:
+                grasp_measured = True
+                # Different grasps can leave less foam projecting from the
+                # jaws. Correct its measured reach before entering the cavity.
+                offset = sponge_offset_sample()
+                if offset is not None and .012 <= offset[0] <= .055:
+                    if not hold(6):
+                        return None
+                    second = sponge_offset_sample()
+                    if second is not None and np.linalg.norm(second - offset) <= .012:
+                        sponge_in_tool[0] += float(np.clip((offset[0] + second[0]) * .5, .0, .040))
+                        trace.append({"step": steps, "sponge_reach_m": float(-sponge_in_tool[0])})
         if not move_sponge(high, tool, 55 if chamber_anchor is not None else 44):
             return None
         if chamber_anchor is not None and not settle_wrist_height(.075, 34):
@@ -739,79 +871,342 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
         guided_front = chamber_anchor is not None and name == "front"
         unload_front = False
         unload_left = False
+        left_grip_slipped = False
         rear_contact = False
         rear_hold_confirmed = False
         rear_grip_slipped = False
+        rear_pressure_captured = False
+        rear_quick_release = False
+        last_rear_opening = 0.
         right_shift_held = False
         right_visual_hold = False
+        right_loaded_foam = False
+        floor_loaded_long_enough = True
+
+        def rear_grasp_at_risk():
+            opening = grip_before_press - grip()
+            return opening >= .085 or opening <= -.018
+
+        def capture_rear_pressure():
+            nonlocal last_rear_opening, rear_pressure_captured
+            opening = grip_before_press - grip()
+            rise = opening - last_rear_opening
+            last_rear_opening = opening
+            if rear_grasp_at_risk():
+                return True
+            if ((opening >= .056 or (opening >= .042 and rise >= .017))
+                    and sponge_wall_clearance(normal, extent) <= .025):
+                rear_pressure_captured = True
+                trace.append({"step": steps, "back_pressure_capture_rad": opening})
+            return rear_pressure_captured
+
         if guided_floor:
             floor_normal = chamber_orientation.apply(normal)
-            sweep = target + [.020, .078, 0.]
-            if not move_sponge(target, tool, 68, normal=floor_normal, dwell=95):
-                return None
-            # Friction during the tangential sweep can roll the foam into the
-            # fingers. Unload vertically while it still projects beyond them.
+            loaded_since = None
+            previous_floor_grip = grip_before_press
+            abrupt_floor_slip = False
+            catch_floor_load = False
+            floor_samples = []
+
             def edge():
                 return exposed_sponge_edge(array(observation["policy"]["right_hand_camera_rgb"])[0])
 
+            free_floor_edge = edge() if retry == 0 else None
+
+            def floor_grasp_at_risk():
+                nonlocal previous_floor_grip, abrupt_floor_slip
+                current = grip()
+                shift = current - grip_before_press
+                abrupt_floor_slip |= abs(shift) >= .050 and abs(current - previous_floor_grip) >= .035
+                previous_floor_grip = current
+                return abrupt_floor_slip or shift >= .034 or shift <= -.085
+
+            def stop_floor_descent():
+                nonlocal catch_floor_load
+                opening = grip_before_press - grip()
+                opening_rate = previous_floor_grip - grip()
+                if floor_grasp_at_risk():
+                    return True
+                catch_floor_load = retry == 0 and opening >= .018 and opening_rate >= .006
+                # With a recessed grip the foam can roll before the jaws
+                # open. Stop the descent as the free edge folds back.
+                if free_floor_edge is not None and free_floor_edge < .31 and steps % 3 == 0:
+                    current = edge()
+                    if (current is not None and free_floor_edge - current >= .035
+                            and sponge_wall_clearance(normal, extent) <= .015):
+                        trace.append({"step": steps, "floor_edge_shift": free_floor_edge - current})
+                        catch_floor_load = True
+                return catch_floor_load
+
+            def observe_floor_load(wrist_pose, at_target):
+                nonlocal loaded_since
+                opening = grip_before_press - grip()
+                gap = sponge_wall_clearance(normal, extent, wrist_pose)
+                load = float((action[0, 7:10] - wrist_pose[:3]) @ floor_normal)
+                if at_target and gap <= 0. and load >= .015:
+                    floor_samples.append((opening, wrist_pose[2]))
+                    if steady_floor_load(floor_samples):
+                        loaded_since = steps - 45
+                        trace.append({"step": steps, "floor_settled_hold_ticks": 45})
+                        return True
+                else:
+                    floor_samples.clear()
+                if at_target and gap <= .025 and load >= .010 and opening >= .008:
+                    loaded_since = steps if loaded_since is None else loaded_since
+                    return steps - loaded_since >= 30
+                loaded_since = None
+                return False
+
+            def floor_sponge_height(expected):
+                images, joints = read_sensors(observation)
+                foam = (triangulate_held_sponge(images, calibration.cameras(joints), expected)
+                        if "right_wrist" in images else None)
+                return None if foam is None else float(foam[2] - (chamber_position[2] - extent))
+
+            if not move_sponge(target, tool, 86, normal=floor_normal, dwell=110,
+                               stop_on_slip=stop_floor_descent, sample_load=observe_floor_load):
+                return None
+            loaded_ticks = 0 if loaded_since is None else steps - loaded_since
+            if catch_floor_load:
+                # The jaws started opening rapidly before the planned
+                # descent ended. Keep the sponge loaded without the extra
+                # travel that can roll it out of the fingers.
+                actual = measured_wrist()
+                foam = actual[:3] + Rotation.from_quat(actual[3:]).apply(sponge_in_tool)
+                height = extent - float((foam - chamber_position) @ floor_normal)
+                loaded_grip = grip()
+                action[0, 7:14] = actual
+                action[0, 7:10] += .010 * floor_normal
+                loaded_ticks = 0
+                for tick in range(45):
+                    if floor_grasp_at_risk():
+                        break
+                    if not step():
+                        return None
+                    # Near the floor a sudden rebound when the pressure is
+                    # reduced can leave the jaws open against the lip alone.
+                    # Move to the inner patch instead of counting that hold.
+                    if tick == 0 and height <= .030 and grip() - loaded_grip >= .010:
+                        trace.append({"step": steps, "floor_pressure_rebound_rad": grip() - loaded_grip})
+                        # A full slip past the unloaded pinch leaves too little
+                        # exposed foam for another descent with this grasp.
+                        if (completed_faces is not None and grip() - loaded_grip >= .035
+                                and grip() > grip_before_press):
+                            refresh_grasp = True
+                        break
+                    opening = grip_before_press - grip()
+                    if opening >= .008 and sponge_wall_clearance(normal, extent) <= .025:
+                        loaded_ticks += 1
+                    else:
+                        loaded_ticks = 0
+                    if loaded_ticks >= 30:
+                        break
+                trace.append({"step": steps, "floor_early_pressure_hold": True})
+            floor_loaded_long_enough = loaded_ticks >= 30
+            trace.append({"step": steps, "floor_loaded_ticks": loaded_ticks})
+            if retry == 2 and floor_loaded_long_enough and not floor_grasp_at_risk():
+                # At the final patch, a pitch tracking error can leave the
+                # foam barely clear of the floor despite apparent wrist load.
+                # Keep the attained angle and seat it vertically before sweeping.
+                actual = measured_wrist()
+                action[0, 7:14] = actual
+                lower = actual[:3] + .018 * floor_normal
+                if not wrist(lower, Rotation.from_quat(actual[3:]), 24, normal=floor_normal, dwell=48,
+                             stop_on_slip=floor_grasp_at_risk):
+                    return None
+                trace.append({"step": steps, "floor_vertical_hold": True})
+            if floor_loaded_long_enough:
+                actual = measured_wrist()
+                expected = actual[:3] + Rotation.from_quat(actual[3:]).apply(sponge_in_tool)
+                height = floor_sponge_height(expected)
+                if height is not None and height - np.linalg.norm(HALF_SPONGE) > .017:
+                    # Load alone can come from the wrist resting on the rim.
+                    floor_loaded_long_enough = False
+                    trace.append({"step": steps, "floor_sponge_above_surface_m": height})
+            # Friction during the tangential sweep can roll the foam into the
+            # fingers. Unload vertically while it still projects beyond them.
             before = edge()
+            sweep_grip = grip()
             slip_samples = 0
 
             def slipping():
                 nonlocal slip_samples
                 current = edge()
-                if current is not None and before is not None and current - before > .023:
+                if current is not None and before is not None and current - before > .020:
                     slip_samples += 1
                 else:
                     slip_samples = 0
-                return slip_samples >= 2
+                return slip_samples >= 2 or abs(grip() - sweep_grip) >= .028
 
-            pressed = move_sponge(sweep, tool, 72, normal=floor_normal, dwell=85, stop_on_slip=slipping)
-            if pressed and slip_samples >= 2:
+            shifted = floor_grasp_at_risk()
+            press_opening = grip_before_press - grip()
+            sweep_started = steps
+            pressed = True
+            if floor_loaded_long_enough and not shifted:
+                # Continue from the settled wrist pose with a small lift to
+                # reduce drag while sweeping away from the raised support.
                 actual = measured_wrist()
                 action[0, 7:14] = actual
-                q = Rotation.from_quat(actual[3:])
-                actual_sponge = actual[:3] + q.apply(SPONGE_IN_TOOL)
-                sweep[:2] = chamber_orientation.inv().apply(actual_sponge - chamber_position)[:2]
+                sweep = actual[:3] + chamber_orientation.apply([-.004, .028, .006])
+                pressed = wrist(sweep, Rotation.from_quat(actual[3:]), 52,
+                                normal=floor_normal, stop_on_slip=slipping)
+            if not pressed or not stay_loaded():
+                return None
+            actual = measured_wrist()
+            actual_sponge = actual[:3] + Rotation.from_quat(actual[3:]).apply(sponge_in_tool)
+            approach[:2] = high[:2] = chamber_orientation.inv().apply(actual_sponge - chamber_position)[:2]
+            if shifted or slipping():
+                sweep_ticks = steps - sweep_started
+                if catch_floor_load and sweep_ticks < 25 and grip() - grip_before_press >= .010:
+                    # After an early pressure hold the jaws can snap past
+                    # their unloaded width as the foam rolls off the lip.
+                    # Retry farther inside even if the wrist stayed low.
+                    floor_loaded_long_enough = False
+                    trace.append({"step": steps, "floor_grip_reversal_rad": grip() - grip_before_press})
+                if floor_loaded_long_enough and sweep_ticks <= 20:
+                    height = floor_sponge_height(actual_sponge)
+                    visibly_clear = height is not None and height - np.linalg.norm(HALF_SPONGE) > .017
+                    # The foam can bear on the front lip and give a strong
+                    # press reading, then unload as soon as the sweep starts.
+                    if press_opening >= .053 or visibly_clear:
+                        floor_loaded_long_enough = False
+                        if visibly_clear:
+                            trace.append({"step": steps, "floor_sponge_above_surface_m": height})
                 trace.append({"step": steps, "floor_sweep_unloaded_on_slip": True})
-            approach[:2] = high[:2] = sweep[:2]
+                clearance, duration = (.052, 1) if shifted else (.024, 9)
+                if not unload_wall(normal, clearance, duration):
+                    return None
         elif name in {"left", "right", "back"}:
             wall_normal = chamber_orientation.apply(normal)
             load_sample = None
+            slip_sample = capture_rear_pressure if below_lid else None
             foam_loaded = False
+            left_stationary_load = False
             center_gaps = []
             if chamber_anchor is not None and name == "left":
                 def mask_at_jaws():
                     return held_sponge_mask(array(observation["policy"]["right_hand_camera_rgb"])[0])
 
                 unloaded_mask = mask_at_jaws()
+                unloaded_area = 0 if unloaded_mask is None else np.count_nonzero(unloaded_mask)
                 load_start = None
+                stationary_load_start = None
+                stationary_load_origin = None
+                previous_left_grip = grip_before_press
+                captured_left_load = False
+
+                def left_grasp_at_risk():
+                    nonlocal previous_left_grip, left_grip_slipped, unload_left
+                    nonlocal captured_left_load, left_stationary_load
+                    current = grip()
+                    closing = current - grip_before_press
+                    closing_rate = current - previous_left_grip
+                    # A shallow pinch briefly opens at first contact, then
+                    # closes as the sponge starts rolling out. Capture the
+                    # touch before the pressure ramp can dislodge it.
+                    if not captured_left_load and grip_before_press >= 1.18 and closing <= -.003:
+                        actual = measured_wrist()
+                        lag = float((action[0, 7:10] - actual[:3]) @ wall_normal)
+                        if lag >= .012 and sponge_wall_clearance(normal, extent, actual) <= .025:
+                            captured_left_load = True
+                            start = steps
+                            for _ in range(32):
+                                if not step() or not stay_loaded():
+                                    return True
+                                if grip() - grip_before_press >= .012:
+                                    left_grip_slipped = unload_left = True
+                                    break
+                            drift = float((measured_wrist()[:3] - actual[:3]) @ wall_normal)
+                            # Allow the foam to compress while the fixed
+                            # command still carries a substantial normal load.
+                            left_stationary_load = steps - start >= 28 and (
+                                abs(drift) <= .005 or (.005 < drift <= .012 and lag - drift >= .012))
+                            trace.append({"step": steps, "left_touch_hold_ticks": steps - start,
+                                          "left_touch_drift_m": drift})
+                            if left_stationary_load or left_grip_slipped:
+                                unload_left = True
+                                return True
+                            previous_left_grip = grip()
+                            return False
+                    # A second stroke can start with the foam near the edge
+                    # of the pads. Stop at the first sharp closure, before
+                    # the larger shift measured on the first stroke.
+                    left_grip_slipped = (closing >= .040 or (closing >= .020 and closing_rate >= .012)
+                                         or (retry > 0 and closing >= .006 and closing_rate >= .005))
+                    previous_left_grip = current
+                    if left_grip_slipped:
+                        unload_left = True
+                        trace.append({"step": steps, "left_wall_grip_shift_rad": closing})
+                    return left_grip_slipped
 
                 def observe_left(measured, at_target):
                     nonlocal load_start, foam_loaded, unload_left
+                    nonlocal stationary_load_start, stationary_load_origin, left_stationary_load
                     # Compare the foam in its own wrist frame. Counting area
-                    # alone misses sideways deformation under a wall load.
+                    # alone misses sideways deformation; overlap alone can
+                    # understate a clear increase in projected area.
                     gap = sponge_wall_clearance(normal, extent, measured)
-                    if gap > -.010 or foam_deformation(unloaded_mask, mask_at_jaws()) < .18:
+                    loaded_mask = mask_at_jaws() if gap <= -.010 else None
+                    area_deformed = (unloaded_area > 0 and loaded_mask is not None
+                                     and abs(np.count_nonzero(loaded_mask) / unloaded_area - 1.) >= .18)
+                    if not area_deformed and foam_deformation(unloaded_mask, loaded_mask) < .18:
                         load_start = None
                     elif load_start is None:
                         load_start = steps
                     elif steps - load_start >= 25:
                         foam_loaded = True
-                    unload_left = foam_loaded and grip_before_press - grip() >= .055
+
+                    # The foam can load while its silhouette is still mostly
+                    # unchanged. Confirm a near-wall, deflected wrist that
+                    # stays in the same patch before withdrawing.
+                    lag = float((action[0, 7:10] - measured[:3]) @ wall_normal)
+                    if gap <= .012 and lag >= .020:
+                        position = float(measured[:3] @ wall_normal)
+                        if stationary_load_start is None or abs(position - stationary_load_origin) > .015:
+                            stationary_load_start = steps
+                            stationary_load_origin = position
+                        elif steps - stationary_load_start >= 35:
+                            left_stationary_load = True
+                            trace.append({"step": steps, "left_wall_stationary_load_ticks":
+                                          steps - stationary_load_start})
+                    else:
+                        stationary_load_start = None
+                    unload_left = foam_loaded or left_stationary_load
                     return unload_left
 
                 load_sample = observe_left
+                slip_sample = left_grasp_at_risk
             elif chamber_anchor is not None and name == "right":
+                right_load_start = None
+
                 def observe_right(measured, at_target):
-                    nonlocal right_visual_hold
-                    if sponge_wall_clearance(normal, extent, measured) <= RIGHT_WALL_CONTACT_GAP:
+                    nonlocal right_visual_hold, right_load_start, right_loaded_foam
+                    gap = sponge_wall_clearance(normal, extent, measured)
+                    lag = float((action[0, 7:10] - measured[:3]) @ wall_normal)
+                    opening = grip_before_press - grip()
+                    if not retry and right_stationary_load and right_wall_loaded(gap, lag, -opening):
+                        actual = Rotation.from_quat(measured[3:])
+                        if (actual.inv() * chamber_orientation * Rotation.from_quat(tool)).magnitude() <= .09:
+                            trace.append({"step": steps, "right_stationary_release": True})
+                            return True
+                    # Near the front lip the head can lose sight of the foam.
+                    # A stationary opening jaw and sustained wrist-image
+                    # deformation corroborate the load in that view.
+                    if (at_target and gap <= .046 and lag >= .018 and .0105 <= opening <= .050
+                            and sponge_area_change(sponge_before_press) >= .20):
+                        if right_load_start is None:
+                            right_load_start = steps
+                        elif steps - right_load_start >= 30 and not right_loaded_foam:
+                            right_loaded_foam = True
+                            trace.append({"step": steps, "right_wrist_loaded_foam_ticks": steps - right_load_start})
+                    else:
+                        right_load_start = None
+                    if gap <= RIGHT_WALL_CONTACT_GAP:
                         images, joints = read_sensors(observation)
-                        expected = measured[:3] + Rotation.from_quat(measured[3:]).apply(SPONGE_IN_TOOL)
+                        expected = measured[:3] + Rotation.from_quat(measured[3:]).apply(sponge_in_tool)
                         center = triangulate_held_sponge(images, calibration.cameras(joints), expected)
                         if center is not None:
                             center_gaps.append((steps, float(extent - (center - chamber_position) @ wall_normal)))
-                            lag = float((action[0, 7:10] - measured[:3]) @ wall_normal)
                             right_visual_hold = right_foam_stopped_at_wall(
                                 center_gaps, steps, grip() - grip_before_press, lag)
                             return right_visual_hold
@@ -822,29 +1217,135 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
                 previous_gap = None
                 initial_load_samples = 0
                 edge_load_start = None
-                def rear_edge():
-                    return exposed_sponge_edge(array(observation["policy"]["right_hand_camera_rgb"])[0])
+                fold_start = None
+                shear_start = None
+                entry_y = measured_wrist()[1]
+                closing_samples = []
+                compressed_samples = []
+                deformation_load_start = None
+                stationary_load_start = None
+                stationary_load_origin = None
 
-                free_edge = rear_edge()
+                def rear_mask():
+                    return held_sponge_mask(array(observation["policy"]["right_hand_camera_rgb"])[0])
+
+                free_mask = rear_mask()
+                free_edge = _edge_from_held_mask(free_mask)
+                reference_edge = free_edge
 
                 def observe_back(measured, at_target):
                     nonlocal rear_load_start, rear_contact, previous_gap, rear_grip_slipped, initial_load_samples
-                    nonlocal edge_load_start, rear_hold_confirmed
+                    nonlocal edge_load_start, deformation_load_start, rear_hold_confirmed, rear_support
+                    nonlocal stationary_load_start, stationary_load_origin
+                    nonlocal fold_start, shear_start, rear_quick_release
                     opening = grip_before_press - grip()
                     gap = sponge_wall_clearance(normal, extent, measured)
                     lag = float((action[0, 7:10] - measured[:3]) @ wall_normal)
                     settled = previous_gap is not None and abs(gap - previous_gap) <= .0025
                     previous_gap = gap
-                    # Under the hinge the head view can be occluded. A loaded
-                    # sponge tips its free edge toward the wrist camera.
-                    edge = rear_edge() if gap <= .022 and lag >= .006 else None
+                    # Foam can protrude beyond the rigid estimate. A stalled
+                    # wrist and slowly closing jaws indicate sustained load.
+                    # Withdraw before the pressure ramp can roll it free.
+                    if opening <= -.005 and gap <= .060 and lag >= .005:
+                        closing_samples.append((steps, measured[:3]))
+                        # A wrist blocked under the hinge can also close
+                        # slightly. Check that the foam itself moved before
+                        # accepting the stall as contact.
+                        if (stationary_wrist_load(closing_samples, 6, 5, .005)
+                                and foam_deformation(free_mask, rear_mask()) >= .035):
+                            rear_quick_release = rear_hold_confirmed = True
+                            trace.append({"step": steps, "back_loaded_closing_rad": -opening})
+                            # The jaws can keep closing through a brief bounce.
+                            # Hold the last bounded command through the rebound
+                            # without advancing the wrist or the chassis.
+                            rear_support = None
+                            action[0, 16:] = 0.
+                            start = steps
+                            for _ in range(10):
+                                if rear_grasp_at_risk() or not step() or not stay_loaded():
+                                    break
+                            trace.append({"step": steps, "back_closing_hold_ticks": steps - start})
+                            return True
+                    else:
+                        closing_samples.clear()
+                    if rear_support is not None and gap <= .025 and lag >= .012 and opening >= .006:
+                        # The sponge is beginning to load. A new support fit
+                        # must not drive the chassis while the foam is pinned.
+                        rear_support = None
+                        action[0, 16:] = 0.
+                        trace.append({"step": steps, "base_held_during_back_press": True})
+                    if at_target and gap <= -.005 and lag >= .016:
+                        position = float(measured[:3] @ wall_normal)
+                        if stationary_load_start is None or abs(position - stationary_load_origin) > .007:
+                            stationary_load_start = steps
+                            stationary_load_origin = position
+                        elif steps - stationary_load_start >= 40:
+                            rear_hold_confirmed = True
+                            trace.append({"step": steps, "back_stationary_load_ticks": steps - stationary_load_start})
+                            return True
+                    else:
+                        stationary_load_start = None
+                    # Under the hinge the head view can be occluded. The
+                    # wrist sees the foam bend in either direction.
+                    mask = rear_mask() if gap <= .048 and lag >= .005 else None
+                    deformation = foam_deformation(free_mask, mask)
+                    # The foam can compress while the jaws barely move.
+                    # Require a full stationary window before unloading.
+                    if opening <= -.001 and gap <= .040 and deformation >= .070:
+                        compressed_samples.append((steps, measured[:3]))
+                        if stationary_wrist_load(compressed_samples, 7, 5, .005):
+                            rear_quick_release = rear_hold_confirmed = True
+                            trace.append({"step": steps, "back_stationary_foam_change": deformation})
+                            return True
+                    else:
+                        compressed_samples.clear()
+                    contour_edge = _edge_from_held_mask(mask) if lag >= .006 else None
+                    # Sideways motion under load can peel the foam out
+                    # even while the jaw opening stays nearly constant.
+                    if retry or free_edge is None or gap > .028 or lag < .012 or deformation < .045:
+                        shear_start = None
+                    elif shear_start is None:
+                        shear_start = steps
+                    elif steps - shear_start >= 30 and abs(measured[1] - entry_y) >= .055:
+                        rear_quick_release = rear_hold_confirmed = True
+                        trace.append({"step": steps, "back_shear_ticks": steps - shear_start})
+                        return True
+                    if retry or not rear_edge_folding(free_edge, contour_edge, free_mask, mask, gap, lag):
+                        fold_start = None
+                    elif fold_start is None:
+                        fold_start = steps
+                    elif steps - fold_start >= 30:
+                        rear_quick_release = rear_hold_confirmed = True
+                        trace.append({"step": steps, "back_fold_ticks": steps - fold_start})
+                        return True
+                    edge = contour_edge if gap <= .022 else None
                     if edge is None or free_edge is None or free_edge - edge < .026:
                         edge_load_start = None
                     elif edge_load_start is None:
                         edge_load_start = steps
-                    elif steps - edge_load_start >= 30:
+                    elif steps - edge_load_start >= 50 and settled:
+                        # Foam can bend before continuous rear-wall contact.
+                        # Wait through the initial compression before withdrawing.
                         rear_hold_confirmed = True
                         trace.append({"step": steps, "back_camera_loaded_ticks": steps - edge_load_start})
+                        return True
+                    # The rigid grasp model can overestimate clearance as the
+                    # foam bends. Require the compressed contour to persist
+                    # under a stationary wrist load and an intact grasp.
+                    deformed = (.022 < gap <= .048 and settled and -.026 <= opening <= .050
+                                and reference_edge is not None and contour_edge is not None
+                                and reference_edge - contour_edge >= .026
+                                and deformation >= .18)
+                    if not deformed:
+                        deformation_load_start = None
+                    elif deformation_load_start is None:
+                        deformation_load_start = steps
+                    elif steps - deformation_load_start >= 30:
+                        rear_hold_confirmed = True
+                        # Unload before the closing jaws squeeze the folded
+                        # foam farther out of the pinch during withdrawal.
+                        rear_quick_release = opening <= -.005
+                        trace.append({"step": steps, "back_deformed_foam_load_ticks": steps - deformation_load_start})
                         return True
                     # Capture the first loaded pose. Continuing to the nominal
                     # target can roll the foam past the contact that opened the jaws.
@@ -866,54 +1367,118 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
 
                 load_sample = observe_back
 
-                def settle_rear_pressure():
-                    nonlocal rear_hold_confirmed
-                    if rear_hold_confirmed:
+                def settle_rear_pressure(*, allow_weak_load=False):
+                    nonlocal rear_hold_confirmed, rear_contact, refresh_grasp
+                    if rear_grasp_at_risk() or rear_quick_release:
                         return True
                     actual = measured_wrist()
                     opening = grip_before_press - grip()
-                    first_load = initial_load_samples >= 2
-                    if opening < (.018 if first_load else .035) or sponge_wall_clearance(normal, extent, actual) > .015:
+                    if rear_hold_confirmed:
+                        if .004 <= opening < .018 and sponge_wall_clearance(normal, extent, actual) <= .022:
+                            # A bent edge can persist through intermittent
+                            # contact. Hold height and angle at the loaded
+                            # pose while gradually increasing normal load.
+                            action[0, 7:14] = actual
+                            action[0, 7:10] += .022 * wall_normal
+                            start = steps
+                            for elapsed in range(38):
+                                if not step() or not stay_loaded():
+                                    return False
+                                opening = grip_before_press - grip()
+                                if opening >= .055 or opening <= -.018:
+                                    break
+                                if elapsed in (11, 23) and opening < .018:
+                                    action[0, 7:10] += .003 * wall_normal
+                            trace.append({"step": steps, "back_weak_camera_hold_ticks": steps - start,
+                                          "back_weak_camera_hold_opening_rad": opening})
+                        return True
+                    first_load = initial_load_samples >= 2 or rear_pressure_captured
+                    weak_load = allow_weak_load and rear_contact and .004 <= opening < .018
+                    if ((not weak_load and opening < (.018 if first_load else .035))
+                            or sponge_wall_clearance(normal, extent, actual) > .015):
                         return True
                     # Retain the normal load and settle at the measured pose.
                     # A late, already compressed grasp needs less preload.
                     action[0, 7:14] = actual
-                    action[0, 7:10] += (.016 if first_load else .005) * wall_normal
+                    preload = .005 if rear_pressure_captured else .020 if weak_load else .016 if first_load else .005
+                    action[0, 7:10] += preload * wall_normal
                     loaded_ticks = 0
+                    added_preload = False
                     jaw_openings = []
-                    for _ in range(60 if first_load else 36):
+                    wrist_positions = []
+                    for elapsed in range(75 if first_load else 65 if weak_load else 36):
                         if not step() or not stay_loaded():
                             return False
                         opening = grip_before_press - grip()
-                        gap = sponge_wall_clearance(normal, extent)
+                        measured = measured_wrist()
+                        gap = sponge_wall_clearance(normal, extent, measured)
+                        wrist_positions.append(measured[:3])
                         jaw_openings.append(opening)
                         loaded_ticks = loaded_ticks + 1 if opening >= .020 and gap <= .015 else 0
-                        if loaded_ticks >= (40 if first_load else 25):
+                        if opening >= .062 or (rear_pressure_captured and elapsed % 6 == 5 and opening < .024):
+                            # Keep the loaded wrist at the same height and
+                            # ease only the motion into the wall as the jaws open.
+                            lag = float((action[0, 7:10] - measured[:3]) @ wall_normal)
+                            bias = min(lag, .003) if opening >= .062 else max(lag, .007)
+                            action[0, 7:10] += (bias - lag) * wall_normal
+                        if (first_load and not rear_pressure_captured and not added_preload
+                                and loaded_ticks == 32 and .020 <= opening < .060):
+                            action[0, 7:10] += .003 * wall_normal
+                            added_preload = True
+                        if weak_load and elapsed in (12, 24) and 0. <= opening < .018:
+                            # Intermittent contact can come from foam sitting
+                            # farther back in the jaws. Increase only the normal
+                            # load while holding the measured height and angle.
+                            action[0, 7:10] += .003 * wall_normal
+                        if loaded_ticks >= (50 if first_load else 25):
                             # An open jaw can bounce against the rear wall. Check
                             # a full contact interval before accepting this pose.
                             span = float(np.ptp(jaw_openings[-25:]))
+                            if steady_rear_compression(jaw_openings, wrist_positions):
+                                rear_hold_confirmed = True
+                                trace.append({"step": steps, "back_stable_compression_ticks": loaded_ticks})
+                                break
+                            if reference_edge is not None:
+                                edge = _edge_from_held_mask(rear_mask())
+                                if edge is not None and reference_edge - edge < .016:
+                                    # The visible edge stayed extended while the
+                                    # jaws moved. Try the lower track after unloading.
+                                    rear_contact = False
+                                    trace.append({"step": steps, "back_preload_edge_shift": reference_edge - edge})
+                                    break
                             rear_hold_confirmed = not first_load or span <= .016
-                            if not rear_hold_confirmed:
+                            if rear_hold_confirmed:
+                                break
+                            if loaded_ticks == 50:
                                 trace.append({"step": steps, "back_unsteady_jaw_range_rad": span})
+                        if rear_grasp_at_risk() or gap > .025:
                             break
-                        if opening > .22 or gap > .025:
-                            break
-                    trace.append({"step": steps, "back_preload_ticks": loaded_ticks,
+                    trace.append({"step": steps, "back_preload_ticks": loaded_ticks, "back_weak_preload": weak_load,
                                   "back_held_first_load": first_load,
                                   "back_preload_jaw_opening_rad": opening})
+                    if weak_load and not rear_hold_confirmed:
+                        # The final lane failed its sustained pressure check.
+                        # A single jaw reading must not restore the earlier
+                        # tentative contact. Retry with a fresh grip.
+                        rear_contact = False
+                        refresh_grasp = completed_faces is not None
                     return True
 
             press = 82 if name == "back" else 88 if slow_descent else 68
             dwell = 65
             if chamber_anchor is not None:
                 dwell = {"left": 110, "right": 126, "back": 90}[name]
-                if name == "right":
-                    press = 122
+                if name == "left":
+                    press = 100 if not retry else press
+                elif name == "right":
+                    press = 122 if retry else 154
             right_wall_extent = extent if chamber_anchor is not None and name == "right" else None
+            right_closing_limit = .018 if retry and name == "right" else .029
             pressed = move_sponge(target, tool, press, normal=wall_normal, dwell=dwell,
-                                  right_wall_extent=right_wall_extent, sample_load=load_sample)
-            if (name == "right" and chamber_anchor is not None and pressed is None
-                    and .025 < grip() - grip_before_press < .045 and sponge_wall_clearance(normal, extent) <= .024):
+                                  right_wall_extent=right_wall_extent, right_closing_limit=right_closing_limit,
+                                  sample_load=load_sample, stop_on_slip=slip_sample)
+            if (name == "right" and chamber_anchor is not None and not retry and pressed is None and not right_early_unload
+                    and .025 < grip() - grip_before_press < .031 and sponge_wall_clearance(normal, extent) <= .024):
                 # Stop tangential motion when the foam moves in the jaws.
                 # Keep a bounded normal load to finish the press before retreat.
                 actual = measured_wrist()
@@ -935,7 +1500,7 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
                         pressed = True
                         break
                 trace.append({"step": steps, "right_shift_hold_ticks": loaded_ticks})
-            if pressed and chamber_anchor is not None and name == "left" and not foam_loaded:
+            if pressed and chamber_anchor is not None and name == "left" and not foam_loaded and not unload_left:
                 gap = sponge_wall_clearance(normal, extent)
                 if -.015 < gap < .030 and abs(grip_before_press - grip()) < .090:
                     # A shallow press can still be creeping toward the wall
@@ -945,12 +1510,13 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
                         return (observe_left(measured, at_target) or foam_loaded
                                 or abs(grip_before_press - grip()) >= .090)
 
-                    pressed = move_sponge(target, tool, 1, normal=wall_normal, dwell=65, sample_load=finish_left)
+                    pressed = move_sponge(target, tool, 1, normal=wall_normal, dwell=65,
+                                          sample_load=finish_left, stop_on_slip=slip_sample)
             if below_lid and pressed and not settle_rear_pressure():
                 return None
-            if pressed and chamber_anchor is not None and name == "left" and retry == 2:
+            if pressed and chamber_anchor is not None and name == "left" and retry == 2 and not unload_left:
                 sweep = target + [.068, 0., 0.]
-                pressed = move_sponge(sweep, tool, 70, normal=wall_normal, dwell=38)
+                pressed = move_sponge(sweep, tool, 70, normal=wall_normal, dwell=38, stop_on_slip=slip_sample)
                 approach[0] = high[0] = sweep[0]
         elif guided_front:
             wall_normal = chamber_orientation.apply(normal)
@@ -980,10 +1546,26 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
             return None
         clearance = sponge_wall_clearance(normal, extent) if chamber_anchor is not None else 0.
         back_grip_shift = 0.
+        weak_rear_load = False
+        retry_after_shallow_slip = False
         if below_lid:
             back_grip_shift = abs(grip() - grip_before_press)
-        if (below_lid and not rear_hold_confirmed and not rear_grip_slipped and back_grip_shift < .095
-                and (clearance > .015 or not rear_contact)):
+            # The alternate lane can reach the wall with too little foam
+            # compression to sustain the stroke. Use the lower tool angle.
+            weak_rear_load = bool(retry and .005 <= grip_before_press - grip() < .014)
+            if retry and not rear_hold_confirmed and .018 <= grip() - grip_before_press <= .035:
+                rear_support = None
+                action[0, 16:] = 0.
+                if not unload_wall(normal, .045, 12):
+                    return None
+                unloaded_grip = grip()
+                if not hold(12) or not stay_loaded():
+                    return None
+                retry_after_shallow_slip = (abs(grip() - unloaded_grip) <= .006 and grip() < 1.30
+                                            and rear_mask() is not None)
+        if (below_lid and not rear_hold_confirmed and not rear_grip_slipped
+                and (not rear_grasp_at_risk() or retry_after_shallow_slip)
+                and (clearance > .015 or not rear_contact or weak_rear_load)):
             # Back off before rotating the sponge. The lower track presents
             # its broad face more directly to the wall beneath the hinge.
             _, lower = press_targets(normal, extent, bias, BACK_WALL_LOWER_Q, overtravel + .012)
@@ -991,15 +1573,32 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
             if not retry:
                 lower[2] -= .030
             unloaded = lower - .115 * np.asarray(normal)
+            rear_contact = False
             rear_load_start = None
+            initial_load_samples = 0
             previous_gap = None
+            rear_pressure_captured = False
+            last_rear_opening = 0.
             free_edge = None
             edge_load_start = None
-            if not (move_sponge(approach, tool, 48)
-                    and move_sponge(unloaded, BACK_WALL_LOWER_Q, 64, dwell=16)
-                    and move_sponge(lower, BACK_WALL_LOWER_Q, 76, normal=wall_normal, dwell=88,
-                                    sample_load=load_sample)
-                    and settle_rear_pressure()
+            deformation_load_start = None
+            stationary_load_start = None
+            rear_support = None
+            action[0, 16:] = 0.
+            # Release along the measured wall normal before shifting
+            # sideways to the approach point or rotating the foam.
+            if not (unload_wall(normal, .065, 1)
+                    and move_sponge(approach, tool, 48)
+                    and move_sponge(unloaded, BACK_WALL_LOWER_Q, 64, dwell=16)):
+                return None
+            free_mask = rear_mask()
+            if retry_after_shallow_slip:
+                grip_before_press = grip()
+                trace.append({"step": steps, "back_lower_press_after_unload_rad": grip()})
+            reference_edge = _edge_from_held_mask(free_mask)
+            if not (move_sponge(lower, BACK_WALL_LOWER_Q, 76, normal=wall_normal, dwell=88,
+                                    sample_load=load_sample, stop_on_slip=capture_rear_pressure)
+                    and settle_rear_pressure(allow_weak_load=bool(retry))
                     and stay_loaded()):
                 return None
             tool = BACK_WALL_LOWER_Q
@@ -1012,35 +1611,50 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
         if pressed is not None and chamber_anchor is not None and abs(measured_wrist()[2] - action[0, 9]) > .078:
             return None
         reached_face = not (longitudinal or guided_floor) or clearance <= .031
+        if guided_floor:
+            reached_face = floor_loaded_long_enough
         if guided_front:
             reached_face = reached_face and front_contact
         if chamber_anchor is not None and name == "left":
             opening = grip_before_press - grip()
             area_change = sponge_area_change(sponge_before_press)
-            # A turned sponge can appear to overlap the wall in the rigid
-            # model. Confirm loading from jaw opening or foam movement.
-            reached_face = clearance <= -.015 and (opening >= .007 or foam_loaded)
+            # Sustained visible deformation already requires near-wall
+            # clearance throughout the load interval. A single jaw sample
+            # needs the tighter geometric check.
+            reached_face = foam_loaded or left_stationary_load or (clearance <= -.015 and opening >= .007)
             trace.append({"step": steps, "left_wall_grip_opening_rad": opening,
                           "left_wall_sponge_area_change": area_change,
                           "left_wall_sustained_foam_deformation": foam_loaded,
+                          "left_wall_stationary_load": left_stationary_load,
                           "left_wall_contact_confirmed": reached_face})
         if chamber_anchor is not None and name == "right":
             wall_normal = chamber_orientation.apply(normal)
-            deflection = float((action[0, 7:10] - measured_wrist()[:3]) @ wall_normal)
+            measured = measured_wrist()
+            deflection = float((action[0, 7:10] - measured[:3]) @ wall_normal)
             grip_opening = grip_before_press - grip()
             area_change = sponge_area_change(sponge_before_press)
+            actual_orientation = Rotation.from_quat(measured[3:])
+            expected_orientation = chamber_orientation * Rotation.from_quat(tool)
+            flat_load = (not retry and right_stationary_load and clearance <= right_wall_load_gap(-grip_opening)
+                         and float((actual_orientation.inv() * expected_orientation).magnitude()) <= .09)
             # A grip-shift exit can happen before the press has settled.
             # Retry after the horizontal withdrawal in that case.
+            # With visible deformation and signed jaw opening, the foam
+            # can be loaded a few millimetres past the rigid clearance limit.
+            gap_limit = .040 if grip_opening >= .020 and area_change >= .08 else RIGHT_WALL_CONTACT_GAP
             reached_face = right_visual_hold or right_shift_held or pressed is not None and (
-                clearance <= -.004
-                or (clearance <= RIGHT_WALL_CONTACT_GAP and deflection >= RIGHT_WALL_MIN_DEFLECTION
+                right_loaded_foam or clearance <= -.004
+                or (clearance <= gap_limit and deflection >= RIGHT_WALL_MIN_DEFLECTION
                     and not weak_right_wall_feedback(clearance, grip_opening))
             )
             recent = [distance for tick, distance in center_gaps if steps - tick <= 45]
             visible_gap = float(np.median(recent)) if len(recent) >= 3 else None
             # The view can expose only one edge of the sponge. A small
             # disagreement with its visible centroid needs jaw corroboration.
-            if visible_gap is None and abs(grip_opening) < .012 and area_change < .020 and not right_shift_held:
+            if flat_load:
+                reached_face = True
+            if (visible_gap is None and abs(grip_opening) < .012 and area_change < .020
+                    and not right_shift_held and not flat_load):
                 # A blocked wrist can deflect even with the foam clear of the
                 # wall. Retry if neither camera nor jaw motion confirms load.
                 reached_face = False
@@ -1051,29 +1665,53 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
                           "right_wall_grip_opening_rad": grip_opening,
                           "right_wall_visual_center_gap_m": visible_gap,
                           "right_wall_stable_foam": right_visual_hold,
+                          "right_wall_stationary_flat_load": flat_load,
                           "right_wall_final_area_change": area_change,
                           "right_wall_contact_confirmed": reached_face})
         if below_lid:
-            reached_face = rear_hold_confirmed or (clearance <= .015 and rear_contact and back_grip_shift <= .110)
+            opening = grip_before_press - grip()
+            # A deflected wrist can stall short of the wall. An opening
+            # jaw adds evidence that the foam is still under rear load.
+            reached_face = rear_hold_confirmed or (clearance <= .015 and rear_contact and .014 <= opening <= .110)
             trace.append({"step": steps, "back_wall_grip_shift_rad": back_grip_shift,
+                          "back_wall_grip_opening_rad": opening,
                           "back_wall_sustained_load": rear_contact,
                           "back_wall_contact_confirmed": reached_face})
         if reached_face and completed_faces is not None:
             completed_faces.add(name)
         if unload_front and not unload_wall(normal, .045, 40):
             return None
-        if unload_left and not unload_wall(normal, .050, 40):
-            return None
+        if unload_left:
+            if left_grip_slipped:
+                if not unload_wall(normal, .060, 1):
+                    return None
+            elif not unload_wall(normal, .050, 40):
+                return None
         if chamber_anchor is not None and name == "right":
-            if right_visual_hold:
+            if (right_early_unload or pressed is None and grip_opening <= -.012
+                    or reached_face and grip_opening <= -.010):
+                # The jaws can close around a slipping edge even during
+                # sustained contact. Clear the load immediately.
+                if not unload_wall(normal, .060, 1):
+                    return None
+            elif right_visual_hold or flat_load:
                 # The foam is already loaded and sliding in the fingers.
                 # Clear the wall before the wrist starts to lift.
                 if not unload_wall(normal, .022, 10) or not unload_wall(normal, .036, 32):
                     return None
             elif not unload_wall(normal, .058, 42 if pressed is None else 58):
                 return None
-        if below_lid and not unload_wall(normal, .078, 51):
-            return None
+        if below_lid:
+            rear_support = None
+            action[0, 16:] = 0.
+            # A closing jaw can lose the sponge in a few ticks. Unload the
+            # wall before the slower clearance path when the grasp shifts.
+            if rear_grasp_at_risk() or rear_quick_release:
+                trace.append({"step": steps, "back_wall_unload_grip_rad": grip()})
+                if not unload_wall(normal, .052, 1) or not unload_wall(normal, .024, 28):
+                    return None
+            elif not unload_wall(normal, .078, 51):
+                return None
         retreat = 45 if name == "back" else 27
         if not move_sponge(approach, tool, retreat):
             return None
@@ -1085,19 +1723,54 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
                 return None
         elif not move_sponge(high, tool, 38):
             return None
+        if (guided_floor and reached_face and completed_faces is not None
+                and sponge_in_tool[0] - SPONGE_IN_TOOL[0] >= .012):
+            # A short grip can still reach the floor. If the foam remains
+            # tucked in after lifting, the jaws can hit the walls first.
+            lifted_edge = edge()
+            if lifted_edge is not None and lifted_edge >= .405:
+                trace.append({"step": steps, "short_grasp_after_floor": lifted_edge})
+                refresh_grasp = True
         return reached_face
 
+    refresh_grasp = False
+
+    def weak_grasp():
+        if chamber_anchor is None or completed_faces is None or grip() < 1.18:
+            return False
+        images, _ = read_sensors(observation)
+        mask = held_sponge_mask(images["right_wrist"]) if "right_wrist" in images else None
+        return needs_rear_regrasp(grip(), mask)
+
     def wipe_contacts():
-        nonlocal rear_support
+        nonlocal rear_support, refresh_grasp
         # Clean the low front while the sponge still has its pickup alignment.
         for name, normal, extent, bias, tool in PRESSES:
             if completed_faces is not None and name in completed_faces:
                 continue
-            attempts = 1 if chamber_anchor is None else {"left": 3}.get(name, 2)
+            attempts = 1 if chamber_anchor is None else {"floor": 3, "left": 3}.get(name, 2)
             for retry in range(attempts):
+                optional_rear_retry = name == "back" and retry and contact is False and not require_contact_confirmation
+                # A sponge hanging off the tips can fall beyond the table
+                # when the chassis shifts to the second track.
+                if name == "right" and retry and weak_grasp():
+                    refresh_grasp = True
+                    trace.append({"step": steps, "weak_grasp_before_right_retry_rad": grip()})
+                    return False
                 if chamber_anchor is not None and not recenter_before_press(name, retry):
+                    if optional_rear_retry and not finished and stay_loaded():
+                        unconfirmed_faces.append(name)
+                        return True
+                    return False
+                if name == "back" and weak_grasp():
+                    refresh_grasp = True
+                    trace.append({"step": steps, "weak_grasp_before_back_rad": grip()})
                     return False
                 if name == "back" and not move_closer_for_back_wall():
+                    if optional_rear_retry and not finished and stay_loaded():
+                        action[0, 16:] = 0.
+                        unconfirmed_faces.append(name)
+                        return True
                     return False
                 if name == "back" and chamber_anchor is not None:
                     rear_support = find_support(*measure(), chamber_position[:2])
@@ -1106,10 +1779,18 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
                 finally:
                     rear_support = None
                     action[0, 16:] = 0.
+                if refresh_grasp:
+                    return False
                 if contact:
                     break
                 if finished or not stay_loaded():
                     return False
+                if contact is None and completed_faces is not None and name in completed_faces:
+                    # A verified press can finish before the measured wrist
+                    # reaches its clearance pose. Preserve that contact and
+                    # let the next phase clear the wrist before moving.
+                    trace.append({"step": steps, "confirmed_contact_needs_clearance": name})
+                    break
                 trace.append({"step": steps, "contact_retry": name})
             else:
                 if contact is None:
@@ -1119,7 +1800,7 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
                 unconfirmed_faces.append(name)
         return True
 
-    def drive(target, heading_offset=0., distance_tolerance=.026):
+    def drive(target, heading_offset=0., distance_tolerance=.026, speed_limit=.20):
         for _ in range(80):
             error = pose[:2, :2].T @ (target - pose[:2, 2])
             yaw = float(np.arctan2(pose[1, 0], pose[0, 0]))
@@ -1127,7 +1808,8 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
             if np.linalg.norm(error) <= distance_tolerance and abs(target_yaw - yaw) < .05:
                 action[0, 16:] = 0.
                 return hold(24, track=True)
-            action[0, 16:] = [*np.clip(1.6 * error, -.20, .20), np.clip(1.8 * (target_yaw - yaw), -.28, .28)]
+            speed = np.clip(1.6 * error, -speed_limit, speed_limit)
+            action[0, 16:] = [*speed, np.clip(1.8 * (target_yaw - yaw), -.28, .28)]
             if not hold(10, track=True) or not stay_loaded():
                 return False
         return False
@@ -1141,7 +1823,18 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
         pose = np.eye(3)
         odometry = PlanarOdometry()
 
-    def align_wipe_stance(*, lateral=-.170):
+    def ramp_base(target, ticks, slew):
+        velocity = np.asarray(action[0, 16:]).copy()
+        travel = np.zeros(3)
+        for _ in range(ticks):
+            velocity += np.clip(target - velocity, -slew, slew)
+            action[0, 16:] = velocity
+            if not step():
+                return None
+            travel += .02 * velocity
+        return travel
+
+    def align_wipe_stance(*, lateral=-.170, rear_transfer=False):
         nonlocal chamber_position, chamber_orientation
         heading = chamber_orientation.as_euler("xyz")[2]
         if (chamber_anchor is None and chamber_position[0] <= .652
@@ -1154,12 +1847,18 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
             docking_odometry = PlanarOdometry()
             docking_odometry.update(*measure())
         observed_chamber = False
-        for _ in range(64 if docking_odometry is not None else 52):
+        turning_in_clearance = False
+        clearing_rear_lane = (rear_transfer and chamber_position[0] < .70
+                              and abs(chamber_position[1] - lateral) > .20)
+        for sample in range(64 if docking_odometry is not None else 52):
             yaw_error = heading + heading_offset
             desired = Rotation.from_euler("z", yaw_error).apply([.638, lateral, 0.])[:2]
             error = chamber_position[:2] - desired
             tolerance = .018 if chamber_anchor is not None else .034
-            if missing == 0 and np.linalg.norm(error) < tolerance and abs(yaw_error) < .080:
+            stalled_near_stance = (docking_odometry is not None and observed_chamber and sample >= 16
+                                   and np.linalg.norm(error) < .034 and abs(yaw_error) < .130)
+            ready = np.linalg.norm(error) < tolerance and abs(yaw_error) < .080
+            if missing == 0 and (ready or stalled_near_stance):
                 action[0, 16:] = 0.
                 if not hold(18):
                     return False
@@ -1169,13 +1868,18 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
                         missing += 1
                         continue
                     observed_chamber = True
-                    center, heading = final
+                    center, measured_heading = final
+                    measured_position = center + Rotation.from_euler("z", measured_heading).apply([.009, 0., -.005])
+                    stable = (np.linalg.norm(measured_position[:2] - chamber_position[:2]) <= .025
+                              and abs(measured_heading - heading) <= .035)
+                    heading = measured_heading
                     chamber_orientation = Rotation.from_euler("z", heading)
-                    chamber_position = center + chamber_orientation.apply([.009, 0., -.005])
+                    chamber_position = measured_position
                     error = chamber_position[:2] - Rotation.from_euler(
                         "z", heading + heading_offset
                     ).apply([.638, lateral, 0.])[:2]
-                    if np.linalg.norm(error) > .034 or abs(heading + heading_offset) > .095:
+                    heading_limit = .130 if stalled_near_stance and stable else .095
+                    if np.linalg.norm(error) > .034 or abs(heading + heading_offset) > heading_limit:
                         continue
                 trace.append({"step": steps, "aligned_chamber_position_m": chamber_position.tolist(),
                               "aligned_chamber_yaw_rad": heading})
@@ -1186,8 +1890,36 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
             if abs(yaw_error) > .22:
                 speed[:] = 0.
             yaw_rate = np.clip(1.65 * yaw_error, -.23, .23)
-            action[0, 16:] = [*speed, yaw_rate]
-            if not hold(10) or not stay_loaded():
+            if docking_odometry is not None:
+                if turning_in_clearance and abs(yaw_error) < .065:
+                    turning_in_clearance = False
+                if not turning_in_clearance and abs(yaw_error) > .105 and chamber_position[0] < .76:
+                    turning_in_clearance = True
+                    trace.append({"step": steps, "clearance_before_wipe_turn_m": chamber_position.tolist(),
+                                  "yaw_error_rad": yaw_error})
+                if turning_in_clearance:
+                    # Close to the chamber, a yaw command can pin the base
+                    # against the rim. Back into the aisle before turning.
+                    speed[:] = [np.clip(1.6 * (chamber_position[0] - .84), -.115, 0.), 0.]
+                    if chamber_position[0] < .76:
+                        yaw_rate = 0.
+            if rear_transfer:
+                # Both rear lanes follow loaded wall strokes.
+                # Ramp the chassis command as well as limiting its speed.
+                if clearing_rear_lane:
+                    clearing_rear_lane = chamber_position[0] < .78
+                    if clearing_rear_lane:
+                        # Back out of the cavity approach before crossing to
+                        # the opposite lane with the shifted grasp.
+                        speed[:] = [-.060, 0.]
+                        yaw_rate = 0.
+                speed *= .075 / max(.075, np.linalg.norm(speed))
+                yaw_rate = np.clip(yaw_rate, -.10, .10)
+                travel = ramp_base(np.r_[speed, yaw_rate], 10, .0015 if clearing_rear_lane else .0025)
+            else:
+                action[0, 16:] = [*speed, yaw_rate]
+                travel = .20 * np.r_[speed, yaw_rate] if hold(10) else None
+            if travel is None or not stay_loaded():
                 return False
             rgb, camera = measure()
             delta = None if docking_odometry is None else docking_odometry.update(rgb, camera)
@@ -1195,9 +1927,9 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
                 heading -= float(np.arctan2(delta[1, 0], delta[0, 0]))
                 chamber_position[:2] = delta[:2, :2].T @ (chamber_position[:2] - delta[:2, 2])
             else:
-                heading -= .20 * yaw_rate
-                predict = Rotation.from_euler("z", -.20 * yaw_rate)
-                chamber_position[:2] = predict.apply(np.r_[chamber_position[:2] - .20 * speed, 0.])[:2]
+                heading -= travel[2]
+                predict = Rotation.from_euler("z", -travel[2])
+                chamber_position[:2] = predict.apply(np.r_[chamber_position[:2] - travel[:2], 0.])[:2]
             if docking_odometry is not None:
                 anchor = dock_chamber_measurement(
                     rgb, camera, chamber_position, heading, reacquire=not observed_chamber
@@ -1224,23 +1956,120 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
         action[0, 16:] = 0.
         return False
 
+    def align_with_reacquisition(*, lateral=-.170, rear_transfer=False):
+        nonlocal chamber_position, chamber_orientation
+        if align_wipe_stance(lateral=lateral, rear_transfer=rear_transfer):
+            return True
+        if finished or not stay_loaded():
+            return False
+        # Open up the head-camera view before trying to redock with the sponge.
+        if rear_transfer:
+            backed = ramp_base(np.array([-.075, 0., 0.]), 80, .0025) is not None
+        else:
+            action[0, 16:] = [-.10, 0., 0.]
+            backed = hold(48)
+        action[0, 16:] = 0.
+        if not backed or not hold(15) or not stay_loaded():
+            return False
+        if not rear_transfer:
+            _, joints = read_sensors(observation)
+            shoulder = joints[calibration.joints["right_arm_joint2"][0]]
+            roll = joints[calibration.joints["right_arm_joint7"][0]]
+            if shoulder > np.deg2rad(70.) and roll < np.deg2rad(-80.):
+                # The high wrist can still leave the elbow at rim height.
+                # Unfold in the aisle so the next approach clears the rim.
+                actual = measured_wrist()
+                action[0, 7:14] = actual
+                turn = Rotation.from_quat(actual[3:]) * Rotation.from_euler("xyz", [30., 0., -60.], degrees=True)
+                if not (wrist(np.array([.20, -.46, 1.54]), turn, 72) and hold(15) and stay_loaded()):
+                    return False
+                trace.append({"step": steps, "redock_elbow_clearance": True})
+        prior = chamber_position + [.096, 0., 0.]
+        observed = dock_chamber_measurement(*measure(), prior, chamber_orientation.as_euler("xyz")[2])
+        if observed is None:
+            return False
+        center, heading = observed
+        chamber_orientation = Rotation.from_euler("z", heading)
+        chamber_position = center + chamber_orientation.apply([.009, 0., -.005])
+        trace.append({"step": steps, "chamber_redock_m": chamber_position.tolist()})
+        return align_wipe_stance(lateral=lateral, rear_transfer=rear_transfer)
+
+    def initial_wipe_dock():
+        nonlocal chamber_position, chamber_orientation, lost
+        # The pickup can hand off with the loaded arm reaching toward the
+        # chamber. Raise and tuck it before it crosses the rim or hides the
+        # support from the head camera during the lateral approach.
+        actual = measured_wrist()
+        if actual[0] > .32 or actual[2] < 1.40:
+            if not clear_wrist():
+                return False
+            actual = measured_wrist()
+            trace.append({"step": steps, "wipe_approach_carry_wrist_m": actual[:3].tolist()})
+            if actual[0] > .38 or actual[2] < 1.39:
+                return False
+        heading_offset = -.065
+        heading = chamber_orientation.as_euler("xyz")[2]
+        rgb, camera = measure()
+        observed = dock_chamber_measurement(rgb, camera, chamber_position, heading)
+        if observed is not None:
+            center, observed_heading = observed
+            if abs(observed_heading - heading) <= .12:
+                heading = observed_heading
+                chamber_orientation = Rotation.from_euler("z", heading)
+                chamber_position = center + chamber_orientation.apply([.009, 0., -.005])
+        odometry.update(rgb, camera)
+        dock_rotation = Rotation.from_euler("z", heading + heading_offset)
+        dock_offset = dock_rotation.apply([.638, -.170, 0.])[:2]
+        aisle_offset = dock_rotation.apply([.84, -.170, 0.])[:2]
+        # Keep this camera frame fixed throughout the drive. The rim and
+        # support can have different visibility as the loaded wrist passes.
+        aisle = chamber_position[:2] - aisle_offset
+        target = chamber_position[:2] - dock_offset
+        approach = drive(aisle, heading_offset, .035, .14)
+        if approach:
+            approach = drive(target, heading_offset, .027, .13)
+        action[0, 16:] = 0.
+        refresh_chamber_frame()
+        lost = 0
+        if finished or not stay_loaded() or not hold(15):
+            return False
+
+        heading = chamber_orientation.as_euler("xyz")[2]
+        trace.append({"step": steps, "wipe_approach_tracked": approach,
+                      "predicted_chamber_m": chamber_position.tolist(), "predicted_yaw_rad": heading})
+        rgb, camera = measure()
+        observed = dock_chamber_measurement(rgb, camera, chamber_position, heading)
+        if observed is None:
+            return align_with_reacquisition()
+        center, heading = observed
+        chamber_orientation = Rotation.from_euler("z", heading)
+        chamber_position = center + chamber_orientation.apply([.009, 0., -.005])
+        desired = Rotation.from_euler("z", heading + heading_offset).apply([.638, -.170, 0.])
+        if np.linalg.norm((chamber_position - desired)[:2]) > .040 or abs(heading + heading_offset) > .095:
+            return align_with_reacquisition()
+        trace.append({"step": steps, "aligned_chamber_position_m": chamber_position.tolist(),
+                      "aligned_chamber_yaw_rad": heading})
+        return True
+
     def move_closer_for_back_wall():
         nonlocal chamber_position, chamber_orientation
         if chamber_anchor is not None:
             heading = chamber_orientation.as_euler("xyz")[2]
-            for sample in range(20):
+            for sample in range(28):
                 forward = Rotation.from_euler("z", heading).apply([1., 0., 0.])
                 distance = float(chamber_position[:2] @ forward[:2]) - .485
                 if distance <= .025:
                     break
-                speed = min(.105, 1.8 * distance) * forward[:2]
-                yaw_rate = float(np.clip(1.5 * heading, -.13, .13))
-                action[0, 16:] = [*speed, yaw_rate]
-                if not hold(10) or not stay_loaded():
+                speed = min(.060, 1.8 * distance) * forward[:2]
+                yaw_rate = float(np.clip(1.5 * heading, -.065, .065))
+                # Ease into the short drive while holding the sponge. The
+                # camera still updates the target every ten control steps.
+                travel = ramp_base(np.r_[speed, yaw_rate], 10, .0025)
+                if travel is None:
                     return False
-                turn = Rotation.from_euler("z", -.20 * yaw_rate)
-                chamber_position = turn.apply(chamber_position - np.r_[.20 * speed, 0.])
-                heading -= .20 * yaw_rate
+                turn = Rotation.from_euler("z", -travel[2])
+                chamber_position = turn.apply(chamber_position - np.r_[travel[:2], 0.])
+                heading -= travel[2]
                 anchor = find_wipe_chamber(*measure(), (chamber_position, heading))
                 if anchor is not None and np.linalg.norm(anchor[0][:2] - chamber_position[:2]) <= .075:
                     center, heading = anchor
@@ -1266,9 +2095,10 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
         odometry = PlanarOdometry()
         odometry.update(*measure())
 
-        def track_base_motion(ticks):
+        def track_base_motion(velocity, ticks):
             nonlocal spot, heading
-            if not (hold(ticks) and stay_loaded()):
+            travel = ramp_base(velocity, ticks, .004)
+            if travel is None or not stay_loaded():
                 return False
             delta = odometry.update(*measure())
             if delta is not None and np.linalg.norm(delta[:2, 2]) <= .095:
@@ -1276,17 +2106,16 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
                 displacement = delta[:2, 2]
                 heading += float(np.arctan2(turn[1, 0], turn[0, 0]))
             else:
-                displacement = .02 * ticks * action[0, 16:18]
-                yaw = -.02 * ticks * float(action[0, 18])
+                displacement = travel[:2]
+                yaw = -travel[2]
                 turn = Rotation.from_euler("z", yaw).as_matrix()[:2, :2]
                 heading += yaw
             spot[:2] = turn @ (spot[:2] - displacement)
             return True
 
         # Clear the near corner before driving sideways past the chamber.
-        action[0, 16:] = [-.16, 0., 0.]
-        for _ in range(5):
-            if not track_base_motion(18):
+        for _ in range(6):
+            if not track_base_motion(np.array([-.16, 0., 0.]), 18):
                 return None
         stand_off = .61
         patch_offset = np.zeros(2)
@@ -1294,7 +2123,7 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
         missed_table = 0
 
         def landing_spot(table_xy, level):
-            table_offset = np.array([-.27, -.36]) + patch_offset
+            table_offset = TABLE_TO_SPONGE_RETURN + patch_offset
             return np.r_[table_xy, TABLE_HEIGHT] + level.apply(np.r_[table_offset, 0.])
 
         def associate_table(table_xy, yaw, limit):
@@ -1350,6 +2179,12 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
                 trace.append({"step": steps, "return_dock_error_m": error.tolist(),
                               "return_dock_heading_rad": heading, "return_table_measured": measured})
             if measured and np.linalg.norm(error) < .040 and abs(heading) < .095:
+                # Brake before stopping with the sponge. A sudden stop here
+                # can dislodge the foam several ticks later during placement.
+                if np.max(np.abs(action[0, 16:])) > .012:
+                    if not track_base_motion(np.zeros(3), 10):
+                        return None
+                    continue
                 action[0, 16:] = 0.
                 if not hold(18):
                     return None
@@ -1382,23 +2217,66 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
                 # brings us to a viewpoint where the table cannot be seen.
                 stand_off += .04
                 error = spot[:2] - level.apply([stand_off, -.27, 0.])[:2]
-            speed = np.clip(1.55 * error, [-.12, -.19], [.12, .19])
+            speed = np.clip(1.55 * error, [-.12, -.14], [.12, .14])
             if abs(error[1]) > .19:
                 speed[0] = min(speed[0], 0.)
             yaw_rate = float(np.clip(1.55 * heading, -.17, .17))
-            action[0, 16:] = [*speed, yaw_rate]
-            if not track_base_motion(10):
+            if not track_base_motion(np.r_[speed, yaw_rate], 10):
                 break
         action[0, 16:] = 0.
         return None
 
+    def check_landing_after_slip():
+        nonlocal grip_lost, sponge_required
+        # Stop before the normal regrasp scan moves the table out of view.
+        action[0, 16:] = 0.
+        action[0, 15] = 1.
+        sponge_required = False
+        grip_lost = False
+        actual = measured_wrist()
+        if actual[2] < 1.32:
+            if not wrist(np.r_[actual[:2], 1.40], Rotation.from_quat(actual[3:]), 55):
+                return False
+        view = Rotation.from_quat([.60, -.46, .65, .107])
+        if not wrist(np.array([.435, -.385, 1.465]), view, 55):
+            return False
+        previous = None
+        for _ in range(4):
+            if not hold(12):
+                return False
+            images, joints = read_sensors(observation)
+            center = dropped_sponge_on_table(images, calibration.cameras(joints))
+            if (center is not None and previous is not None and grip() <= .18
+                    and np.linalg.norm(center - previous) <= .015):
+                trace.append({"step": steps, "returned_sponge_after_slip_m": center.tolist()})
+                return True
+            previous = center
+        grip_lost = True
+        return False
+
     def return_to_table():
-        nonlocal sponge_required
+        nonlocal sponge_required, returning_to_patch
         # A clear spot between the two trays, measured from the front rim.
         tabletop_spot = chamber_position + chamber_orientation.apply([-.04, -.89, 0.])
         if chamber_anchor is not None:
             if not clear_wrist():
                 return False
+            actual = measured_wrist()
+            if actual[0] > .36 or actual[2] < 1.39:
+                # The rear lane can leave the wrist low even after the
+                # upward command. Finish tucking with the carry angle.
+                if not wrist(np.array([.245, -.355, 1.465]), carry_orientation, 65) or not hold(18):
+                    return False
+                actual = measured_wrist()
+                if actual[0] > .36 or actual[2] < 1.39:
+                    return False
+            level_grip = level_return_grip(Rotation.from_quat(actual[3:]), grip())
+            if level_grip is not None:
+                trace.append({"step": steps, "level_return_grip_rad": grip()})
+                if not (wrist(np.array([.245, -.355, 1.465]), level_grip, 75)
+                        and hold(15) and stay_loaded()):
+                    return False
+            returning_to_patch = True
             docked = dock_for_sponge_return(tabletop_spot, chamber_orientation.as_euler("xyz")[2])
             if docked is None:
                 return False
@@ -1419,7 +2297,7 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
             table = _table(*measure(), TABLE_HEIGHT)
             table_visible = table is not None
             if table_visible:
-                visible_spot = np.asarray(table.base_xyz_m) + level.apply([-.27, -.36, 0.])
+                visible_spot = np.asarray(table.base_xyz_m) + level.apply(np.r_[TABLE_TO_SPONGE_RETURN, 0.])
                 if np.linalg.norm(visible_spot[:2] - xy) <= .18:
                     xy = visible_spot[:2]
         recorded_tool = Rotation.from_quat(RETURN_Q)
@@ -1493,29 +2371,52 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
     reason = "missing_held_sponge"
     if hold(16) and stay_loaded():
         sponge_required = chamber_anchor is not None
+        carry_orientation = Rotation.from_quat(measured_wrist()[3:])
         reason = "chamber_not_visible"
         anchor = chamber_anchor if chamber_anchor is not None else open_chamber_anchor(*measure())
+        if chamber_anchor is not None:
+            rgb, camera = measure()
+            center, heading = chamber_anchor
+            rim = open_chamber_anchor(rgb, camera, max_rim_slope=.78, max_lateral=.66)
+            if rim is not None and (np.linalg.norm(rim[0][:2] - center[:2]) > .17 or abs(rim[1] - heading) > .20):
+                # A transported sponge can arrive with a circle fit seeded
+                # on the side tray. Confirm the rim and raised lid together.
+                observed = dock_chamber_measurement(rgb, camera, *rim, reacquire=True)
+                if observed is not None:
+                    anchor = observed
+                    trace.append({"step": steps, "chamber_reacquired_before_wipe_m": observed[0].tolist(),
+                                  "chamber_reacquired_yaw_rad": observed[1]})
         if anchor is not None:
-            chamber_position, chamber_yaw = anchor
+            center, chamber_yaw = anchor
             chamber_orientation = Rotation.from_euler("z", chamber_yaw)
-            chamber_position += chamber_orientation.apply([.009, 0., -.005])
+            chamber_position = center + chamber_orientation.apply([.009, 0., -.005])
             trace.append({"step": steps, "chamber_position_m": chamber_position.tolist(), "chamber_yaw": chamber_yaw})
             reason = "wipe_alignment_failed"
             ready_to_return = completed_faces is not None and all(name in completed_faces for name, *_ in PRESSES)
-            if not ready_to_return and align_wipe_stance():
+            if not ready_to_return and (initial_wipe_dock() if chamber_anchor is not None else align_wipe_stance()):
+                initial_dock_step = steps
                 reason = "wipe_interrupted"
                 ready_to_return = wipe_contacts()
-                if ready_to_return and unconfirmed_faces and require_contact_confirmation and completed_faces is not None:
+                # Each uncertain face already received a local retry. In the
+                # full service use the cleared wrist pose to return the sponge
+                # before more chamber crossings can dislodge it.
+                if (ready_to_return and unconfirmed_faces and completed_faces is not None
+                        and require_contact_confirmation):
                     trace.append({"step": steps, "revisit_faces": list(unconfirmed_faces)})
                     unconfirmed_faces.clear()
                     ready_to_return = wipe_contacts()
                 if unconfirmed_faces and require_contact_confirmation:
                     reason = "wipe_contacts_unconfirmed"
                     ready_to_return = False
-            if ready_to_return:
+                elif ready_to_return and unconfirmed_faces:
+                    trace.append({"step": steps, "return_after_unconfirmed_faces": list(unconfirmed_faces)})
+            if ready_to_return or refresh_grasp:
                 reason = "return_interrupted"
-                if return_to_table():
-                    reason = "sponge_released"
+                returned = return_to_table()
+                if returning_to_patch and grip_lost and not finished and not refresh_grasp:
+                    returned = check_landing_after_slip()
+                if returned:
+                    reason = "sponge_regrasp_requested" if refresh_grasp else "sponge_released"
 
     if grip_lost:
         reason = "sponge_lost_during_wipe"
@@ -1523,6 +2424,10 @@ def wipe_chamber(env, observation, output, *, chamber_anchor=None, completed_fac
     action[0, 16:] = 0.
     path = Path(output)
     path.mkdir(parents=True, exist_ok=True)
+    for row in trace:
+        for key, value in row.items():
+            if isinstance(value, np.generic):
+                row[key] = value.item()
     (path / "wipe.json").write_text(json.dumps({"reason": reason, "steps": steps,
                                               "unconfirmed_faces": unconfirmed_faces, "trace": trace}, indent=2) + "\n")
     print(f"Wipe: {reason} at tick {steps}", flush=True)

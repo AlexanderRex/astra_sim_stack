@@ -1,20 +1,61 @@
 import json
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
+import pytest
 from astra.perception.galbot import JOINT_DEFAULT_POS
 from scipy.spatial.transform import Rotation
 
 from astra.perception.galbot import Camera, GalbotCalibration
 from astra.perception.localization import Detection
-from astra.perception.chamber_localization import DISK_Z
-from astra.perception.circle_localization import OUTLINE_RING
+from stage2_extract import DISK_Z, OUTLINE_RING
+import stage4_sponge_pickup as pickup
 from stage4_sponge_pickup import find_recovery_sponge, find_table_sponge, pickup_axis, scan_for_sponge
 from stage4_wipe import (
     HALF_SPONGE, PRESSES, SPONGE_ROTATION, TABLE_HEIGHT, exposed_sponge_edge, find_wipe_chamber, press_targets,
     foam_deformation, held_sponge_mask, hold_landmark_velocity, triangulate_held_sponge, weak_right_wall_feedback,
-    wipe_chamber,
+    dropped_sponge_on_table, needs_rear_regrasp, rear_edge_folding, stationary_wrist_load, steady_rear_compression,
+    level_return_grip, right_wall_loaded, right_wall_slip_onset, steady_floor_load, SPONGE_IN_TOOL, wipe_chamber,
 )
+
+
+def test_floor_hold_tolerates_one_small_dip_only_when_settled():
+    readings = [.01138, .00885, .00916, .00921, .00961, .00982, .00797, .00931, .00842, .00894]
+    samples = [(opening, 1.056) for opening in readings]
+    assert steady_floor_load(samples)
+    assert not steady_floor_load(samples[:-1])
+    assert not steady_floor_load(samples[:-1] + [(.007, 1.056)])
+    assert not steady_floor_load(samples[:-1] + [(.009, 1.060)])
+    assert not steady_floor_load([(.009, 1.056)] * 9 + [(.001, 1.056)])
+
+
+def test_cavity_reflection_does_not_hide_the_smaller_nearby_sponge():
+    camera = SimpleNamespace(pixels_on_plane=lambda pixels, top: np.column_stack((pixels, [top, top])))
+    projected = np.array([[.552, -.117], [.520, -.245]])
+    areas = np.array([1737, 1603])
+    center = np.array([.521, -.259])
+    assert pickup.cavity_foam_index(camera, projected, areas, center, .810) == 1
+    assert pickup.cavity_foam_index(camera, projected, areas, center + .2, .810) is None
+
+
+def test_right_slip_relief_requires_rapid_closure_during_initial_load():
+    assert right_wall_slip_onset(10, .0246, .0112, .0071)
+    assert not right_wall_slip_onset(10, .0246, .0112, .010)
+    assert not right_wall_slip_onset(10, .044, .0112, .0071)
+    assert not right_wall_slip_onset(0, .0246, .0112, .0071)
+    assert not right_wall_slip_onset(25, .0246, .0112, .0071)
+
+
+def test_right_pressure_relief_only_applies_to_a_closing_grip_at_the_wall():
+    assert right_wall_loaded(.039, .017, .025)
+    assert right_wall_loaded(.043, .020, .017)
+    assert not right_wall_loaded(.043, .020, .008)
+    assert not right_wall_loaded(.043, .020, -.017)
+    assert not right_wall_loaded(.043, .014, .017)
+    assert not right_wall_loaded(.039, .017, -.025)
+    assert not right_wall_loaded(.039, .014, .030)
+    assert not right_wall_loaded(.050, .017, .025)
 
 
 def test_crosswise_sponge_uses_the_same_grasp_from_either_axis_direction():
@@ -23,6 +64,44 @@ def test_crosswise_sponge_uses_the_same_grasp_from_either_axis_direction():
             np.testing.assert_allclose(pickup_axis(heading + angle, heading), angle)
             np.testing.assert_allclose(pickup_axis(heading + angle - np.pi, heading), angle)
         np.testing.assert_allclose(pickup_axis(heading - .30, heading), -.30)
+
+
+def test_tabletop_pinch_uses_the_nearer_end_after_turning():
+    for angle in (-.76, 0., .77):
+        for direction in (angle, angle + np.pi, angle - np.pi):
+            np.testing.assert_allclose(pickup.tabletop_pinch_heading(direction), angle, atol=1e-12)
+
+
+@pytest.mark.parametrize("empty_gripper", [0., 1.70])
+def test_wipe_regrasp_keeps_confirmed_faces_and_refreshes_the_camera_prior(monkeypatch, tmp_path, empty_gripper):
+    env = SimpleNamespace(observation=object())
+    entry_view = (np.array([.83, .04, .96]), .02)
+    attempts = []
+
+    def prepare(current_env, observation, folder, *, recover, chamber_view):
+        assert current_env is env
+        attempts.append((recover, chamber_view))
+        return True, False, entry_view
+
+    def wipe(current_env, observation, folder, *, chamber_anchor, completed_faces, require_contact_confirmation):
+        assert require_contact_confirmation
+        assert chamber_anchor is entry_view
+        if len(attempts) == 1:
+            completed_faces.add("floor")
+            return False, False
+        assert completed_faces == {"floor"}
+        return True, False
+
+    motion = SimpleNamespace(
+        grip=lambda: empty_gripper, arm_poses=lambda: [None, np.array([.40, -.2, 1.1, 0., 0., 0., 1.])],
+        wrist=lambda *args: True, observation=env.observation,
+    )
+    monkeypatch.setattr(pickup, "prepare_sponge", prepare)
+    monkeypatch.setattr(pickup, "wipe_chamber", wipe)
+    monkeypatch.setattr(pickup, "WorkcellMotion", lambda *args: motion)
+    assert pickup.wipe_from_table(env, env.observation, tmp_path, chamber_view=entry_view) == (True, False)
+    assert attempts[0][0] is False and attempts[0][1] is entry_view
+    assert attempts[1] == (True, None)
 
 
 def test_regrasp_rejects_a_stereo_center_below_the_cavity_floor():
@@ -241,6 +320,104 @@ def test_top_rectangle_recovers_sponge_center_and_long_axis():
 
     np.testing.assert_allclose(location, center - [0., 0., .015], atol=.007)
     np.testing.assert_allclose(yaw, angle, atol=.08)
+
+
+def test_regrasp_search_includes_the_return_patch_outside_the_original_pickup_radius():
+    cameras = GalbotCalibration().cameras(JOINT_DEFAULT_POS)
+    camera = cameras["head"]
+    image = np.full((camera.height, camera.width, 3), 205, dtype=np.uint8)
+    center = np.array([.72, -.19, TABLE_HEIGHT + .030])
+    corners = np.array([[-.05, -.025, 0.], [-.05, .025, 0.], [.05, .025, 0.], [.05, -.025, 0.]])
+    cv2.fillConvexPoly(image, np.rint(camera.project(center + corners)).astype(np.int32), (104, 167, 156))
+    table = center[:2] + [.24, .36]
+    args = ({"head": image}, cameras, table, np.eye(2))
+    assert pickup.find_table_pickup(*args, recover=False) is None
+    location, _ = pickup.find_table_pickup(*args, recover=True)
+    np.testing.assert_allclose(location[:2], center[:2], atol=.007)
+
+
+def test_rear_wrist_stall_requires_uninterrupted_load_without_drift():
+    samples = [(i, [.587, -.319, 1.171]) for i in range(0, 30, 5)]
+    assert stationary_wrist_load(samples, 6, 5, .005)
+    assert not stationary_wrist_load(samples[1:], 6, 5, .005)
+    assert not stationary_wrist_load(samples[:-1] + [(35, samples[-1][1])], 6, 5, .005)
+    assert not stationary_wrist_load(samples[:-1] + [(25, [.587, -.319, 1.158])], 6, 5, .005)
+
+
+def test_right_wall_requires_a_full_stationary_window_after_sideways_motion():
+    samples = [(i, [.598, -.185, 1.175]) for i in range(33)]
+    samples[0] = (0, [.606, -.185, 1.175])
+    assert not stationary_wrist_load(samples[:32], 32, 1, .006)
+    assert stationary_wrist_load(samples, 32, 1, .006)
+
+
+def test_shallow_return_grip_levels_the_foam_without_changing_bearing():
+    wrist = Rotation.from_quat([.408, -.293, .863, -.043])
+    level = level_return_grip(wrist, 1.192)
+    before = wrist.apply(SPONGE_IN_TOOL)
+    after = level.apply(SPONGE_IN_TOOL)
+    assert before[2] < -.17
+    assert abs(after[2]) < 1e-6
+    assert np.arctan2(after[1], after[0]) == pytest.approx(np.arctan2(before[1], before[0]))
+    assert level_return_grip(wrist, 1.14) is None
+    assert level_return_grip(level, 1.192) is None
+
+
+def test_rear_regrasp_checks_both_ends_of_foam_at_the_fingertips():
+    mask = np.zeros((224, 224), dtype=bool)
+    mask[52:138, 94:165] = True
+    assert needs_rear_regrasp(1.195, mask)
+    assert not needs_rear_regrasp(1.15, mask)
+    assert not needs_rear_regrasp(1.195, None)
+    assert needs_rear_regrasp(1.4, None)
+    mask[138:158, 105:150] = True
+    assert not needs_rear_regrasp(1.195, mask)
+    mask[:70] = False
+    mask[138:] = False
+    assert not needs_rear_regrasp(1.195, mask)
+
+
+def test_folding_foam_requires_both_a_deformed_outline_and_wall_load():
+    free = np.zeros((100, 100), dtype=bool)
+    free[20:80, 30:70] = True
+    folded = free.copy()
+    folded[20:35] = False
+    assert rear_edge_folding(.20, .35, free, folded, .022, .019)
+    assert not rear_edge_folding(.20, .35, free, folded, .065, .019)
+    assert not rear_edge_folding(.20, .35, free, folded, .022, .003)
+    assert not rear_edge_folding(.20, .35, free, free, .022, .019)
+    assert not rear_edge_folding(None, .35, None, folded, .022, .019)
+
+
+def test_rear_compression_requires_a_stationary_loaded_wrist():
+    jaws = [.04] * 50
+    positions = np.tile([.605, -.237, 1.085], (50, 1))
+    assert steady_rear_compression(jaws, positions)
+    assert not steady_rear_compression(jaws[:-1], positions[:-1])
+    assert not steady_rear_compression(jaws[:-1] + [.020], positions)
+    assert not steady_rear_compression(jaws[:-1] + [.060], positions)
+    positions[-1, 1] += .005
+    assert not steady_rear_compression(jaws, positions)
+
+
+@pytest.mark.parametrize("height, landed", [(.030, True), (.160, False), (-.350, False)])
+def test_return_requires_both_views_at_table_height(monkeypatch, height, landed):
+    table = Detection("table", (.98, -.09, TABLE_HEIGHT), np.pi / 2, np.pi, .62, "head", [])
+    monkeypatch.setattr("stage4_wipe._table", lambda *_: table)
+    center = np.array([.78, -.43, TABLE_HEIGHT + height])
+    cameras, images = {}, {}
+    for name, y in (("head", -.30), ("right_wrist", -.56)):
+        transform = np.diag([1., -1., -1., 1.])
+        transform[:3, 3] = [.78, y, TABLE_HEIGHT + .70]
+        intrinsic = np.array([[210., 0., 112.], [0., 210., 112.], [0., 0., 1.]])
+        camera = Camera(name, 224, 224, intrinsic, transform)
+        rgb = np.zeros((224, 224, 3), dtype=np.uint8)
+        corners = center + [[-.05, -.025, 0.], [-.05, .025, 0.], [.05, .025, 0.], [.05, -.025, 0.]]
+        cv2.fillConvexPoly(rgb, np.rint(camera.project(corners)).astype(np.int32), (104, 167, 156))
+        cameras[name], images[name] = camera, rgb
+    assert (dropped_sponge_on_table(images, cameras) is not None) == landed
+    images["right_wrist"].fill(0)
+    assert dropped_sponge_on_table(images, cameras) is None
 
 
 def test_wipe_uses_the_support_inside_the_chamber(monkeypatch):
