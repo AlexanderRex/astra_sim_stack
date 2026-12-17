@@ -45,7 +45,9 @@ RISE_BLEND_SHARE = .8          # of the rise out of the chamber after which a bl
 BLEND_RISE_TIP_Z = 1.25
 BLEND_FROM_TIP_Z = 1.12
 PART_HELD_RAD = 1.67     # the fingers stop short of this on the handle and near 1.70 when they miss it
-PART_GRASP = pointing_down(27.9, 90., 0.)
+# Fingers 40 deg from vertical, leaning along the handle bar (27.9 before). In paired spin tests (2026-12-16) it
+# was not more resistant than 27.9; it is in the eval loops to measure how often the old part flips.
+PART_GRASP = pointing_down(40., 90., 0.)
 # Keep the arm clear of the front rim as it rotates into the grasp posture.
 EXTRACTION_START_DISTANCE = .74
 EXTRACTION_START_HEADING = .28
