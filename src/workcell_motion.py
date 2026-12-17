@@ -56,6 +56,16 @@ PRESS_EASE_RATE, PRESS_EASE = 6., .005
 # with the hand slower than that (m/s), or after the last of these seconds.
 PRESS_HOLD_SPREAD, PRESS_HOLD_TICKS, PRESS_HOLD_SPEED, PRESS_SETTLE = .0005, 5, .010, .8
 BASE_SMOOTHING = .1     # per tick, applied to base velocity commands by the interface
+# A base that is asked to move but hardly does is held by something, as when a hand or what it holds is caught in
+# the chamber. Its stance error then grows and the command climbs to its limit: in an eval run (2026-12-17) the turn
+# stayed at 1.3 rad/s for 4 s with the old part in the hand at the rim, the robot then also set off sideways, and it
+# tipped over. So once the base has fallen this short of what it is asked (turn rad/s, speed m/s, share of either)
+# for this many ticks in a row with a hand at the chamber (within this far, m, outside its walls), it is stopped
+# where it is and held there for a while. In 144 dev runs the longest such spell was 13 ticks (pushing the lid).
+BLOCKED_TURN, BLOCKED_SPEED, BLOCKED_SHARE = .6, .5, .35
+BLOCKED_TICKS, BLOCKED_HOLD_TICKS = 25, 50
+BLOCKED_NEAR_CHAMBER = .15
+CHAMBER_HALF = .35      # m, half the inner width of the chamber
 ARM_SAG = np.array([0., 0., .0105])     # m, how far an arm hangs below its commanded pose under its own weight
 BASE_HEIGHT = .032      # m, height of the level base frame in the fixed frame of the reported hand poses
 PART_SAG = np.array([0., 0., .008])     # more with one of the disks in the hand
@@ -119,6 +129,11 @@ class WorkcellMotion:
         self._base_velocity = np.zeros(3)
         self._base_offset = np.zeros(3)     # velocity that holds the base against contact forces
         self.base_error = 0.
+        self._base_seen = None              # last measured stance and its tick, for how fast the base moves
+        self._base_moving = np.zeros(3)     # measured base velocity in the base frame, smoothed
+        self._blocked = 0                   # ticks in a row the base fell short of what it was asked
+        self._base_hold = 0                 # tick until which a blocked base is held where it stopped
+        self.base_stops = []                # ticks at which a blocked base was stopped
 
     # -- state ---------------------------------------------------------------------------------
     def world_pose(self):
@@ -784,7 +799,44 @@ class WorkcellMotion:
                 to_base, to_next = (level @ planar_matrix(invert(stance)) for stance in (now, following))
                 self.action[0, 7 * arm:7 * arm + 7] = self._arm_command(arm, task, to_base, to_next)
 
+    def _hand_at_chamber(self):
+        reach = CHAMBER_HALF + BLOCKED_NEAR_CHAMBER
+        return any(np.all(np.abs(self.fingertip(arm)[:2]) < reach) for arm in (LEFT, RIGHT))
+
+    def _base_blocked(self, stance):
+        """Whether the base has fallen well short of what it is asked for BLOCKED_TICKS in a row with a hand at the
+        chamber (see BLOCKED_TURN); ``stance`` is the measured one."""
+        if self._base_seen is not None and self.tick > self._base_seen[1]:
+            before, tick = self._base_seen
+            moved = np.array([*(stance[:2] - before[:2]), wrap(stance[2] - before[2])]) / ((self.tick - tick) * DT)
+            c, s = np.cos(stance[2]), np.sin(stance[2])
+            body = np.array([c * moved[0] + s * moved[1], -s * moved[0] + c * moved[1], moved[2]])
+            self._base_moving = .8 * self._base_moving + .2 * body
+        self._base_seen = np.array(stance, dtype=float), self.tick
+        asked, moving = self._base_velocity, self._base_moving
+        short = ((abs(asked[2]) > BLOCKED_TURN and abs(moving[2]) < BLOCKED_SHARE * abs(asked[2]))
+                 or (np.linalg.norm(asked[:2]) > BLOCKED_SPEED
+                     and np.linalg.norm(moving[:2]) < BLOCKED_SHARE * np.linalg.norm(asked[:2])))
+        self._blocked = self._blocked + 1 if short else 0
+        if self._blocked < BLOCKED_TICKS or not self._hand_at_chamber():
+            return False
+        self.timeline.append(["base_blocked", "workcell_motion", self.tick - self._blocked, self.tick])
+        self.base_stops.append(self.tick)
+        print(f"[workcell_motion] tick {self.tick}: the base fell short of its command for {self._blocked} ticks "
+              f"with a hand at the chamber (asked {np.round(asked, 2).tolist()}, moving "
+              f"{np.round(moving, 2).tolist()}); stopping it", flush=True)
+        self._blocked = 0
+        return True
+
     def _base_command(self, stance):
+        if self.chamber is not None and self._base_blocked(stance):
+            self._base_hold = self.tick + BLOCKED_HOLD_TICKS
+        if self.tick < self._base_hold:
+            # Stopped where it is: whatever base move starts meanwhile is dropped.
+            self._base_goal, self._base_curve, self._base_source = np.array(stance, dtype=float), None, None
+            self._base_velocity[:] = self._base_offset[:] = 0.
+            self.action[0, 16:] = 0.
+            return stance
         now = self._base_at(0.)
         after = now
         if self._base_source is not None:
