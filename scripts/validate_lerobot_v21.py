@@ -14,13 +14,15 @@ What is checked:
   layout   meta/info.json, episodes.jsonl, tasks.jsonl, episodes_stats.jsonl; one parquet per episode
            and one video per episode and camera; totals, chunks, splits, feature names
   frames   frame_index, global index, timestamps at 1/fps, task_index known, vector lengths
-  values   no NaN/inf in state or action; every xyz+rot6d group (*_eef, *_eef_world) holds a real
+  values   no NaN/inf in state or action; every xyz+rot6d group (*_eef, *_eef_world, *_eef_base) holds a real
            rotation (unit, orthogonal rows); action gripper only 0/1; state gripper in range;
            action columns that never change
   stats    episodes_stats.jsonl: count = episode length; min, max and mean of every numeric column
            = the parquet; camera stats per RGB channel, inside [0, 1]
   stages   annotation.human.task_description (what GR00T reads) = task_index on every row; stage
-           episodes start at stage 0 and move forward one stage at a time; full-task episodes keep
+           episodes start at stage 0 and move forward one main stage at a time (MAIN_STAGE of the
+           codec); the steps inside a main stage (the wipe faces) may come in any order but each in
+           one run, with "Pick up the sponge" first and "Put the sponge down" last; full-task episodes keep
            one task; episodes.jsonl tasks = the tasks used; conversion.json stage starts = the
            parquet; short stages and episodes that stop before the last stage are warned about
   GR00T    modality.json against info.json; galbot_config.py keys and action horizon;
@@ -137,9 +139,9 @@ def col_array(df, c):
 
 
 def rot_groups(modality, part):
-    """Groups that hold xyz + rot6d (9 values): *_eef and *_eef_world."""
+    """Groups that hold xyz + rot6d (9 values): *_eef, *_eef_world and *_eef_base."""
     return [(k, g["start"]) for k, g in modality.get(part, {}).items()
-            if g.get("end", 0) - g.get("start", 0) == 9 and (k.endswith("_eef") or k.endswith("_eef_world"))]
+            if g.get("end", 0) - g.get("start", 0) == 9 and k.endswith(("_eef", "_eef_world", "_eef_base"))]
 
 
 # =========================================================================== main checks
@@ -252,6 +254,12 @@ def validate(root: Path, check_videos: bool, tol: float, min_stage_frames: int, 
     if not single_task and not stage_tasks:
         rep.warn(f"galbot_action_codec.py has no STAGE_TASKS; assuming tasks 0..{n_stage - 1} are the stages")
     full_index = n_stage if n_stage in task_by_index else None
+    # instructions -> main stages (MAIN_STAGE of the codec); without it every instruction is its own stage
+    main_stage = codec[0].get("MAIN_STAGE") if codec and stage_tasks else None
+    if main_stage is not None and len(main_stage) != n_stage:
+        rep.err(f"galbot_action_codec.py MAIN_STAGE has {len(main_stage)} entries for {n_stage} STAGE_TASKS")
+        main_stage = None
+    main_stage = list(main_stage) if main_stage is not None else list(range(n_stage))
     if not single_task and len(tasks) > n_stage + 1:
         rep.err(f"tasks.jsonl has {len(tasks)} tasks; expected {n_stage} stages and at most one full-task instruction")
     conv_map = (conv or {}).get("episodes_map") or []
@@ -327,7 +335,7 @@ def validate(root: Path, check_videos: bool, tol: float, min_stage_frames: int, 
         check_values(ep, arrays, modality, rep, col_lo, col_hi)
         check_stats(ep, arrays, length, stats_by_ep.get(ep), video_keys, rep)
         used = check_stages(ep, df, e, task_by_index, n_stage, full_index, single_task, min_stage_frames,
-                            conv_map, rep, kinds)
+                            conv_map, rep, kinds, main_stage, codec[0] if codec else {})
         for k in used:
             task_episodes[k] += 1
         for k, c in Counter(df["task_index"].to_numpy().tolist()).items():
@@ -432,7 +440,7 @@ def check_stats(ep, arrays, length, st, video_keys, rep):
 
 
 def check_stages(ep, df, e, task_by_index, n_stage, full_index, single_task, min_stage_frames, conv_map,
-                 rep, kinds):
+                 rep, kinds, main_stage=None, consts=None):
     """Returns the task indices this episode uses."""
     ti = df["task_index"].to_numpy()
     if ANNOTATION in df.columns:
@@ -454,14 +462,36 @@ def check_stages(ep, df, e, task_by_index, n_stage, full_index, single_task, min
             rep.err(f"ep {ep}: mixes the full-task instruction with stage instructions")
         return used
     kinds["stages"] += 1
+    consts = consts or {}
+    main_stage = main_stage or list(range(n_stage))
     if ti[0] != 0:
         rep.err(f"ep {ep}: starts in stage {ti[0] + 1}, not in stage 1 ({task_by_index.get(0)!r})")
-    d = np.diff(ti)
+    # main stages: forward one at a time
+    ms = np.asarray(main_stage)[np.clip(ti, 0, n_stage - 1)]
+    d = np.diff(ms)
     if (d < 0).any():
         rep.err(f"ep {ep}: goes back a stage {int((d < 0).sum())} time(s), first at frame {int(np.argmax(d < 0)) + 1}")
     if (d > 1).any():
         rep.err(f"ep {ep}: skips a stage at frame {int(np.argmax(d > 1)) + 1} "
                 f"({ti[int(np.argmax(d > 1))] + 1} -> {ti[int(np.argmax(d > 1)) + 1] + 1})")
+    # instructions inside a main stage (the wipe steps): any order, but each in one run, the sponge
+    # picked up first and put down last
+    runs = [int(ti[0])] + [int(v) for v in ti[1:][np.diff(ti) != 0]]
+    again = sorted({k for k, c in Counter(runs).items() if c > 1})
+    if again:
+        rep.err(f"ep {ep}: instruction(s) {[k + 1 for k in again]} come back after another one")
+    for name, pos in (("PICK_UP_SPONGE", 0), ("PUT_SPONGE_DOWN", -1)):
+        k = consts.get(name)
+        if isinstance(k, int) and k in runs:
+            inner = [r for r in runs if main_stage[r] == main_stage[k]]
+            if inner[pos] != k:
+                rep.err(f"ep {ep}: {task_by_index.get(k)!r} is not the {'first' if pos == 0 else 'last'} "
+                        f"step of its stage")
+    passed = {main_stage[k] for k in runs[:-1]} - {main_stage[runs[-1]]}   # main stages the episode finished
+    lacking = [k + 1 for k in range(n_stage) if main_stage[k] in passed and k not in runs
+               and k != consts.get("PICK_UP_SPONGE")]
+    if lacking:
+        rep.warn(f"ep {ep}: no frames of instruction(s) {lacking}")
     if ti[-1] != n_stage - 1:
         rep.warn(f"ep {ep}: ends in stage {ti[-1] + 1} of {n_stage}")
     counts = np.bincount(ti, minlength=n_stage)
@@ -528,6 +558,17 @@ def validate_gr00t(root, info, modality, task_by_index, conv, codec, min_len, re
             for k in keys:
                 if k not in modality.get(part, {}):
                     rep.err(f"galbot_config.py {name} uses '{k}', which is not in modality.json '{part}'")
+        # relative actions: every state_key must be a 9-value (xyz + rot6d) state group listed in STATE_KEYS
+        for node in ast.walk(tree):
+            if isinstance(node, ast.keyword) and node.arg == "state_key" and isinstance(node.value, ast.Constant):
+                sk = node.value.value
+                g = modality.get("state", {}).get(sk) if isinstance(sk, str) else None
+                if g is None:
+                    rep.err(f"galbot_config.py: state_key '{sk}' is not a state group of modality.json")
+                elif g.get("end", 0) - g.get("start", 0) != 9:
+                    rep.err(f"galbot_config.py: state_key '{sk}' has {g['end'] - g['start']} values, not xyz + rot6d (9)")
+                elif sk not in (consts.get("STATE_KEYS") or [sk]):
+                    rep.err(f"galbot_config.py: state_key '{sk}' is not in STATE_KEYS")
         known = set(modality.get("video", {})) | {f"annotation.{k}" for k in modality.get("annotation", {})}
         literal_keys = []
         for node in ast.walk(tree):
@@ -562,8 +603,10 @@ def validate_gr00t(root, info, modality, task_by_index, conv, codec, min_len, re
         if consts.get("MODALITY") is not None and consts["MODALITY"] != modality:
             rep.err("galbot_action_codec.py MODALITY differs from meta/modality.json")
         sl = (conv or {}).get("stage_labels") or {}
-        for name, key in (("RELEASE_MARGIN", "release_margin"), ("MAX_WAIT", "max_wait")):
-            if key in sl and consts.get(name) != sl[key]:
+        for name, key in (("RELEASE_MARGIN", "release_margin"), ("MAX_WAIT", "max_wait"),
+                          ("PUTDOWN_MAX_WAIT", "putdown_max_wait"), ("MAIN_STAGE", "main_stage")):
+            mine = list(consts[name]) if isinstance(consts.get(name), tuple) else consts.get(name)
+            if key in sl and mine != sl[key]:
                 rep.err(f"galbot_action_codec.py {name}={consts.get(name)}, but the labels used {sl[key]}")
 
     # conversion.json
