@@ -161,6 +161,14 @@ WIPE_STROKE_SPEED = .15            # m/s at most, on the floor
 # contact breaks late in some strokes (4%); a 6 cm stroke at .15 m/s keeps it for only some .55 s. A longer hold
 # and a slower stroke leave the unbroken half second the scorer needs well clear of both.
 WALL_STROKE_SPEED = .12            # m/s at most
+# The scorer saw no unbroken half second on the left wall in two eval episodes (about one in a hundred) although
+# the hand felt 1.4 s of contact there, and the dev runs never showed it. A second press, off the wall and back on
+# at the end of the stroke, gives the wall a fresh contact of its own, so the first press holds only briefly
+# before the stroke.
+REPRESS_FACES = ("left",)
+FIRST_HOLD_SECONDS = {"left": .2}  # pressed still before the stroke on these faces, in place of WIPE_SECONDS
+REPRESS_SECONDS = .6               # pressed still the second time; no stroke
+REPRESS_BACK = .010                # m off the wall between the presses; from WIPE_RETREAT the creep back took .9 s
 # The floor is wiped across the front wall, and the forearm passes close over it and the left wall. The elbow of the
 # arm hangs lower than planned, more so the longer the hand presses (the arm's controller leaves it where its weight
 # takes it), and on its way down to the floor the forearm can come to rest on the walls with the sponge still off the
@@ -510,10 +518,16 @@ def wipe_face(motion, report, sponge, face, rotation, center, stroke, *, arm=0, 
     yield from motion.move(arm, [start], speed=.5)
     force = WIPE_FORCE if face == "floor" else WALL_FORCE
     contact, depth = yield from motion.press(arm, start, force * CAVITY[face][0], sponge.center, distance=WIPE_RETREAT,
-                                             seconds=FLOOR_WIPE_SECONDS if face == "floor" else WIPE_SECONDS, stroke=stroke, stroke_speed=WIPE_STROKE_SPEED if face == "floor" else WALL_STROKE_SPEED,
+                                             seconds=FLOOR_WIPE_SECONDS if face == "floor" else FIRST_HOLD_SECONDS.get(face, WIPE_SECONDS), stroke=stroke, stroke_speed=WIPE_STROKE_SPEED if face == "floor" else WALL_STROKE_SPEED,
                                              friction=WIPE_FRICTION, on_pressed=on_pressed)
     report[face] = {"contact_s": round(contact, 2), "depth_m": round(depth - WIPE_RETREAT, 4),
                     "grip_rad": round(motion.grip(arm), 3)}
+    if face in REPRESS_FACES:
+        again = sponge.near(face, rotation, center + stroke, distance=REPRESS_BACK)
+        yield from motion.move(arm, [again], speed=.5)
+        contact, depth = yield from motion.press(arm, again, WALL_FORCE * CAVITY[face][0], sponge.center,
+                                                 distance=REPRESS_BACK, seconds=REPRESS_SECONDS, friction=WIPE_FRICTION)
+        report[face].update(again_contact_s=round(contact, 2), again_depth_m=round(depth - REPRESS_BACK, 4))
 
 
 def forearm_room(frames):
