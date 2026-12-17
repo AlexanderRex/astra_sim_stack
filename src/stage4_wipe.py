@@ -161,6 +161,12 @@ WIPE_STROKE_SPEED = .15            # m/s at most, on the floor
 # contact breaks late in some strokes (4%); a 6 cm stroke at .15 m/s keeps it for only some .55 s. A longer hold
 # and a slower stroke leave the unbroken half second the scorer needs well clear of both.
 WALL_STROKE_SPEED = .12            # m/s at most
+# Once in a few hundred eval episodes the sponge slid into the hand in the back wall's press: from then on the back
+# wall, the floor and the left wall were pressed 5-9 mm deeper than in any other episode (at most 3 mm in 1002), the
+# contact broke more often, and in two of four the left wall was missed. At the end of the floor's stroke, where it
+# lies flat on the floor, such a sponge is taken again further out (see reseat).
+RESEAT_DEPTH = .004                # m, deepest press on the back wall or the floor beyond which it is taken again
+RESEAT_OPEN_SECONDS = .2
 # The scorer saw no unbroken half second on the left wall in two eval episodes (about one in a hundred) although
 # the hand felt 1.4 s of contact there, and the dev runs never showed it. A second press, off the wall and back on
 # at the end of the stroke, gives the wall a fresh contact of its own, so the first press holds only briefly
@@ -517,6 +523,36 @@ class HeldSponge:
         return float((wrist @ np.r_[self.center, 1.])[2] - turned)
 
 
+def reseat(motion, report, sponge, face, rotation, at, slip):
+    """Behaviour: take the sponge lying flat on ``face`` (the floor) again where the hand expects it, ``at`` being its
+    center where it just touches: the hand stops pushing and holds still, lets go, rises to where the sponge would
+    just touch and closes on it, twice as on the table (see pinch_sponge)."""
+    before = motion.grip(0)
+    # Along the push the reference has gone with the hand: held there, the hand no longer pushes.
+    motion.stay(0)
+    yield from motion.wait(.1)
+    motion.grip_to(0, 1.)
+    yield from motion.wait(RESEAT_OPEN_SECONDS)
+    yield from motion.move(0, [sponge.near(face, rotation, at, distance=0.)], speed=.1)
+    yield from motion.until(lambda: motion.arrived(0, .004, .05), .4)
+    grips = []
+    for attempt in range(3):
+        motion.grip_to(0, -1.)
+        yield from motion.wait(.14)
+        grip, last = motion.grip(0), None
+        for _ in range(25):
+            yield
+            grip, last = motion.grip(0), grip
+            if abs(grip - last) < .006:
+                break
+        grips.append(round(motion.grip(0), 3))
+        if attempt == 2 or attempt and SPONGE_GRIP_RAD[0] < grips[-1] < SPONGE_GRIP_RAD[1]:
+            break
+        motion.grip_to(0, 1.)
+        yield from motion.wait(.06)
+    report["reseat"] = {"slip_m": round(slip, 4), "grip_before": round(before, 3), "grips": grips}
+
+
 def wipe_face(motion, report, sponge, face, rotation, center, stroke, *, arm=0, on_pressed=None):
     """Behaviour: lay the black side of the held sponge on a face, where ``center`` just touches it, and wipe along it."""
     start = sponge.near(face, rotation, center)
@@ -734,6 +770,9 @@ def wipe_with_left_hand(motion, *, on_the_way=(), right_hand=None, take_along=No
             pressed = (lambda: flags.update(wiped=True)) if number == last and face not in REPRESS_FACES else None
             yield from wipe_face(motion, report, sponge, face, rotation, center, stroke, on_pressed=pressed)
             flags["wiped"] = number == last
+            slip = max((report[f]["depth_m"] for f in ("back", "floor") if f in report), default=0.)
+            if face == "floor" and RESEAT_DEPTH is not None and slip > RESEAT_DEPTH and holding():
+                yield from reseat(motion, report, sponge, face, rotation, center + stroke, slip)
             holding()
             # Off the face where the stroke ended, without sliding back along it.
             off = sponge.near(face, rotation, center + stroke)
