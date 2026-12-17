@@ -169,6 +169,11 @@ REPRESS_FACES = ("left",)
 FIRST_HOLD_SECONDS = {"left": .2}  # pressed still before the stroke on these faces, in place of WIPE_SECONDS
 REPRESS_SECONDS = .6               # pressed still the second time; no stroke
 REPRESS_BACK = .010                # m off the wall between the presses; from WIPE_RETREAT the creep back took .9 s
+# The second press missed too once (2026-12-17, the hand stopping 5.5 mm short both times), so it presses another
+# part of the wall: this much lower, about half way up it (the first press is the highest of the walls).
+REPRESS_DROP = .04                 # m
+REPRESS_FORCE = 26.                # N, a little deeper than the first press (WALL_FORCE); the left wall felt 30 N at
+                                   # 20, and from some 40 N the sponge slides into the hand
 # The floor is wiped across the front wall, and the forearm passes close over it and the left wall. The elbow of the
 # arm hangs lower than planned, more so the longer the hand presses (the arm's controller leaves it where its weight
 # takes it), and on its way down to the floor the forearm can come to rest on the walls with the sponge still off the
@@ -523,9 +528,10 @@ def wipe_face(motion, report, sponge, face, rotation, center, stroke, *, arm=0, 
     report[face] = {"contact_s": round(contact, 2), "depth_m": round(depth - WIPE_RETREAT, 4),
                     "grip_rad": round(motion.grip(arm), 3)}
     if face in REPRESS_FACES:
-        again = sponge.near(face, rotation, center + stroke, distance=REPRESS_BACK)
-        yield from motion.move(arm, [again], speed=.5)
-        contact, depth = yield from motion.press(arm, again, WALL_FORCE * CAVITY[face][0], sponge.center,
+        end, lower = center + stroke, center + stroke - [0., 0., REPRESS_DROP]
+        off, again = (sponge.near(face, rotation, at, distance=REPRESS_BACK) for at in (end, lower))
+        yield from motion.move(arm, [off, again], speed=.5)
+        contact, depth = yield from motion.press(arm, again, REPRESS_FORCE * CAVITY[face][0], sponge.center,
                                                  distance=REPRESS_BACK, seconds=REPRESS_SECONDS, friction=WIPE_FRICTION)
         report[face].update(again_contact_s=round(contact, 2), again_depth_m=round(depth - REPRESS_BACK, 4))
 
@@ -722,7 +728,10 @@ def wipe_with_left_hand(motion, *, on_the_way=(), right_hand=None, take_along=No
                 yield from motion.until(lambda: motion.arrived(0, .01, .08), .3)
                 # The way on to the next face sets off from where the robot ends up turned.
                 stance = yield from lift_forearm(motion, report, stance)
-            pressed = (lambda: flags.update(wiped=True)) if number == last else None
+            # The other hand may go on (take the new part) once the last face is pressed, but not while a face
+            # pressed twice is still being wiped: it took the new part and lifted it during the left wall's first
+            # press, the face that eval missed.
+            pressed = (lambda: flags.update(wiped=True)) if number == last and face not in REPRESS_FACES else None
             yield from wipe_face(motion, report, sponge, face, rotation, center, stroke, on_pressed=pressed)
             flags["wiped"] = number == last
             holding()
