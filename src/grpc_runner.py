@@ -19,6 +19,39 @@ from robofinals.distributed.chamber_schema import OBSERVATION_SCHEMA
 from robofinals.distributed.grpc_policy import PolicyClient
 
 TIMEOUT_S = 300 * 60  # the service's own wall-clock limit for one episode
+# What the service accepts (grpc_policy.py in the task repo): finite values, arm target positions within 10 m,
+# arm quaternions of norm at least 1e-6, base velocities within 10. It rejects anything else with INVALID_ARGUMENT,
+# and re-raising that ended the policy process: after a robot tipped over (2026-12-17) its odometry ran away and
+# the arm targets passed 10 m. Keep inside the limits with some room.
+ARM_REACH_M = 9.9
+BASE_SPEED_LIMIT = 9.9
+ARMS = (slice(0, 7), slice(7, 14))
+
+
+def valid_actions(rows, last):
+    """Rows the service accepts: an arm whose target is not finite, lies beyond ARM_REACH_M or has no rotation
+    keeps its target from ``last`` (the rows last accepted, or None), other non-finite values become ``last``'s or
+    zero, and base velocities are clipped to BASE_SPEED_LIMIT."""
+    rows = np.array(rows, dtype=np.float32, copy=True)
+    for index, row in enumerate(rows):
+        before = None if last is None or index >= len(last) else last[index]
+        for arm in ARMS:
+            target = row[arm].astype(np.float64)
+            if (np.isfinite(target).all() and np.abs(target[:3]).max() <= ARM_REACH_M
+                    and np.linalg.norm(target[3:]) >= 1e-6):
+                continue
+            if before is not None:
+                row[arm] = before[arm]
+            else:
+                position = np.clip(np.nan_to_num(target[:3]), -ARM_REACH_M, ARM_REACH_M)
+                rotation = np.nan_to_num(target[3:])
+                row[arm] = np.r_[position, rotation if np.linalg.norm(rotation) >= 1e-6 else [0., 0., 0., 1.]]
+        rest = row[14:]
+        bad = ~np.isfinite(rest)
+        if bad.any():
+            rest[bad] = before[14:][bad] if before is not None else 0.
+        row[16:] = np.clip(row[16:], -BASE_SPEED_LIMIT, BASE_SPEED_LIMIT)
+    return rows
 
 
 class GrpcEnv:
@@ -29,6 +62,7 @@ class GrpcEnv:
         self.observation, _, _ = self._unpack(self._client.get_observation(pb.Empty(), timeout=TIMEOUT_S))
         self.final_observations = []
         self.step_applied = False
+        self._accepted = None          # the rows the service last accepted
 
     @staticmethod
     def _observation(observations):
@@ -49,10 +83,22 @@ class GrpcEnv:
     def final_observation(self, index):
         return self._observation([self.final_observations[index]])
 
+    def _send(self, rows):
+        return self._client.step(pb.ActionBatch(actions=[pb.Action(values=row) for row in rows]), timeout=TIMEOUT_S)
+
     def step(self, action):
-        rows = torch.as_tensor(action).detach().cpu().numpy().astype(np.float32)
+        rows = valid_actions(torch.as_tensor(action).detach().cpu().numpy().astype(np.float32), self._accepted)
         try:
-            transition = self._client.step(pb.ActionBatch(actions=[pb.Action(values=row) for row in rows]), timeout=TIMEOUT_S)
+            try:
+                transition = self._send(rows)
+            except grpc.RpcError as error:
+                # Whatever else the service refuses: hold the last accepted action rather than end the run.
+                if error.code() != grpc.StatusCode.INVALID_ARGUMENT or self._accepted is None:
+                    raise
+                print(f"[grpc_runner] action refused ({error.details()}); holding the last accepted one", flush=True)
+                rows = self._accepted
+                transition = self._send(rows)
+            self._accepted = rows
             self.step_applied = True
         except grpc.RpcError as error:
             # The service reset an episode on its wall-clock limit and wants that read first.
