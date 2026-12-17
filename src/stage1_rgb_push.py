@@ -46,9 +46,9 @@ HOOK_DEPTH = .027                        # fingertips beyond the handle bar; dee
 HOOK_BELOW = .021                        # the fingers are 14 mm thick above their axis: 6 mm of room below the bar
 PUSH_Y = .273                            # near the left edge of the lid, clear of the part on its way out
 PUSH_RADIUS = .436
-TAKEOVER_ANGLE = np.deg2rad(39.)         # the left hand takes the lid over here (43 before 2026-12-17: the right
-                                         # fingers slipped off the handle once on the way up)
-LIFT_TILT_ANGLE = np.deg2rad(38.)        # the right fingers tilt along with the lid up to here (43 before)
+TAKEOVER_ANGLE = np.deg2rad(41.)         # the left hand takes the lid over here (43 before 2026-12-17: the right
+                                         # fingers slipped off the handle once on the way up; then 39)
+LIFT_TILT_ANGLE = np.deg2rad(40.)        # the right fingers tilt along with the lid up to here (43, then 38)
 # The hinge friction holds the lid wherever it is left above some 60 degrees. It stays clear of its stop,
 # where it would bounce back onto the fingers, and within reach of the hand that closes it again: pushed to 76
 # degrees it coasts on to some 78 to 80, where the closing hand still gets behind it.
