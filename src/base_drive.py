@@ -234,6 +234,7 @@ class Odometry:
         self.arm_ids = [self.calibration.joints[f"{arm}_arm_joint{i}"][0]
                         for arm in ("left", "right") for i in range(1, 8)]
         self.joints = None
+        self.frames = None
         self._observation = None
         self._result = None
         self._steps = -1
@@ -258,6 +259,7 @@ class Odometry:
         bases = [transform(pos, (Rotation.from_quat(quat) * self.LINK7_FROM_EEF).as_quat())
                  @ np.linalg.inv(transform(hand[:3], hand[3:]))
                  for pos, quat, hand in zip(eef_pos[0], eef_quat[0], hold)]
+        self.frames = bases     # full base pose according to each hand, including the chassis' tilt
         x, y = np.mean([base[:2, 3] for base in bases], axis=0)
         yaw = math.atan2(sum(base[1, 0] for base in bases), sum(base[0, 0] for base in bases))
         velocity = (0., 0., 0.)

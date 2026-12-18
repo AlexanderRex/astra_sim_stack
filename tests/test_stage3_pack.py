@@ -2,14 +2,59 @@ from dataclasses import replace
 
 import cv2
 import numpy as np
-from robofinals.distributed.chamber_schema import JOINT_DEFAULT_POS
+from astra.perception.galbot import JOINT_DEFAULT_POS
 from scipy.spatial.transform import Rotation
 
 from astra.perception.galbot import GalbotCalibration
-from astra.perception.chamber_localization import RIM_Z
-from astra.perception.chamber_localization import open_chamber_anchor
-from astra.perception.packing_box import BOX_HALF_WIDTH, BOX_RIM_Z, box_center
-from stage3_pack import box_content_change, packed_disk_pose, packed_handle
+from stage2_extract import RIM_Z
+from stage2_extract import open_chamber_anchor
+from motion_curves import FINGER
+from stage2_extract import PART_GRASP
+from stage3_pack import (
+    BOX_HALF_WIDTH, BOX_RIM_Z, BOX_SIGHT_BIAS, HANG, RELEASE_SHORTFALL, SPONGE_BOX_CLEARANCE, box_center, box_clearance,
+    box_content_change, packed_disk_pose, packed_handle, release_waypoints, sponge_grasps,
+)
+from stage4_sponge_pickup import pinch_waypoints
+
+
+def test_the_sponge_is_taken_so_that_the_open_hand_keeps_clear_of_the_packing_box():
+    # An eval episode: the sponge 23 cm from the middle of the box, lying 25 degrees off the robot's heading. Taken from
+    # its middle as planned (205 degrees), the open hand came down on the box and closed on nothing.
+    sponge, box, long_side = np.array([-.2165, -.9315]), np.array([-.1762, -1.1640]), np.deg2rad(25.)
+    assert box_clearance(pinch_waypoints(sponge, long_side + np.pi)[1:], box) < -.01
+    direct = sponge_grasps(sponge, long_side, box)[:2]
+    near, far = direct
+    # From its other end, and with the jaws 1.5 cm off its middle, away from the box, the hand keeps clear and that
+    # grasp costs nothing.
+    assert near[0] == 0. and near[5] >= SPONGE_BOX_CLEARANCE
+    shift = near[4] - sponge
+    np.testing.assert_allclose(np.linalg.norm(shift), .015, atol=1e-9)
+    jaws = np.array([-np.sin(long_side), np.cos(long_side)])
+    assert abs(shift @ jaws) > .0149 and (near[4] - box) @ shift > (sponge - box) @ shift
+    # The other way round it still reaches into the box with the most the jaws may move, and pays for it.
+    assert far[5] < 0. and far[0] > 20.
+    # Far from the box the jaws close on its middle.
+    for grasp in sponge_grasps(sponge + [0., .10], long_side, box):
+        assert grasp[0] in (0., 8.)
+    np.testing.assert_allclose(sponge_grasps(sponge + [0., .10], long_side, box)[1][4], sponge + [0., .10])
+
+
+def test_the_hand_lets_go_of_the_disk_where_it_comes_down_on_the_middle_of_the_box():
+    # With the fingertips over the box as the cameras saw it, the disk came down 0.8 cm short of the middle of the box
+    # along x and 0.4 cm along y, with the handle turned 20 degrees: the hand goes that much further.
+    box = np.array([-.20, -1.20])
+    for turn in (20., -40.):
+        rotation = Rotation.from_euler("z", turn, degrees=True) * PART_GRASP
+        tips = [wrist - FINGER * rotation.as_matrix()[:, 0] for wrist, _ in release_waypoints(box, turn)]
+        # Straight down from over the box to the release.
+        np.testing.assert_allclose(tips[0][:2], tips[1][:2], atol=1e-12)
+        hang = Rotation.from_euler("z", turn - 20., degrees=True).apply([*HANG, 0.])[:2]
+        np.testing.assert_allclose(tips[1][:2] + hang + RELEASE_SHORTFALL + BOX_SIGHT_BIAS, box, atol=1e-12)
+        if turn == 20.:
+            np.testing.assert_allclose(tips[1][:2] - box, [.0079, .0044], atol=1e-9)
+        else:
+            # Where the disk hangs from the fingertips turns with the hand.
+            assert np.linalg.norm(tips[1][:2] - box - [.0079, .0044]) > .004
 
 
 def test_rim_fit_corrects_the_prior():
@@ -41,6 +86,27 @@ def test_box_contents_must_change_after_releasing_part():
 
     assert box_content_change((rgb, camera), (rgb + 5, camera), box) < .075
     assert box_content_change((rgb, camera), (occupied, camera), box) >= .075
+
+
+def test_box_translation_does_not_count_as_new_contents():
+    camera = GalbotCalibration().cameras(JOINT_DEFAULT_POS)["head"]
+    original = np.array([.72, -.25])
+    moved = original + [-.09, -.08]
+    corners = np.array([[-.08, -.15], [.15, -.15], [.15, .15], [-.08, .15]])
+
+    def view(center, *, occupied=False):
+        rgb = np.full((camera.height, camera.width, 3), 200, dtype=np.uint8)
+        points = np.c_[center + corners, np.full(4, .760)]
+        cv2.fillConvexPoly(rgb, np.rint(camera.project(points)).astype(np.int32), (90, 90, 90))
+        if occupied:
+            disk = center + .07 * np.array([[-1., -1.], [-1., 1.], [1., 1.], [1., -1.]])
+            points = np.c_[disk, np.full(4, .760)]
+            cv2.fillConvexPoly(rgb, np.rint(camera.project(points)).astype(np.int32), (150, 150, 150))
+        return rgb, camera
+
+    before = view(original)
+    assert box_content_change(before, view(moved), moved, reference_box=original) < .055
+    assert box_content_change(before, view(moved, occupied=True), moved, reference_box=original) >= .075
 
 
 def test_two_camera_outline_fit_distinguishes_the_floor_from_the_rim():
